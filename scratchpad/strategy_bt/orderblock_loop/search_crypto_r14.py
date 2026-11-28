@@ -10,6 +10,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+from ledger_writer_lock import acquire_process_writer_lock, open_locked_append
 import search_crypto as common
 from crypto import (Bar, FundingEvent, Setup, Trade, Zone, r4_zones,
                     simulate_trade, trade_daily_pnl)
@@ -131,6 +132,7 @@ def _simulate_segment(bars, funding, zones_by_index):
     audit = {key: 0 for key in (
         "zones", "first_touches", "midpoint_failures", "invalidated_zones",
         "expired_zones", "invalid_setups", "right_censored_setups",
+        "right_censored_trades",
         "superseding_zones_dropped",
         "funding_unscorable_trades",
     )}
@@ -187,6 +189,7 @@ def _simulate_segment(bars, funding, zones_by_index):
         )
         if trade is None:
             audit["right_censored_setups"] += 1
+            audit["right_censored_trades"] += 1
             break
         if trade.net_return is None:
             audit["funding_unscorable_trades"] += 1
@@ -270,6 +273,7 @@ def _trial(barsets_1h, barsets_4h):
     daily = ([sum(daily_by_symbol[s].get(day, 0.0) for s in symbols) / len(symbols)
               for day in range(first_day, last_day + 1)] if symbols else [])
     stats, curve = trade_metrics(returns), curve_metrics(daily, 365)
+    censored_signals = audit_totals.get("right_censored_trades", 0)
     hits = sum(event[3] for event in events)
     nonoverlap, last_exit = [], {}
     for symbol, entry, exit_end, hit in sorted(events):
@@ -287,13 +291,16 @@ def _trial(barsets_1h, barsets_4h):
         "profit_factor": stats.profit_factor, "expectancy_bps": stats.expectancy_bps,
         "cumulative_return": curve.cumulative_return, "max_drawdown": curve.max_drawdown,
         "annualized_sharpe": curve.annualized_sharpe, "solvent": curve.solvent,
-        "m2_signal_count": len(events), "m2_target_hits": hits,
-        "m2_target_first_rate": hits / len(events) if events else None,
-        "m2_wilson_lower_95": wilson_lower(hits, len(events)),
-        "m2_nonoverlap_signal_count": len(nonoverlap),
+        "m2_signal_count": len(events) + censored_signals, "m2_target_hits": hits,
+        "m2_target_first_rate": hits / (len(events) + censored_signals)
+        if events or censored_signals else None,
+        "m2_wilson_lower_95": wilson_lower(hits, len(events) + censored_signals),
+        "m2_nonoverlap_signal_count": len(nonoverlap) + censored_signals,
         "m2_nonoverlap_target_hits": sum(nonoverlap),
-        "m2_nonoverlap_target_first_rate": sum(nonoverlap) / len(nonoverlap) if nonoverlap else None,
-        "m2_nonoverlap_wilson_lower_95": wilson_lower(sum(nonoverlap), len(nonoverlap)),
+        "m2_nonoverlap_target_first_rate": sum(nonoverlap) / (len(nonoverlap) + censored_signals)
+        if nonoverlap or censored_signals else None,
+        "m2_nonoverlap_wilson_lower_95": wilson_lower(
+            sum(nonoverlap), len(nonoverlap) + censored_signals),
         "detail": "4h BOS-origin zones with 1h first-retest confirmation; TRAIN only; not a G decision",
     }
 
@@ -302,7 +309,7 @@ def _code_hash():
     digest = hashlib.sha256()
     for name in ("crypto.py", "search_crypto.py", "search_crypto_r14.py",
                  "data_access.py", "metrics.py", "resource_guard.py", "PREREG.md",
-                 "universe/CRYPTO_35.csv"):
+                 "universe/CRYPTO_35.csv", "ledger_writer_lock.py"):
         digest.update(name.encode())
         digest.update((HERE / name).read_bytes())
     return digest.hexdigest()
@@ -326,14 +333,14 @@ def _append(result, grid_hash, code_sha, prereg_sha):
             else "R14 single preregistered TRAIN diagnostic; not a G decision"
         ),
     }
-    exists = common.CSV_PATH.exists() and common.CSV_PATH.stat().st_size > 0
-    if exists:
-        with common.CSV_PATH.open(newline="", encoding="utf-8") as stream:
-            if tuple(next(csv.reader(stream))) != common.FIELDS:
-                raise ValueError("TRAIN_TRIALS.csv schema mismatch")
-    with common.CSV_PATH.open("a", newline="", encoding="utf-8") as stream:
+    with open_locked_append(common.CSV_PATH, nonblocking=True) as stream:
+        stream.seek(0)
+        existing_fields = next(csv.reader(stream), None)
+        if existing_fields is not None and tuple(existing_fields) != common.FIELDS:
+            raise ValueError("TRAIN_TRIALS.csv schema mismatch")
+        stream.seek(0, 2)
         writer = csv.DictWriter(stream, fieldnames=common.FIELDS)
-        if not exists:
+        if existing_fields is None:
             writer.writeheader()
         writer.writerow(record)
 
@@ -359,6 +366,7 @@ def _record_preflight_failure():
 
 
 def run():
+    acquire_process_writer_lock(nonblocking=True)
     import data_access
     from resource_guard import heavy_task
 

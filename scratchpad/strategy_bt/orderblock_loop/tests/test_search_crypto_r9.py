@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from crypto import Bar, Zone
+import ledger_writer_lock
 import search_crypto_r9 as r9
 from search_crypto_r9 import (
     _already_recorded, _append, _nonoverlap_events, _segments, _trial, first_sweep_recovery,
@@ -359,7 +360,9 @@ class R9TrialLedgerTests(unittest.TestCase):
     def test_failed_trial_can_be_retried_but_completed_trial_cannot(self):
         with tempfile.TemporaryDirectory() as tmp:
             ledger = Path(tmp) / "trials.csv"
-            with patch.object(r9.common, "CSV_PATH", ledger):
+            ledger.write_text(",".join(r9.common.FIELDS) + "\n", encoding="utf-8")
+            with patch.object(r9.common, "CSV_PATH", ledger), \
+                    patch.object(ledger_writer_lock, "LEDGER_PATH", ledger):
                 _append({"status": "failed"}, "fingerprint", "",
                         "captured-code", "captured-prereg")
                 grid_hash = r9.hashlib.sha256(r9.json.dumps(
@@ -385,7 +388,9 @@ class R9TrialLedgerTests(unittest.TestCase):
     def test_append_uses_the_code_hash_captured_before_execution(self):
         with tempfile.TemporaryDirectory() as tmp:
             ledger = Path(tmp) / "trials.csv"
-            with patch.object(r9.common, "CSV_PATH", ledger):
+            ledger.write_text(",".join(r9.common.FIELDS) + "\n", encoding="utf-8")
+            with patch.object(r9.common, "CSV_PATH", ledger), \
+                    patch.object(ledger_writer_lock, "LEDGER_PATH", ledger):
                 with patch.object(r9, "_code_hash", return_value="later-code"):
                     _append({"status": "completed"}, "fingerprint", "events.jsonl",
                             "run-code", "run-prereg")
@@ -416,11 +421,13 @@ class R9TrialLedgerTests(unittest.TestCase):
     def test_source_drift_during_loader_is_recorded_and_stops_before_trial(self):
         with tempfile.TemporaryDirectory() as tmp:
             ledger = Path(tmp) / "trials.csv"
+            ledger.write_text(",".join(r9.common.FIELDS) + "\n", encoding="utf-8")
             with patch("resource_guard.heavy_task", return_value=nullcontext()), \
                     patch.object(r9, "_verified_loaded_code_hash", return_value="loaded-code"), \
                     patch.object(r9, "_load", return_value=[]), \
                     patch.object(r9, "_code_hash", return_value="changed-code"), \
-                    patch.object(r9.common, "CSV_PATH", ledger):
+                    patch.object(r9.common, "CSV_PATH", ledger), \
+                    patch.object(ledger_writer_lock, "LEDGER_PATH", ledger):
                 with self.assertRaisesRegex(RuntimeError, "source/prereg changed while TRAIN"):
                     r9.run()
             with ledger.open(newline="", encoding="utf-8") as stream:
@@ -431,16 +438,25 @@ class R9TrialLedgerTests(unittest.TestCase):
     def test_output_setup_failure_is_recorded(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            not_directory = root / "not-directory"
-            not_directory.write_text("file", encoding="utf-8")
             ledger = root / "trials.csv"
+            ledger.write_text(",".join(r9.common.FIELDS) + "\n", encoding="utf-8")
+            data_root = Path(os.environ["TRADING_DATA_DIR"]).resolve(strict=True)
+            output_dir = data_root / "cache/orderblock"
+            original_mkdir = Path.mkdir
+
+            def fail_output_mkdir(path, *args, **kwargs):
+                if path == output_dir:
+                    raise NotADirectoryError(str(path))
+                return original_mkdir(path, *args, **kwargs)
+
             with patch("resource_guard.heavy_task", return_value=nullcontext()), \
                     patch.object(r9, "_load", return_value=[]), \
                     patch.object(r9, "_LOADED_CODE_SHA", "run-code"), \
                     patch.object(r9, "_code_hash", return_value="run-code"), \
                     patch.object(r9.common, "_train_input_fingerprint", return_value="fingerprint"), \
                     patch.object(r9.common, "CSV_PATH", ledger), \
-                    patch.dict(os.environ, {"TRADING_DATA_DIR": str(not_directory)}):
+                    patch.object(Path, "mkdir", new=fail_output_mkdir), \
+                    patch.object(ledger_writer_lock, "LEDGER_PATH", ledger):
                 with self.assertRaises(NotADirectoryError):
                     r9.run()
             with ledger.open(newline="", encoding="utf-8") as stream:
@@ -452,6 +468,7 @@ class R9TrialLedgerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             ledger = root / "trials.csv"
+            ledger.write_text(",".join(r9.common.FIELDS) + "\n", encoding="utf-8")
             with patch("resource_guard.heavy_task", return_value=nullcontext()), \
                     patch.object(r9, "_load", return_value=[]), \
                     patch.object(r9, "_LOADED_CODE_SHA", "run-code"), \
@@ -460,7 +477,7 @@ class R9TrialLedgerTests(unittest.TestCase):
                     patch.object(r9.common, "_train_input_fingerprint", return_value="fingerprint"), \
                     patch.object(r9.common, "CSV_PATH", ledger), \
                     patch.object(r9.os, "fsync", side_effect=OSError("disk sync failed")), \
-                    patch.dict(os.environ, {"TRADING_DATA_DIR": str(root)}):
+                    patch.object(ledger_writer_lock, "LEDGER_PATH", ledger):
                 with self.assertRaisesRegex(OSError, "disk sync failed"):
                     r9.run()
             with ledger.open(newline="", encoding="utf-8") as stream:

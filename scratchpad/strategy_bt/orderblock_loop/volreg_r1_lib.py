@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import csv
+from ledger_writer_lock import locked_append
 import hashlib
 import json
 import os
@@ -390,7 +391,11 @@ def append_ledger(metrics: list[dict[str, object]], winner_index: int, code_hash
                      "train_period": f"{START}/{CUTOFF} inclusive; TRAIN-only",
                      "metric": json.dumps(metric, sort_keys=True, separators=(",", ":")),
                      "rank": "", "notes": "TRAIN_ONLY; CBOE VIX-RV20; next-session open; no TEST rows accessed"})
-    with LEDGER.open("a", newline="", encoding="utf-8") as handle:
+    with locked_append(LEDGER) as handle:
+        current_ids, current_count, current_fields = ledger_snapshot()
+        if (current_fields != fields or current_count != EXPECTED_LEDGER_ROWS
+                or current_ids.intersection(PLANNED_IDS)):
+            raise RuntimeError("Ledger changed during run; refusing stale append")
         writer = csv.DictWriter(handle, fieldnames=fields, lineterminator="\n")
         writer.writerows(rows)
         handle.flush()

@@ -228,6 +228,8 @@ def prereg_hash() -> str:
 
 def append_ledger(rows: list[dict], expected_before: int) -> int:
     csv.field_size_limit(20_000_000)
+    from ledger_writer_lock import acquire_process_writer_lock
+    acquire_process_writer_lock(nonblocking=True)
     with LEDGER.open("r+b") as stream:
         fcntl.flock(stream.fileno(), fcntl.LOCK_EX)
         raw = stream.read()

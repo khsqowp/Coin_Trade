@@ -1,6 +1,7 @@
 import unittest
 import csv
 import json
+import os
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
@@ -9,6 +10,7 @@ from crypto import Bar, FundingEvent, Setup, Trade, Zone
 from search_crypto import _filter_r3_zones, _sentinel_reason
 import search_crypto
 from trial_ledger_compaction import compact_id_list
+import ledger_writer_lock
 from search_crypto_r3 import (CONFIGS, _append_r3, _apply_symbol_floor,
                               FUNDING_ORDER_POLICY, exclude_unscorable_symbols)
 
@@ -177,9 +179,14 @@ class SearchCryptoR3Tests(unittest.TestCase):
         result = {"status": "unscorable", "kept_symbols": 0,
                   "excluded_funding_symbols": ["BAD"],
                   "excluded_no_train_bar_symbols": ["EMPTY"]}
-        with tempfile.TemporaryDirectory() as temp:
+        data_root = Path(os.environ["TRADING_DATA_DIR"]).resolve(strict=True)
+        temp_root = data_root / "cache/orderblock/r3_ledger_tests"
+        temp_root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=temp_root) as temp:
             path = Path(temp) / "trials.csv"
-            with patch("search_crypto_r3.r2.CSV_PATH", path):
+            path.write_text(",".join(search_crypto.FIELDS) + "\n", encoding="utf-8")
+            with patch("search_crypto_r3.r2.CSV_PATH", path), \
+                    patch.object(ledger_writer_lock, "LEDGER_PATH", path):
                 _append_r3(config, result, "f" * 64)
                 _append_r3(config, result, "f" * 64)
             with path.open(newline="", encoding="utf-8") as stream:

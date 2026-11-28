@@ -1,0 +1,46 @@
+[*] Original: 5366480000000000
+[*] Target  : 43040bc9f5d1db792ca75a2845b74ab55565bae540877207012e46c2eb9af4db  (64 hex chars -> sha256/sha3_256/blake2s-256 shaped)
+[*] NOTE: pair 1 target was 32 hex (MD5-shaped), this pair is 64 hex -> different algorithm
+          family than pair 1. These two pairs likely do NOT share one simple scheme,
+          so no direct diff/XOR key-recovery across pairs 1 and 2 is possible here.
+
+[*] Quick pass: common wordlist (longer than brute-force tiers reach)
+    no match
+
+[*] Using 10 worker processes
+[*] Tier: digits 1-8 (charset size 10, lengths [1, 2, 3, 4, 5, 6, 7, 8])
+    length 1: 10 keys checked, no match (0.1s elapsed)
+    length 2: 100 keys checked, no match (0.1s elapsed)
+    length 3: 1,000 keys checked, no match (0.1s elapsed)
+    length 4: 10,000 keys checked, no match (0.4s elapsed)
+    length 5: 100,000 keys checked, no match (2.8s elapsed)
+    length 6: 1,000,000 keys checked, no match (27.8s elapsed)
+    length 7: 10,000,000 keys checked, no match (76.9s elapsed)
+    length 8: 100,000,000 keys checked, no match (568.5s elapsed)
+[*] Tier: hex 1-6 (charset size 16, lengths [1, 2, 3, 4, 5, 6])
+    length 1: 16 keys checked, no match (0.0s elapsed)
+    length 2: 256 keys checked, no match (0.0s elapsed)
+    length 3: 4,096 keys checked, no match (0.1s elapsed)
+    length 4: 65,536 keys checked, no match (1.8s elapsed)
+    length 5: 1,048,576 keys checked, no match (28.2s elapsed)
+    length 6: 16,777,216 keys checked, no match (117.2s elapsed)
+[*] Tier: lowercase 1-5 (charset size 26, lengths [1, 2, 3, 4, 5])
+    length 1: 26 keys checked, no match (0.0s elapsed)
+    length 2: 676 keys checked, no match (0.0s elapsed)
+    length 3: 17,576 keys checked, no match (0.5s elapsed)
+    length 4: 456,976 keys checked, no match (12.1s elapsed)
+    length 5: 11,881,376 keys checked, no match (88.5s elapsed)
+[*] Tier: lowercase+digits 1-5 (charset size 36, lengths [1, 2, 3, 4, 5])
+    length 1: 36 keys checked, no match (0.0s elapsed)
+    length 2: 1,296 keys checked, no match (0.0s elapsed)
+    length 3: 46,656 keys checked, no match (1.0s elapsed)
+    length 4: 1,679,616 keys checked, no match (28.8s elapsed)
+    length 5: 60,466,176 keys checked, no match (329.7s elapsed)
+[*] Tier: alnum(mixed case) 1-4 (charset size 62, lengths [1, 2, 3, 4])
+    length 1: 62 keys checked, no match (0.0s elapsed)
+    length 2: 3,844 keys checked, no match (0.1s elapsed)
+    length 3: 238,328 keys checked, no match (6.1s elapsed)
+    length 4: 14,776,336 keys checked, no match (89.2s elapsed)
+
+[*] Total elapsed: 1193.1s
+[-] No match in any tested tier for pair 2 (sha256/sha3_256/blake2s + templates).

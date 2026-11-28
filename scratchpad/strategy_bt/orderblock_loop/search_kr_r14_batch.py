@@ -33,14 +33,15 @@ from data_quality import SymbolQualityError, filter_equity_bars
 from equities import preregistered_costs
 from metrics import core_gate, curve_metrics, trade_metrics
 from search_equities_r5 import load_membership
+from research_paths import (create_exclusive_data_file, require_trading_data_dir, require_within_repository,
+                            require_within_trading_data)
 
 HERE = Path(__file__).resolve().parent
 ROUND = "RB500-KR"
 PREREG_PATH = HERE / "PREREG_RB500_KR.md"
 REPORT_PATH = HERE / "REPORT_RB500_KR.md"
 UNIVERSE_PATH = HERE / "universe" / "KR.csv"
-TRADING_DATA = Path(os.environ.get(
-    "TRADING_DATA_DIR", "/Users/user/CODE/Coin_Trade/trading_data")).expanduser()
+TRADING_DATA = require_trading_data_dir(os.environ.get("TRADING_DATA_DIR"))
 CACHE_DIR = TRADING_DATA / "cache" / "orderblock"
 RUNS_DIR = CACHE_DIR / "runs"
 MEMBERSHIP_PATH = CACHE_DIR / "equity_membership_kr.csv"
@@ -150,6 +151,8 @@ def ledger_rows(path=None):
 def append_ledger(records, expected_rows, path=None):
     """Append rows under an exclusive flock; refuse if the ledger changed since preregistration."""
     path = Path(path or ledger_common.CSV_PATH)
+    from ledger_writer_lock import acquire_process_writer_lock
+    acquire_process_writer_lock(nonblocking=True)
     buffer = io.StringIO(newline="")
     writer = csv.DictWriter(buffer, fieldnames=list(ledger_common.FIELDS))
     for record in records:
@@ -214,7 +217,7 @@ STATE = None
 
 
 def _load_symbol(daily_path, symbol):
-    # universe CSV carries a stale /Users/user/CODE/trading_data prefix; remap by file name
+    # universe CSV carries a stale /Users/user/CODE/Coin_Trade/trading_data prefix; remap by file name
     primary = KR_DIR / Path(daily_path).name
     alternate_name = ("daily_stocks_current.parquet"
                       if primary.name == "daily_stocks_delisted.parquet"
@@ -640,8 +643,16 @@ def results_frame(configs, results):
     return pd.DataFrame(rows)
 
 
+def _assert_research_paths():
+    for data_path in (CACHE_DIR, RUNS_DIR, MEMBERSHIP_PATH, SPLIT_PATH, KR_DIR, INDEX_PATH):
+        require_within_trading_data(data_path)
+    require_within_repository(ledger_common.CSV_PATH)
+    require_within_repository(UNIVERSE_PATH)
+
+
 def main():
     global STATE
+    _assert_research_paths()
     configs = build_configs()
     grid_sha = grid_sha256(configs)
     code_sha = code_sha256()
@@ -661,8 +672,10 @@ def main():
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     frame = results_frame(configs, results)
-    out_csv = RUNS_DIR / f"rb500_kr_train_{stamp}.csv"
-    frame.to_csv(out_csv, index=False)
+    out_csv = require_within_trading_data(RUNS_DIR / f"rb500_kr_train_{stamp}.csv")
+    output_fd = create_exclusive_data_file(out_csv)
+    with os.fdopen(output_fd, "w", newline="", encoding="utf-8") as output_stream:
+        frame.to_csv(output_stream, index=False)
     records = ledger_records(configs, results, grid_sha, code_sha, prereg_sha,
                              STATE.input_sha256)
     append_ledger(records, EXPECTED_LEDGER_ROWS)

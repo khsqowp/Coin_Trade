@@ -8,15 +8,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from math import isfinite
 from pathlib import Path
 from statistics import mean, pstdev
 from typing import Mapping, Sequence
 
+from ledger_writer_lock import acquire_process_writer_lock
 import search_crypto as common
 from crypto import (Bar, FundingEvent, Setup, Trade, Zone, _atr,
                     simulate_trade, trade_daily_pnl)
 from metrics import curve_metrics, trade_metrics, wilson_lower
+from research_paths import require_trading_data_dir
 
 HERE = Path(__file__).resolve().parent
 BAR_MS = 14_400_000
@@ -317,6 +320,9 @@ def _expected_symbols(path: Path | None = None) -> frozenset[str]:
 
 
 def load_train(*, loader=None, data_dir=None) -> list[tuple]:
+    expected = require_trading_data_dir(os.environ.get("TRADING_DATA_DIR"))
+    if data_dir is not None and Path(data_dir) != expected:
+        raise ValueError("data_dir must equal the canonical repository trading_data path")
     if loader is None:
         import data_access as loader
     rows = []
@@ -338,6 +344,7 @@ def _hash_inputs() -> dict[str, str]:
 
 
 def run_train(*, loader=None, data_dir=None) -> dict:
+    acquire_process_writer_lock(nonblocking=True)
     barsets = load_train(loader=loader, data_dir=data_dir)
     summary = evaluate(barsets)
     summary["train_input_fingerprint"] = common._train_input_fingerprint("4h", barsets)

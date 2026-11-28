@@ -23,6 +23,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+from ledger_writer_lock import acquire_process_writer_lock, open_locked_append  # noqa: E402
 from crypto import (_funding_order, active_zones, first_retest,
                     funding_price_available, simulate_trade,
                     trade_daily_pnl)  # noqa: E402
@@ -166,7 +167,7 @@ def _append(row: dict[str, object]) -> None:
                                            separators=(",", ":")).encode()).hexdigest()
     code_hash = hashlib.sha256()
     for filename in ("crypto.py", "search_crypto.py", "search_crypto_r3.py", "data_access.py", "metrics.py",
-                     "resource_guard.py", "trial_ledger_compaction.py"):
+                     "resource_guard.py", "trial_ledger_compaction.py", "ledger_writer_lock.py"):
         code_hash.update((HERE / filename).read_bytes())
     metric = {key: row.get(key) for key in METRIC_FIELDS}
     now = str(row["timestamp_utc"])
@@ -182,15 +183,14 @@ def _append(row: dict[str, object]) -> None:
             f"train_input_fingerprint={row['train_input_fingerprint']}"
         ),
     }
-    exists = CSV_PATH.exists()
-    if exists and CSV_PATH.stat().st_size:
-        with CSV_PATH.open(newline="", encoding="utf-8") as stream:
-            existing_fields = next(csv.reader(stream))
-        if tuple(existing_fields) != FIELDS:
+    with open_locked_append(CSV_PATH, nonblocking=True) as stream:
+        stream.seek(0)
+        existing_fields = next(csv.reader(stream), None)
+        if existing_fields is not None and tuple(existing_fields) != FIELDS:
             raise ValueError(f"trial ledger schema mismatch: {existing_fields!r}")
-    with CSV_PATH.open("a", newline="", encoding="utf-8") as stream:
+        stream.seek(0, os.SEEK_END)
         writer = csv.DictWriter(stream, fieldnames=FIELDS)
-        if not exists:
+        if existing_fields is None:
             writer.writeheader()
         writer.writerow(record)
 
@@ -456,6 +456,7 @@ def _filter_r3_zones(bars, candidates, config):
 
 
 def _run() -> int:
+    acquire_process_writer_lock(nonblocking=True)
     try:
         resource.setrlimit(resource.RLIMIT_AS, (MEMORY_LIMIT_BYTES, MEMORY_LIMIT_BYTES))
     except (OSError, ValueError):

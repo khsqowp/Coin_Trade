@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import csv
+from ledger_writer_lock import locked_append
 import hashlib
 import json
 import os
@@ -279,7 +280,8 @@ def spy_buy_hold(rows: list[dict[str, object]]) -> dict[str, object]:
     return {"total_return": nav / 100.0 - 1.0, "mdd": drawdown(curve + [nav]), "annual_returns": annual}
 
 
-def append_rows(metrics: list[dict[str, object]], code_hash: str, digest: str, fields: list[str], data: dict[str, str]) -> None:
+def append_rows(metrics: list[dict[str, object]], code_hash: str, digest: str,
+                fields: list[str], data: dict[str, str], planned_ids: set[str]) -> None:
     now = datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
     rows = []
     best = max(metrics, key=lambda item: float(item["excess_return"]))
@@ -331,7 +333,11 @@ def append_rows(metrics: list[dict[str, object]], code_hash: str, digest: str, f
             "rank": "",
             "notes": "TRAIN_ONLY; CBOE VIX daily close; one-session lag; no TEST rows accessed",
         })
-    with LEDGER.open("a", newline="", encoding="utf-8") as handle:
+    with locked_append(LEDGER) as handle:
+        current_ids, current_count, current_fields = ledger_ids_and_count()
+        if (current_fields != fields or current_count != EXPECTED_LEDGER_ROWS
+                or current_ids.intersection(planned_ids)):
+            raise RuntimeError("Ledger changed during run; refusing stale append")
         writer = csv.DictWriter(handle, fieldnames=fields, lineterminator="\n")
         writer.writerows(rows)
         handle.flush()
@@ -363,7 +369,8 @@ def main() -> int:
         item["mdd_improvement"] = float(item["mdd"]) - baseline["mdd"]
         item["spy_annual_returns"] = baseline["annual_returns"]
         item["train_screen_result"] = "fail_lt_200_regime_switches" if int(item["trade_count"]) < 200 else "not_fully_evaluated"
-    append_rows(metrics, sha256_file(Path(__file__)), grid_hash(), fields, audit)
+    append_rows(metrics, sha256_file(Path(__file__)), grid_hash(), fields, audit,
+                planned_ids)
     print(json.dumps({"status": "complete", "rows_appended": 3, "data_audit": audit,
                       "spy_buy_hold": baseline, "trials": metrics}, sort_keys=True))
     return 0

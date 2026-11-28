@@ -13,14 +13,21 @@ from search_equities_r3 import (DataQualityError, GRID, _bars, _configs, _metric
 
 
 class SearchEquitiesR3Tests(unittest.TestCase):
-    def test_r3_split_default_uses_separate_external_cache_and_environment(self):
-        with patch.dict(os.environ, {"TRADING_DATA_DIR": "/tmp/trading-data"}):
+    @staticmethod
+    def temporary_directory():
+        data_root = Path(os.environ["TRADING_DATA_DIR"])
+        temp_root = data_root / "cache/orderblock/equity_r3_tests"
+        temp_root.mkdir(parents=True, exist_ok=True)
+        return tempfile.TemporaryDirectory(dir=temp_root)
+
+    def test_r3_split_default_requires_canonical_data_root(self):
+        expected_data = "/Users/user/CODE/Coin_Trade/trading_data"
+        with patch.dict(os.environ, {"TRADING_DATA_DIR": expected_data}):
             self.assertEqual(_default_split_path(),
-                             Path("/tmp/trading-data/cache/orderblock/equity_splits_r3.json"))
-        with patch.dict(os.environ):
-            os.environ.pop("TRADING_DATA_DIR", None)
-            self.assertEqual(_default_split_path(),
-                             Path.home() / "CODE/Coin_Trade/trading_data/cache/orderblock/equity_splits_r3.json")
+                             Path(expected_data) / "cache/orderblock/equity_splits_r3.json")
+        with patch.dict(os.environ, {"TRADING_DATA_DIR": ""}):
+            with self.assertRaises(RuntimeError):
+                _default_split_path()
 
     def test_preregistered_grid_has_24_trials_per_market(self):
         self.assertEqual(len(_configs("US")), 24)
@@ -81,7 +88,7 @@ class SearchEquitiesR3Tests(unittest.TestCase):
             {"open_time": 0, "open": 100, "high": 101, "low": 99, "close": 100},
             {"open_time": 1, "open": 103, "high": 108, "low": 102, "close": 107},
         ])
-        with tempfile.TemporaryDirectory() as temp:
+        with self.temporary_directory() as temp:
             root = Path(temp)
             universe = root / "universe.csv"
             trials = root / "trials.csv"
@@ -119,7 +126,7 @@ class SearchEquitiesR3Tests(unittest.TestCase):
         self.assertEqual(audit["entries_skipped_at_or_below_stop"], 1)
 
     def test_duplicate_market_symbol_is_rejected_before_loading(self):
-        with tempfile.TemporaryDirectory() as temp:
+        with self.temporary_directory() as temp:
             root = Path(temp)
             universe = root / "universe.csv"
             universe.write_text("market,symbol,daily_path\nUS,AAA,a.parquet\nUS,AAA,b.parquet\n")
@@ -164,7 +171,7 @@ class SearchEquitiesR3Tests(unittest.TestCase):
     def test_run_records_bad_symbol_by_name_and_keeps_valid_count_zero(self):
         bad_frame = pd.DataFrame([{"open_time": 1, "open": 100, "high": 98,
                                    "low": 98, "close": 100}])
-        with tempfile.TemporaryDirectory() as temp:
+        with self.temporary_directory() as temp:
             root = Path(temp)
             universe = root / "universe.csv"
             trials = root / "trials.csv"
@@ -172,6 +179,8 @@ class SearchEquitiesR3Tests(unittest.TestCase):
             universe.write_text("market,symbol,daily_path\nKR,000001,fake.parquet\n")
             with patch("search_equities_r3._load_train", return_value=bad_frame):
                 output = run(universe, trials, splits)
+                with self.assertRaisesRegex(ValueError, "already exist"):
+                    run(universe, trials, splits)
             kr_rows = [row for row in output if row["market"] == "KR"]
             self.assertEqual(len(kr_rows), 24)
             self.assertTrue(all(row["symbols"] == 0 for row in kr_rows))
@@ -181,7 +190,7 @@ class SearchEquitiesR3Tests(unittest.TestCase):
     def test_symbol_quality_error_uses_existing_invalid_ohlc_category(self):
         bad_frame = pd.DataFrame([{"open_time": i, "open": 100, "high": 98,
                                    "low": 98, "close": 100} for i in range(100)])
-        with tempfile.TemporaryDirectory() as temp:
+        with self.temporary_directory() as temp:
             root = Path(temp)
             universe, trials = root / "universe.csv", root / "trials.csv"
             universe.write_text("market,symbol,daily_path\nKR,000001,fake.parquet\n")
@@ -201,7 +210,7 @@ class SearchEquitiesR3Tests(unittest.TestCase):
                                     "low": 99, "close": 100} for i in range(100)])
         halt_frame.loc[0, ["open", "high", "low", "close"]] = 0
         frames = {"000001": invalid_frame, "000002": halt_frame}
-        with tempfile.TemporaryDirectory() as temp:
+        with self.temporary_directory() as temp:
             root = Path(temp)
             universe, trials = root / "universe.csv", root / "trials.csv"
             universe.write_text("market,symbol,daily_path\nKR,000001,a\nKR,000002,b\n")

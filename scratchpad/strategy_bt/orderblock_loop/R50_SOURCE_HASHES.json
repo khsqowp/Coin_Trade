@@ -1,0 +1,14 @@
+{
+  "scratchpad/strategy_bt/orderblock_loop/search_crypto_r50_three_bar_origin.py": "5bf25dcdcb030f19ffce310481cf4a93a1d5f09c1c75b4421e925a22a5024843",
+  "scratchpad/strategy_bt/orderblock_loop/tests/test_search_crypto_r50_three_bar_origin.py": "87ae27a4aaa424acc19b3d7ec79c7f96dc2df70e91fb17a626443607d9f11310",
+  "scratchpad/strategy_bt/orderblock_loop/PREREG_R50_UM_THREE_BAR_ORIGIN_CLUSTER_20261128.md": "c1bef6c51e8e85d6ce8850466628299f7bb825d04c184eed056716039c1eb9e7",
+  "scratchpad/strategy_bt/orderblock_loop/crypto.py": "7c7293e9d8ce88e926c5d0dd05fb764fd73a91558163748300e52df9cabff0c1",
+  "scratchpad/strategy_bt/orderblock_loop/search_crypto.py": "b94c460d6e8fef1b0a6f3f10deb085090c0b9f8f7b144b350bd4a38c8fbfbefd",
+  "scratchpad/strategy_bt/orderblock_loop/search_crypto_r14.py": "e4247887bd8ac1615c3bebf2b864c897cdfeda46f5e0d6ad02c09b0a857906a1",
+  "scratchpad/strategy_bt/orderblock_loop/metrics.py": "533441debd1873426b168d547703b6964b5c654ac7ae1f63655d44686e05194a",
+  "scratchpad/strategy_bt/orderblock_loop/research_paths.py": "8669b7bfa117775556ed4f797e9249981af15f797cd0b65a9a37fde4b6d598ed",
+  "scratchpad/strategy_bt/orderblock_loop/ledger_writer_lock.py": "9963b5a4cceca1ed526b497059a80f17feb78e208d8dad814fd74756b72fcada",
+  "scratchpad/strategy_bt/orderblock_loop/trial_ledger_compaction.py": "31fc475c9f38691cbbd6ea85e88eccabe9383608a96ccd73554fb459f3e6a775",
+  "scratchpad/strategy_bt/orderblock_loop/PREREG_R14_FIRST_RETEST_MIDPOINT_CONFIRM.md": "86a192d4986d5e85152f66a50557ea2be951fa4c139518a9567b6ed440ba28e2",
+  "scratchpad/strategy_bt/orderblock_loop/PREREG.md": "a8b00d3321a9758c1e696c38e089a93a6a0c83f1819baa6140e291b101c44230"
+}

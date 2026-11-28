@@ -1,6 +1,8 @@
 """Single preregistered TRAIN test for a directional three-bar approach filter."""
 from __future__ import annotations
 
+from research_paths import require_within_trading_data
+
 import csv
 import fcntl
 import hashlib
@@ -15,6 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import search_crypto as common
+from ledger_writer_lock import acquire_process_writer_lock, open_locked_append_fd
 import search_crypto_r14 as r14
 import search_crypto_r19_match_attrition_audit as r19
 import search_crypto_r27_bos_fvg_confluence as r27
@@ -25,9 +28,9 @@ HERE = Path(__file__).resolve().parent
 ROUND = "R38-coin"
 PREREG_PATH = HERE / "PREREG_R38_OB_APPROACH_DECELERATION.md"
 MASTER_PATH = HERE / "PREREG.md"
-EXPECTED_ROWS = 4_194
-EXPECTED_N = 4_195
-EXPECTED_SPLIT_SHA = "5873762fedc42ce05025ea76a91b2b2870a5693a0b5bbdc6dd7f7e571d96b1dd"
+EXPECTED_ROWS = 4_214
+EXPECTED_N = 4_215
+EXPECTED_SPLIT_SHA = "3737921f18e3d8e0cbdb9b874fb96f2cde60aa28977568d22c48a9ace4ff3d45"
 CUTOFF_MS = 1_699_286_400_000
 MIN_FREE_BYTES = 40 * 1024**3
 _PREREG_SHA = hashlib.sha256(PREREG_PATH.read_bytes()).hexdigest()
@@ -48,10 +51,12 @@ CONFIG = {
 }
 CODE_FILES = (
     "crypto.py", "search_crypto.py", "search_crypto_r14.py",
+    "search_crypto_r15.py", "search_crypto_r18_ob_matched_candle.py",
     "search_crypto_r19_match_attrition_audit.py",
     "search_crypto_r27_bos_fvg_confluence.py",
     "search_crypto_r29_bos_taker_flow.py", "data_access.py", "metrics.py",
-    "resource_guard.py", "PREREG.md", PREREG_PATH.name,
+    "resource_guard.py", "trial_ledger_compaction.py",
+    "search_crypto_r37_fresh_ob_retest.py", "PREREG.md", PREREG_PATH.name,
     "search_crypto_r38_ob_approach_deceleration.py",
     "tests/test_search_crypto_r38_ob_approach_deceleration.py",
     "universe/CRYPTO_35.csv",
@@ -183,7 +188,25 @@ def _metadata_has_complete_cutoff_bar(path, timeframe, parquet_reader=None):
     names = list(table.schema.names)
     if "open_time" not in names or "complete" not in names:
         return False
-    return any(bool(value) for value in table.column("complete").to_pylist())
+    open_times = table.column("open_time").to_pylist()
+    complete = table.column("complete").to_pylist()
+    if len(open_times) != len(complete):
+        return False
+    for timestamp, is_complete in zip(open_times, complete):
+        if (not isinstance(timestamp, int) or isinstance(timestamp, bool)
+                or timestamp + duration > CUTOFF_MS):
+            continue
+        if is_complete is True:
+            return True
+    return False
+
+
+def _configured_data_root():
+    expected = "/Users/user/CODE/Coin_Trade/trading_data"
+    configured = os.environ.get("TRADING_DATA_DIR")
+    if configured != expected:
+        raise RuntimeError("TRADING_DATA_DIR must be the repository trading_data path")
+    return Path(expected)
 
 
 def _metadata_usable_symbols(data_root, parquet_file_factory=None):
@@ -260,7 +283,7 @@ def _append(result, grid_sha, code_sha, code_manifest, fingerprint, denominator,
     fd = None
     attempted = False
     try:
-        fd = os.open(common.CSV_PATH, os.O_WRONLY | os.O_APPEND)
+        fd = open_locked_append_fd(common.CSV_PATH)
         attempted = True
         if os.write(fd, payload) != len(payload):
             raise AppendUncertainError("short append; reconcile ledger; do not retry")
@@ -280,7 +303,7 @@ def _append(result, grid_sha, code_sha, code_manifest, fingerprint, denominator,
 
 
 def _acquire_locks(data_root):
-    lock_dir = data_root / "cache/orderblock/runs"
+    lock_dir = require_within_trading_data(data_root / "cache/orderblock/runs")
     if not lock_dir.is_dir():
         raise FileNotFoundError("research lock directory is absent")
     opened = []
@@ -374,8 +397,8 @@ def _run_locked(data_root):
 
 
 def run():
-    data_root = Path(os.environ.get(
-        "TRADING_DATA_DIR", Path.home() / "CODE/trading_data")).expanduser()
+    data_root = _configured_data_root()
+    acquire_process_writer_lock(nonblocking=True)
     opened = _acquire_locks(data_root)
     try:
         _run_locked(data_root)

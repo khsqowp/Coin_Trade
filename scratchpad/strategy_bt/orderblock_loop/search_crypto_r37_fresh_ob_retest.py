@@ -1,6 +1,8 @@
 """Single preregistered TRAIN test for fresh order-block first retests."""
 from __future__ import annotations
 
+from research_paths import require_trading_data_dir, require_within_trading_data
+
 import csv
 import fcntl
 import hashlib
@@ -14,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import search_crypto as common
+from ledger_writer_lock import acquire_process_writer_lock, open_locked_append_fd
 import search_crypto_r14 as r14
 import search_crypto_r19_match_attrition_audit as r19
 import search_crypto_r27_bos_fvg_confluence as r27
@@ -146,7 +149,7 @@ def _append(result, grid_sha, code_sha, fingerprint, denominator, config):
     fd = None
     attempted = False
     try:
-        fd = os.open(common.CSV_PATH, os.O_WRONLY | os.O_APPEND)
+        fd = open_locked_append_fd(common.CSV_PATH)
         attempted = True
         if os.write(fd, payload) != len(payload):
             raise AppendUncertainError("short append; reconcile ledger; do not retry")
@@ -166,7 +169,7 @@ def _append(result, grid_sha, code_sha, fingerprint, denominator, config):
 
 
 def _acquire_locks(data_root):
-    lock_dir = data_root / "cache/orderblock/runs"
+    lock_dir = require_within_trading_data(data_root / "cache/orderblock/runs")
     if not lock_dir.is_dir():
         raise FileNotFoundError("research lock directory is absent")
     opened = []
@@ -246,8 +249,8 @@ def _run_locked(data_root):
 
 
 def run():
-    data_root = Path(os.environ.get(
-        "TRADING_DATA_DIR", Path.home() / "CODE/trading_data")).expanduser()
+    data_root = require_trading_data_dir(os.environ.get("TRADING_DATA_DIR"))
+    acquire_process_writer_lock(nonblocking=True)
     opened = _acquire_locks(data_root)
     try:
         _run_locked(data_root)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -62,6 +63,14 @@ class GridTests(unittest.TestCase):
             self.assertIn(c["horizon_bars"], (24, 48))
         self.assertEqual(cb.PRIOR_EXPLORE_ROWS, 429)
         self.assertEqual(cb.LANE_TOTAL_CONFIGS, 1000)
+
+
+class PathGateTests(unittest.TestCase):
+    def test_run_rejects_missing_data_root_before_ledger_access(self):
+        with patch.dict(cb.os.environ, {"TRADING_DATA_DIR": ""}), \
+             patch.object(rb, "_ledger_rows", side_effect=AssertionError("ledger accessed")):
+            with self.assertRaisesRegex(RuntimeError, "TRADING_DATA_DIR"):
+                cb.run(commit=False, configs=[])
 
 
 class LookaheadTests(unittest.TestCase):

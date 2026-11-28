@@ -15,6 +15,7 @@ from trial_ledger_compaction import compact_id_list
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+from ledger_writer_lock import acquire_process_writer_lock, open_locked_append  # noqa: E402
 import search_crypto as r2  # noqa: E402
 
 TREND_FILTERS = ("none", "close_gt_sma20", "close_gt_sma50", "sma20_gt_sma50")
@@ -74,7 +75,7 @@ def _append_r3(config, result, fingerprint):
     code_hash = hashlib.sha256()
     for name in ("crypto.py", "search_crypto.py", "search_crypto_r3.py",
                  "data_access.py", "metrics.py", "resource_guard.py",
-                 "trial_ledger_compaction.py"):
+                 "trial_ledger_compaction.py", "ledger_writer_lock.py"):
         code_hash.update((HERE / name).read_bytes())
     metric = {key: result.get(key) for key in r2.METRIC_FIELDS}
     metric["train_input_fingerprint"] = fingerprint
@@ -89,18 +90,20 @@ def _append_r3(config, result, fingerprint):
         "rank": "", "notes": f"attempted_config_sha256={config_hash}; status={result['status']}; train_input_fingerprint={fingerprint}",
     }
     path = r2.CSV_PATH
-    if path.exists() and path.stat().st_size:
-        with path.open(newline="", encoding="utf-8") as stream:
-            if tuple(next(csv.reader(stream))) != FIELDS:
-                raise ValueError("TRAIN_TRIALS.csv schema mismatch; R3 row not appended")
-    with path.open("a", newline="", encoding="utf-8") as stream:
+    with open_locked_append(path, nonblocking=True) as stream:
+        stream.seek(0)
+        existing_fields = next(csv.reader(stream), None)
+        if existing_fields is not None and tuple(existing_fields) != FIELDS:
+            raise ValueError("TRAIN_TRIALS.csv schema mismatch; R3 row not appended")
+        stream.seek(0, 2)
         writer = csv.DictWriter(stream, fieldnames=FIELDS)
-        if not path.stat().st_size:
+        if existing_fields is None:
             writer.writeheader()
         writer.writerow(record)
 
 
 def _run(shard="0/1"):
+    acquire_process_writer_lock(nonblocking=True)
     try:
         shard_index, shard_count = (int(part) for part in shard.split("/", 1))
     except (ValueError, TypeError):

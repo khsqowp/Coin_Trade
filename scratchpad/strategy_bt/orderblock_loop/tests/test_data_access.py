@@ -1,4 +1,5 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -12,8 +13,27 @@ from data_access import (EQUITY_COMMON_SPLIT_MS, UTC_CUTOFF_MS, _funding_cadence
                          _funding_events, _settlement_bar_ms, iter_train_bars,
                          load_bars, split_timestamp)
 
+DATA_ROOT = Path("/Users/user/CODE/Coin_Trade/trading_data")
+
 
 class DataAccessTests(unittest.TestCase):
+    def test_crypto_loader_rejects_noncanonical_root_before_file_access(self):
+        canonical = "/Users/user/CODE/Coin_Trade/trading_data"
+        with patch.dict(os.environ, {"TRADING_DATA_DIR": canonical}):
+            with self.assertRaises(ValueError):
+                list(iter_train_bars("4h", data_dir=Path(canonical) / "elsewhere"))
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaises(RuntimeError):
+                list(iter_train_bars("4h"))
+
+    def test_bar_loader_rejects_split_metadata_escape_before_file_access(self):
+        canonical = "/Users/user/CODE/Coin_Trade/trading_data"
+        source = DATA_ROOT / "cache/orderblock/bars/4h/UNUSED.parquet"
+        split = DATA_ROOT.parent / "split_escape.json"
+        with patch.dict(os.environ, {"TRADING_DATA_DIR": canonical}):
+            with self.assertRaises(RuntimeError):
+                load_bars(source, window="train", split_file=split)
+
     def test_sixty_forty_split_uses_last_train_timestamp(self):
         frame = pd.DataFrame({"open_time": range(10)})
         self.assertEqual(split_timestamp(frame), 5)
@@ -47,7 +67,7 @@ class DataAccessTests(unittest.TestCase):
         through_ms = int(pd.Timestamp("2023-01-15", tz="UTC").timestamp() * 1000)
         empty = pd.DataFrame(columns=["calc_time", "last_funding_rate",
                                       "funding_interval_hours"])
-        with tempfile.TemporaryDirectory() as temp:
+        with tempfile.TemporaryDirectory(dir=DATA_ROOT) as temp:
             root = Path(temp) / "external/crypto/binance/um_fundingRate/BTCUSDT"
             root.mkdir(parents=True)
             (root / "2023-01.parquet").touch()
@@ -64,7 +84,7 @@ class DataAccessTests(unittest.TestCase):
                       end_ms=UTC_CUTOFF_MS + 1)
 
     def test_train_and_test_are_disjoint_and_split_timestamp_persists(self):
-        with tempfile.TemporaryDirectory() as temp:
+        with tempfile.TemporaryDirectory(dir=DATA_ROOT) as temp:
             root = Path(temp)
             source = root / "bars.parquet"
             split = root / "split.json"
@@ -79,7 +99,7 @@ class DataAccessTests(unittest.TestCase):
             self.assertEqual(next(iter(saved.values()))["split_timestamp"], 5)
 
     def test_fixed_common_split_is_persisted_and_shared_despite_symbol_length(self):
-        with tempfile.TemporaryDirectory() as temp:
+        with tempfile.TemporaryDirectory(dir=DATA_ROOT) as temp:
             root = Path(temp)
             split = root / "split.json"
             outputs = []
@@ -97,7 +117,7 @@ class DataAccessTests(unittest.TestCase):
             self.assertTrue(all(item["fixed"] is True for item in saved.values()))
 
     def test_fixed_common_split_rejects_conflicting_cached_split(self):
-        with tempfile.TemporaryDirectory() as temp:
+        with tempfile.TemporaryDirectory(dir=DATA_ROOT) as temp:
             root = Path(temp)
             source = root / "bars.parquet"
             split = root / "split.json"
@@ -107,7 +127,7 @@ class DataAccessTests(unittest.TestCase):
                 load_bars(source, window="train", split_file=split, fixed_split_ms=4)
 
     def test_symbol_filtered_equity_load_preserves_optional_complete_flag(self):
-        with tempfile.TemporaryDirectory() as temp:
+        with tempfile.TemporaryDirectory(dir=DATA_ROOT) as temp:
             root = Path(temp)
             source = root / "equities.parquet"
             split = root / "split.json"
@@ -122,7 +142,7 @@ class DataAccessTests(unittest.TestCase):
             self.assertEqual(list(frame["complete"]), [True, True, False])
 
     def test_crypto_bar_cutoff_excludes_bar_closing_after_freeze(self):
-        with tempfile.TemporaryDirectory() as temp:
+        with tempfile.TemporaryDirectory(dir=DATA_ROOT) as temp:
             root = Path(temp)
             source = root / "bars.parquet"
             split = root / "split.json"
@@ -136,7 +156,7 @@ class DataAccessTests(unittest.TestCase):
             self.assertEqual(list(frame.open_time), [cutoff - 29 * 60_000])
 
     def test_crypto_close_aligned_split_has_no_train_test_bar_overlap(self):
-        with tempfile.TemporaryDirectory() as temp:
+        with tempfile.TemporaryDirectory(dir=DATA_ROOT) as temp:
             root = Path(temp)
             source = root / "bars.parquet"
             split = root / "split.json"
@@ -158,7 +178,7 @@ class DataAccessTests(unittest.TestCase):
                          pd.Timestamp("2018-10-26 23:59:00", tz="UTC"))
 
     def test_crypto_loader_yields_one_symbol_train_only_and_lagged_funding_mark(self):
-        with tempfile.TemporaryDirectory() as temp:
+        with tempfile.TemporaryDirectory(dir=DATA_ROOT) as temp:
             base = Path(temp)
             start = int(pd.Timestamp("2020-01-01", tz="UTC").timestamp() * 1000)
             bars_dir = base / "cache/orderblock/bars/15m"
@@ -200,7 +220,7 @@ class DataAccessTests(unittest.TestCase):
             self.assertEqual(funding[funding_ts].mark_price, 99.5)
 
     def test_crypto_loader_keeps_symbol_with_no_pre_cutoff_bars_as_empty(self):
-        with tempfile.TemporaryDirectory() as temp:
+        with tempfile.TemporaryDirectory(dir=DATA_ROOT) as temp:
             base = Path(temp)
             start = int(pd.Timestamp("2020-01-01", tz="UTC").timestamp() * 1000)
             bars_dir = base / "cache/orderblock/bars/15m"
@@ -216,7 +236,7 @@ class DataAccessTests(unittest.TestCase):
             self.assertEqual(result, [("NEWCOINUSDT", [], {})])
 
     def test_crypto_loader_uses_same_minute_close_when_mark_is_missing(self):
-        with tempfile.TemporaryDirectory() as temp:
+        with tempfile.TemporaryDirectory(dir=DATA_ROOT) as temp:
             base = Path(temp)
             start = int(pd.Timestamp("2020-01-01", tz="UTC").timestamp() * 1000)
             bars_dir = base / "cache/orderblock/bars/15m"

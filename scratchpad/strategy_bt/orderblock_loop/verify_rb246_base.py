@@ -17,5 +17,8 @@ for c in cfgs:
     res[c["label"]] = {"cfg": c, "m": m}
     print(c["label"], c["top_k"], c["rs"], c["reg"], "n", m["n"], "PF", round(m["PF"],3), "exp", round(m["exp_bp"],1),
           "cum", round(m["cum"],3), "p", f'{m["p_one"]:.2e}', "core", m["core_pass"], "bonf", m["bonf_pass"], "cens", info["censored"], flush=True)
-json.dump(res, open("/private/tmp/claude-501/-Users-user-CODE-Ochestration/ee6baff2-9664-4b9e-9a9e-5f263219aa7c/scratchpad/rb246_out/f4_grid.json","w"), indent=1, default=float)
+V.require_data_root()
+V.OUT.mkdir(parents=True, exist_ok=True)
+with (V.OUT / "f4_grid.json").open("w", encoding="utf-8") as stream:
+    json.dump(res, stream, indent=1, default=float)
 print("elapsed", round(time.time()-t,1))

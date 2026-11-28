@@ -1,6 +1,8 @@
 """Single preregistered TRAIN test for BOS-aligned taker-buy quote flow."""
 from __future__ import annotations
 
+from research_paths import require_trading_data_dir, require_within_trading_data
+
 import csv
 import fcntl
 import hashlib
@@ -18,6 +20,7 @@ from pathlib import Path
 import pandas as pd
 
 import search_crypto as common
+from ledger_writer_lock import acquire_process_writer_lock, open_locked_append_fd
 import search_crypto_r14 as r14
 import search_crypto_r27_bos_fvg_confluence as r27
 from resource_guard import heavy_task
@@ -142,7 +145,7 @@ def _months_for_bars(bars) -> list[str]:
 
 
 def _build_flow_map(data_root: Path, barsets_4h):
-    source = data_root / "external/crypto/binance/um_klines_1m"
+    source = require_within_trading_data(data_root / "external/crypto/binance/um_klines_1m")
     flow_by_bar_id: dict[int, float] = {}
     digest = hashlib.sha256()
     stats = {"symbols": 0, "four_hour_bars": 0, "matched_flow_bars": 0,
@@ -158,7 +161,7 @@ def _build_flow_map(data_root: Path, barsets_4h):
         for month, month_bars in sorted(by_month.items()):
             if month > "2023-11":
                 raise ValueError("post-cutoff monthly file requested by TRAIN bars")
-            path = source / symbol / f"{month}.parquet"
+            path = require_within_trading_data(source / symbol / f"{month}.parquet")
             if not path.is_file():
                 raise FileNotFoundError(f"one-minute source missing for {symbol} {month}")
             frame = pd.read_parquet(path, columns=list(FLOW_COLUMNS),
@@ -271,7 +274,7 @@ def _append(result, grid_sha, code_sha, fingerprint, denominator, config):
     output = io.StringIO(newline="")
     csv.DictWriter(output, fieldnames=common.FIELDS).writerow(row)
     payload = output.getvalue().encode()
-    fd = os.open(common.CSV_PATH, os.O_WRONLY | os.O_APPEND)
+    fd = open_locked_append_fd(common.CSV_PATH)
     attempted = False
     try:
         attempted = True
@@ -291,7 +294,9 @@ def _append(result, grid_sha, code_sha, fingerprint, denominator, config):
 
 
 def _split_cache_state(data_root: Path, data_access) -> tuple[str, int]:
-    split_path = data_root / "cache/orderblock/crypto_splits_close_boundary.json"
+    split_path = require_within_trading_data(
+        data_root / "cache/orderblock/crypto_splits_close_boundary.json")
+    bar_root = require_within_trading_data(data_root / "cache/orderblock/bars")
     if not split_path.is_file():
         raise FileNotFoundError("fixed split manifest is missing")
     content = split_path.read_bytes()
@@ -299,7 +304,8 @@ def _split_cache_state(data_root: Path, data_access) -> tuple[str, int]:
     symbols = r14._expected_symbols()
     expected_split = data_access.CRYPTO_COMMON_SPLIT_MS + max(data_access.TIMEFRAME_MS.values())
     expected_keys = {
-        str((data_root / "cache/orderblock/bars" / timeframe / f"{symbol}.parquet").resolve())
+        str(require_within_trading_data(
+            bar_root / timeframe / f"{symbol}.parquet").resolve())
         for timeframe in ("1h", "4h") for symbol in symbols
     }
     for key in expected_keys:
@@ -309,7 +315,8 @@ def _split_cache_state(data_root: Path, data_access) -> tuple[str, int]:
             raise ValueError("fixed TRAIN split record missing or inconsistent")
     for timeframe in ("1h", "4h"):
         actual_symbols = {
-            path.stem for path in (data_root / "cache/orderblock/bars" / timeframe).glob("*.parquet")
+            path.stem for path in require_within_trading_data(
+                bar_root / timeframe).glob("*.parquet")
         }
         if actual_symbols != set(symbols):
             raise ValueError(f"{timeframe} input file set differs from frozen universe")
@@ -383,7 +390,7 @@ def _run_locked(data_root: Path):
 
 
 def _acquire_run_locks(data_root: Path):
-    lock_dir = data_root / "cache/orderblock/runs"
+    lock_dir = require_within_trading_data(data_root / "cache/orderblock/runs")
     paths = [lock_dir / name for name in (
         ".cointrade_train_trials.lock", ".ob_attrition_train_trials.lock")]
     opened = []
@@ -405,8 +412,8 @@ def _release_run_locks(opened):
 
 
 def run():
-    data_root = Path(os.environ.get(
-        "TRADING_DATA_DIR", Path.home() / "CODE/trading_data")).expanduser()
+    data_root = require_trading_data_dir(os.environ.get("TRADING_DATA_DIR"))
+    acquire_process_writer_lock(nonblocking=True)
     opened = _acquire_run_locks(data_root)
     try:
         _run_locked(data_root)

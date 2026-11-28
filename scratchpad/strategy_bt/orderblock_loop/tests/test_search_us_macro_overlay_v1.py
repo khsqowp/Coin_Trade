@@ -24,18 +24,19 @@ from search_us_macro_overlay_v1 import (
     write_train_results,
 )
 
+DATA_ROOT = Path("/Users/user/CODE/Coin_Trade/trading_data")
+
 
 class SearchUsMacroOverlayV1Tests(unittest.TestCase):
     def setUp(self):
-        self._temp = tempfile.TemporaryDirectory()
+        self._temp = tempfile.TemporaryDirectory(dir=DATA_ROOT)
         self.addCleanup(self._temp.cleanup)
         self._old_manifest_hash = us_macro.EXPECTED_SOURCE_MANIFEST_SHA256
         self.addCleanup(setattr, us_macro, "EXPECTED_SOURCE_MANIFEST_SHA256",
                         self._old_manifest_hash)
-        self.data_root = Path(self._temp.name) / "trading_data"
-        self.data_root.mkdir()
+        self.data_root = Path(self._temp.name)
         self._data_root_patcher = patch.dict(
-            os.environ, {"TRADING_DATA_DIR": str(self.data_root)},
+            os.environ, {"TRADING_DATA_DIR": str(DATA_ROOT)},
         )
         self._data_root_patcher.start()
         self.addCleanup(self._data_root_patcher.stop)
@@ -634,10 +635,9 @@ class SearchUsMacroOverlayV1Tests(unittest.TestCase):
         self.assertEqual(payload["results"][0]["trial_id"], "US-VIX-01")
 
     def test_result_path_cannot_escape_data_root(self):
-        with tempfile.TemporaryDirectory() as temp:
-            outside = Path(temp) / "outside.json"
-            with self.assertRaisesRegex(ValueError, "below TRADING_DATA_DIR"):
-                write_train_results([self.result_fixture()], output_path=str(outside))
+        outside = DATA_ROOT.parent / "blocked.json"
+        with self.assertRaisesRegex(RuntimeError, "outside canonical trading_data"):
+            write_train_results([self.result_fixture()], output_path=str(outside))
 
 
 if __name__ == "__main__":

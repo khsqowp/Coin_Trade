@@ -1,5 +1,6 @@
 import csv
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -42,7 +43,10 @@ class SearchCryptoR4Tests(unittest.TestCase):
         fields = ("trial_id", "round", "parameter_grid_hash", "code_sha256", "definition", "metric")
         config = '{"definition":"displacement","timeframe":"4h"}'
         metric = json.dumps({"train_input_fingerprint": "fingerprint-a"})
-        with tempfile.TemporaryDirectory() as directory:
+        data_root = Path(os.environ["TRADING_DATA_DIR"]).resolve(strict=True)
+        temp_root = data_root / "cache/orderblock/r4_reader_tests"
+        temp_root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=temp_root) as directory:
             ledger = Path(directory) / "ledger.csv"
             with ledger.open("w", newline="", encoding="utf-8") as stream:
                 writer = csv.DictWriter(stream, fieldnames=fields)
@@ -68,7 +72,10 @@ class SearchCryptoR4Tests(unittest.TestCase):
 
     def test_resume_reader_does_not_reuse_rows_without_input_fingerprint(self):
         fields = ("trial_id", "round", "parameter_grid_hash", "code_sha256", "definition", "metric")
-        with tempfile.TemporaryDirectory() as directory:
+        data_root = Path(os.environ["TRADING_DATA_DIR"]).resolve(strict=True)
+        temp_root = data_root / "cache/orderblock/r4_reader_tests"
+        temp_root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=temp_root) as directory:
             ledger = Path(directory) / "ledger.csv"
             with ledger.open("w", newline="", encoding="utf-8") as stream:
                 writer = csv.DictWriter(stream, fieldnames=fields)

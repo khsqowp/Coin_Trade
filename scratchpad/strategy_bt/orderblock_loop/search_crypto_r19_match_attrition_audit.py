@@ -1,6 +1,8 @@
 """Count fixed R18 control-candidate attrition; never calculate outcomes."""
 from __future__ import annotations
 
+from research_paths import require_trading_data_dir, require_within_trading_data
+
 import csv
 import fcntl
 import hashlib
@@ -15,6 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import search_crypto as common
+from ledger_writer_lock import acquire_process_writer_lock, open_locked_append_fd
 import search_crypto_r15 as r15
 import search_crypto_r18_ob_matched_candle as r18
 from crypto import r4_zones
@@ -195,7 +198,7 @@ def _append(metric, grid_sha, code_sha, fingerprint):
     payload_stream = io.StringIO(newline="")
     csv.DictWriter(payload_stream, fieldnames=common.FIELDS).writerow(row)
     payload = payload_stream.getvalue().encode()
-    fd = os.open(common.CSV_PATH, os.O_WRONLY | os.O_APPEND)
+    fd = open_locked_append_fd(common.CSV_PATH)
     before = os.fstat(fd).st_size
     try:
         written = os.write(fd, payload)
@@ -209,9 +212,9 @@ def _append(metric, grid_sha, code_sha, fingerprint):
 
 
 def run():
-    data_root = Path(os.environ.get(
-        "TRADING_DATA_DIR", Path.home() / "CODE/trading_data")).expanduser()
-    lock_path = data_root / "cache/orderblock/runs" / LOCK_NAME
+    data_root = require_trading_data_dir(os.environ.get("TRADING_DATA_DIR"))
+    acquire_process_writer_lock(nonblocking=True)
+    lock_path = require_within_trading_data(data_root / "cache/orderblock/runs" / LOCK_NAME)
     lock_fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)

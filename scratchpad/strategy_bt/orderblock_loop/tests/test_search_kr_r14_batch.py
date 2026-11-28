@@ -3,6 +3,7 @@ import io
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
@@ -24,6 +25,11 @@ def make_symbol(n=400, seed=1, alive=None):
 
 
 class Trials(unittest.TestCase):
+    def test_research_path_preflight_rejects_escaped_input(self):
+        with patch.object(m, "INDEX_PATH", m.TRADING_DATA.parent / "escape.parquet"):
+            with self.assertRaises(RuntimeError):
+                m._assert_research_paths()
+
     def test_grid_is_exactly_500_and_deterministic(self):
         configs = m.build_configs()
         self.assertEqual(len(configs), 500)

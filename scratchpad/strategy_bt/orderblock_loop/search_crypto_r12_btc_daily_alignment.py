@@ -15,6 +15,7 @@ import shutil
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+from ledger_writer_lock import acquire_process_writer_lock, open_locked_append  # noqa: E402
 import search_crypto as common
 import search_crypto_r4 as r4
 from crypto import first_retest
@@ -57,6 +58,7 @@ def _code_hash() -> str:
         "crypto.py", "search_crypto.py", "search_crypto_r4.py",
         "search_crypto_r12_btc_daily_alignment.py", "data_access.py",
         "metrics.py", "resource_guard.py", "universe/CRYPTO_35.csv",
+        "ledger_writer_lock.py",
     )
     digest = hashlib.sha256()
     for name in names:
@@ -187,20 +189,21 @@ def _append(config: dict, result: dict, fingerprint: str,
         "rank": "",
         "notes": f"status={result['status']}; prereg={PREREG_SHA256}",
     }
-    has_rows = common.CSV_PATH.exists() and common.CSV_PATH.stat().st_size > 0
-    if has_rows:
-        with common.CSV_PATH.open(newline="", encoding="utf-8") as stream:
-            if tuple(next(csv.reader(stream))) != common.FIELDS:
-                raise ValueError("TRAIN_TRIALS.csv schema mismatch; R12 row not appended")
-    with common.CSV_PATH.open("a", newline="", encoding="utf-8") as stream:
+    with open_locked_append(common.CSV_PATH, nonblocking=True) as stream:
+        stream.seek(0)
+        existing_fields = next(csv.reader(stream), None)
+        if existing_fields is not None and tuple(existing_fields) != common.FIELDS:
+            raise ValueError("TRAIN_TRIALS.csv schema mismatch; R12 row not appended")
+        stream.seek(0, 2)
         writer = csv.DictWriter(stream, fieldnames=common.FIELDS)
-        if not has_rows:
+        if existing_fields is None:
             writer.writeheader()
         writer.writerow(record)
         stream.flush()
 
 
 def run() -> int:
+    acquire_process_writer_lock(nonblocking=True)
     if PREREG_SHA256 == "PENDING_PREREG_SHA256":
         raise RuntimeError("R12 preregistration hash is not pinned")
     if hashlib.sha256(PREREG_PATH.read_bytes()).hexdigest() != PREREG_SHA256:

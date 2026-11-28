@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from research_paths import require_trading_data_dir
+
 import csv
 import hashlib
 import io
@@ -17,6 +19,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from ledger_writer_lock import acquire_process_writer_lock, open_locked_append
 import search_crypto as common
 import search_crypto_r14 as r14
 import search_crypto_r15 as r15
@@ -331,6 +334,7 @@ def _code_hash() -> str:
         "search_crypto_r18_ob_matched_candle.py", "data_access.py", "metrics.py",
         "resource_guard.py", "PREREG.md", "PREREG_R18_OB_MATCHED_CANDLE_DIAGNOSTIC.md",
         "tests/test_search_crypto_r18_ob_matched_candle.py", "universe/CRYPTO_35.csv",
+        "ledger_writer_lock.py",
     )
     digest = hashlib.sha256()
     for name in names:
@@ -369,11 +373,6 @@ def _already_recorded(grid_sha: str, code_sha: str, fingerprint: str,
 
 def _append(result: dict, denominator: int, grid_sha: str, code_sha: str,
             prereg_sha: str, fingerprint: str) -> None:
-    exists = common.CSV_PATH.exists() and common.CSV_PATH.stat().st_size > 0
-    if exists:
-        with common.CSV_PATH.open(newline="", encoding="utf-8") as stream:
-            if tuple(next(csv.reader(stream))) != common.FIELDS:
-                raise ValueError("TRAIN_TRIALS.csv schema mismatch")
     row = {
         "trial_id": f"R18-crypto-{uuid.uuid4().hex}", "round": ROUND,
         "market_group": "crypto", "utc_timestamp": datetime.now(timezone.utc).isoformat(),
@@ -386,25 +385,24 @@ def _append(result: dict, denominator: int, grid_sha: str, code_sha: str,
                               sort_keys=True, separators=(",", ":")),
         "rank": "", "notes": "R18 one-time TRAIN mechanism diagnostic; not strategy/G approval",
     }
-    if not exists:
-        raise ValueError("ledger unexpectedly missing; refusing to create a new ledger")
     buffer = io.StringIO(newline="")
     csv.DictWriter(buffer, fieldnames=common.FIELDS).writerow(row)
     payload = buffer.getvalue().encode("utf-8")
-    fd = os.open(common.CSV_PATH, os.O_WRONLY | os.O_APPEND)
-    try:
+    with open_locked_append(common.CSV_PATH, nonblocking=True) as stream:
+        stream.seek(0)
+        existing_fields = next(csv.reader(stream), None)
+        if existing_fields is None:
+            raise ValueError("ledger unexpectedly empty; refusing to create a new ledger")
+        if tuple(existing_fields) != common.FIELDS:
+            raise ValueError("TRAIN_TRIALS.csv schema mismatch")
+        stream.seek(0, 2)
+        stream.flush()
+        fd = stream.fileno()
         original_size = os.fstat(fd).st_size
         written = os.write(fd, payload)
         if written != len(payload):
             os.ftruncate(fd, original_size)
             raise OSError("short append to TRAIN_TRIALS.csv; partial row rolled back")
-    finally:
-        try:
-            os.close(fd)
-        except OSError:
-            # The complete append has already been checked; close failure does
-            # not turn a recorded row into a second counted attempt.
-            pass
 
 
 def _write_event_csv(event_path: Path, event_rows: list[dict]) -> None:
@@ -422,6 +420,7 @@ def _write_event_csv(event_path: Path, event_rows: list[dict]) -> None:
 
 
 def run() -> int:
+    acquire_process_writer_lock(nonblocking=True)
     import data_access
 
     prereg_sha = hashlib.sha256(PREREG_PATH.read_bytes()).hexdigest()
@@ -485,8 +484,7 @@ def run() -> int:
                     or hashlib.sha256(PREREG_PATH.read_bytes()).hexdigest() != prereg_sha
                     or hashlib.sha256(MASTER_PREREG_PATH.read_bytes()).hexdigest() != master_sha):
                 raise RuntimeError("R18 source/prereg changed during run")
-            output_dir = Path(os.environ.get(
-                "TRADING_DATA_DIR", Path.home() / "CODE/trading_data")).expanduser()
+            output_dir = require_trading_data_dir(os.environ.get("TRADING_DATA_DIR"))
             output_dir = output_dir / "cache/orderblock/runs/r18"
             output_dir.mkdir(parents=True, exist_ok=True)
             event_path = output_dir / f"matched_events_{fingerprint[:12]}.csv"

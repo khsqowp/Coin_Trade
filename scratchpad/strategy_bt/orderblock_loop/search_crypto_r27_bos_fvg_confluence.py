@@ -1,6 +1,8 @@
 """Single cutoff-safe TRAIN test for BOS-origin zones with same-way FVG."""
 from __future__ import annotations
 
+from research_paths import require_trading_data_dir, require_within_trading_data
+
 import csv
 import fcntl
 import hashlib
@@ -14,6 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import search_crypto as common
+from ledger_writer_lock import acquire_process_writer_lock, open_locked_append_fd
 import search_crypto_r14 as r14
 from crypto import (Trade, _atr, _confirmed_pivot_levels, _validate)
 from metrics import trade_metrics, wilson_lower
@@ -253,7 +256,7 @@ def _append(result, grid_sha, code_sha, fingerprint, denominator=EXPECTED_N):
     output = io.StringIO(newline="")
     csv.DictWriter(output, fieldnames=common.FIELDS).writerow(row)
     payload = output.getvalue().encode()
-    fd = os.open(common.CSV_PATH, os.O_WRONLY | os.O_APPEND)
+    fd = open_locked_append_fd(common.CSV_PATH)
     write_attempted = False
     try:
         try:
@@ -343,7 +346,7 @@ def _run_locked():
 
 
 def _acquire_run_locks(data_root: Path):
-    lock_dir = data_root / "cache/orderblock/runs"
+    lock_dir = require_within_trading_data(data_root / "cache/orderblock/runs")
     paths = [lock_dir / name for name in (
         ".cointrade_train_trials.lock", ".ob_attrition_train_trials.lock")]
     opened = []
@@ -365,8 +368,8 @@ def _release_run_locks(opened):
 
 
 def run():
-    data_root = Path(os.environ.get(
-        "TRADING_DATA_DIR", Path.home() / "CODE/trading_data")).expanduser()
+    data_root = require_trading_data_dir(os.environ.get("TRADING_DATA_DIR"))
+    acquire_process_writer_lock(nonblocking=True)
     opened = _acquire_run_locks(data_root)
     try:
         _run_locked()

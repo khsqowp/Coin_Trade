@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+from ledger_writer_lock import locked_append, validate_append_target
 import hashlib
 import json
 import math
@@ -29,6 +30,8 @@ from data_access import EQUITY_COMMON_SPLIT_MS, load_bars
 from data_quality import SymbolQualityError, filter_equity_bars
 from equities import Bar, preregistered_costs, simulate_c1, simulate_c2, simulate_c3, simulate_c4
 from metrics import trade_metrics
+from research_paths import (require_trading_data_dir, require_within_repository,
+                            require_within_trading_data)
 
 ROOT = Path(__file__).resolve().parent
 CUTOFF = "2026-05-31"
@@ -36,7 +39,9 @@ MEMORY_LIMIT_BYTES = 3 * 1024**3
 
 
 def _default_split_path() -> Path:
-    data_dir = Path(os.environ.get("TRADING_DATA_DIR") or (Path.home() / "CODE/Coin_Trade/trading_data"))
+    from research_paths import require_trading_data_dir
+
+    data_dir = require_trading_data_dir(os.environ.get("TRADING_DATA_DIR"))
     return data_dir / "cache/orderblock/equity_splits_r2.json"
 
 
@@ -261,6 +266,11 @@ def _simulate(config: dict[str, Any], bars: list[Bar], market: str,
 
 
 def run(universe_path: Path, out_path: Path, split_file: Path) -> int:
+    require_trading_data_dir(os.environ.get("TRADING_DATA_DIR"))
+    universe_path = require_within_repository(universe_path)
+    out_path = require_within_repository(out_path)
+    split_file = require_within_trading_data(split_file)
+    validate_append_target(out_path)
     with universe_path.open(newline="", encoding="utf-8-sig") as handle:
         rows = list(csv.DictReader(handle))
     if not rows or not {"market", "symbol", "daily_path"}.issubset(rows[0]):
@@ -344,6 +354,7 @@ def run(universe_path: Path, out_path: Path, split_file: Path) -> int:
                 record["detail"] = detail
             train_accounting[market][symbol] = record
 
+    validate_append_target(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     # Keep the coordinator's existing ledger schema. One trial is one
     # market x parameter configuration; symbol shards contribute to its metrics.
@@ -356,7 +367,14 @@ def run(universe_path: Path, out_path: Path, split_file: Path) -> int:
             raise ValueError(f"trial ledger schema mismatch: {existing_fields!r}")
     code_sha = _source_code_sha256()
     now = datetime.now(timezone.utc).isoformat()
-    with out_path.open("a", newline="", encoding="utf-8") as handle:
+    with locked_append(out_path) as handle:
+        planned_ids = {f"R2-{market}-{idx:03d}-{grid_sha[:12]}"
+                       for market in requested_markets for idx in range(len(configs))}
+        handle.seek(0)
+        existing_ids = {row.get("trial_id", "") for row in csv.DictReader(handle)}
+        if existing_ids.intersection(planned_ids):
+            raise ValueError("R2 trial IDs already exist; refusing duplicate append")
+        handle.seek(0, os.SEEK_END)
         writer = csv.DictWriter(handle, fieldnames=fields)
         if handle.tell() == 0:
             writer.writeheader()

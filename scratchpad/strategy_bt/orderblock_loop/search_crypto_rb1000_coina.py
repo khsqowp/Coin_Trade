@@ -9,6 +9,8 @@ cut at the TRAIN cutoff before any feature is built. No test-period row is read.
 """
 from __future__ import annotations
 
+from research_paths import require_trading_data_dir
+
 import csv
 import hashlib
 import io
@@ -283,7 +285,7 @@ def load_raw(symbol: str, base: Path) -> dict:
 
 
 def _data_root() -> Path:
-    return Path(os.environ.get("TRADING_DATA_DIR", Path.home() / "CODE/trading_data")).expanduser()
+    return require_trading_data_dir(os.environ.get("TRADING_DATA_DIR"))
 
 
 # ---------- signals: return int8 array, +1 long, -1 short, 0 none; index i = decision at bar i close ----------

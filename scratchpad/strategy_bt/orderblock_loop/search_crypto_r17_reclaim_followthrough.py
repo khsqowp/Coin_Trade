@@ -10,6 +10,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+from ledger_writer_lock import acquire_process_writer_lock, open_locked_append
 import search_crypto as common
 import search_crypto_r14 as r14
 from crypto import Bar, Setup, Trade, Zone, simulate_trade
@@ -177,6 +178,7 @@ def _code_hash() -> str:
         "search_crypto_r17_reclaim_followthrough.py", "data_access.py",
         "metrics.py", "resource_guard.py", "PREREG.md",
         "PREREG_R17_RECLAIM_FOLLOWTHROUGH.md",
+        "ledger_writer_lock.py",
         "tests/test_search_crypto_r17_reclaim_followthrough.py",
         "universe/CRYPTO_35.csv",
     )
@@ -220,11 +222,6 @@ def _already_recorded(grid_sha: str, code_sha: str, fingerprint: str,
 
 def _append(result: dict, denominator: int, grid_sha: str, code_sha: str,
             prereg_sha: str, fingerprint: str) -> None:
-    exists = common.CSV_PATH.exists() and common.CSV_PATH.stat().st_size > 0
-    if exists:
-        with common.CSV_PATH.open(newline="", encoding="utf-8") as stream:
-            if tuple(next(csv.reader(stream))) != common.FIELDS:
-                raise ValueError("TRAIN_TRIALS.csv schema mismatch")
     record = {
         "trial_id": f"R17-crypto-{uuid.uuid4().hex}", "round": ROUND,
         "market_group": "crypto", "utc_timestamp": datetime.now(timezone.utc).isoformat(),
@@ -238,14 +235,20 @@ def _append(result: dict, denominator: int, grid_sha: str, code_sha: str,
                              sort_keys=True, separators=(",", ":")),
         "rank": "", "notes": "R17 single preregistered TRAIN diagnostic; not a G decision",
     }
-    with common.CSV_PATH.open("a", newline="", encoding="utf-8") as stream:
+    with open_locked_append(common.CSV_PATH, nonblocking=True) as stream:
+        stream.seek(0)
+        existing_fields = next(csv.reader(stream), None)
+        if existing_fields is not None and tuple(existing_fields) != common.FIELDS:
+            raise ValueError("TRAIN_TRIALS.csv schema mismatch")
+        stream.seek(0, 2)
         writer = csv.DictWriter(stream, fieldnames=common.FIELDS)
-        if not exists:
+        if existing_fields is None:
             writer.writeheader()
         writer.writerow(record)
 
 
 def run() -> int:
+    acquire_process_writer_lock(nonblocking=True)
     import data_access
 
     prereg_sha = hashlib.sha256(PREREG_PATH.read_bytes()).hexdigest()

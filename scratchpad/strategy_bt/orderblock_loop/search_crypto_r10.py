@@ -1,7 +1,8 @@
 """R10 TRAIN-only hierarchical 4h-parent/1h-child BOS-origin candidate.
 
 Pure state-machine helpers accept in-memory bars; the explicit CLI adapter reads
-only the registered TRAIN window and writes its event cache outside this repo.
+only the registered TRAIN window and writes its event cache under repository
+trading_data.
 """
 from __future__ import annotations
 
@@ -19,6 +20,8 @@ import sys
 import uuid
 from typing import Mapping, Sequence
 
+from ledger_writer_lock import acquire_process_writer_lock, open_locked_append
+from research_paths import require_trading_data_dir, require_within_trading_data
 from crypto import (Bar, FundingEvent, Setup, Trade, Zone, _validate, r4_zones,
                     simulate_trade, trade_daily_pnl)
 from metrics import curve_metrics, trade_metrics, wilson_lower
@@ -792,7 +795,7 @@ def _fingerprint(barsets, prereg_sha: str, universe_sha: str) -> str:
 
 def _code_sha() -> str:
     digest=hashlib.sha256()
-    for path in (HERE/"search_crypto_r10.py",HERE/"crypto.py",
+    for path in (HERE/"search_crypto_r10.py",HERE/"ledger_writer_lock.py",HERE/"crypto.py",
                  HERE/"search_crypto.py",HERE/"data_access.py",
                  HERE/"metrics.py",UNIVERSE_PATH,PREREG_PATH):
         digest.update(path.name.encode()+b"\0"+path.read_bytes())
@@ -810,19 +813,24 @@ def _append_trial(result, fingerprint, event_path, code_sha, prereg_sha):
              "prereg_sha256":prereg_sha,"event_file":str(event_path)}),
              sort_keys=True,separators=(",",":")),"rank":"",
          "notes":f"status={result['status']}; train_input_fingerprint={fingerprint}"}
-    exists=TRIAL_CSV_PATH.exists() and TRIAL_CSV_PATH.stat().st_size>0
-    if exists:
-        with TRIAL_CSV_PATH.open(newline="",encoding="utf-8") as stream:
-            if tuple(next(csv.reader(stream))) != TRIAL_FIELDS:
-                raise ValueError("TRAIN_TRIALS.csv schema mismatch")
-    with TRIAL_CSV_PATH.open("a",newline="",encoding="utf-8") as stream:
+    with open_locked_append(TRIAL_CSV_PATH, nonblocking=True) as stream:
+        stream.seek(0)
+        existing_fields=next(csv.reader(stream),None)
+        if existing_fields is not None and tuple(existing_fields) != TRIAL_FIELDS:
+            raise ValueError("TRAIN_TRIALS.csv schema mismatch")
+        stream.seek(0,2)
         writer=csv.DictWriter(stream,fieldnames=TRIAL_FIELDS)
-        if not exists: writer.writeheader()
+        if existing_fields is None: writer.writeheader()
         writer.writerow(row)
 
 
 def _run_train_once(*, data_dir=None, cache_dir=None, loader=None):
-    """Execute explicit TRAIN only; never loads TEST/OOS or writes cache in repo."""
+    """Execute explicit TRAIN only; all cache files stay in canonical data storage."""
+    data_root=require_trading_data_dir(os.environ.get("TRADING_DATA_DIR"))
+    if data_dir is not None and Path(data_dir) != data_root:
+        raise ValueError("data_dir must equal the canonical repository trading_data path")
+    cache_root=(require_within_trading_data(Path(cache_dir))
+                if cache_dir is not None else data_root)
     prereg_sha=hashlib.sha256(PREREG_PATH.read_bytes()).hexdigest()
     universe_sha=hashlib.sha256(UNIVERSE_PATH.read_bytes()).hexdigest()
     code_sha=_code_sha()
@@ -852,13 +860,10 @@ def _run_train_once(*, data_dir=None, cache_dir=None, loader=None):
                 except (ValueError,KeyError,TypeError): continue
                 if metric.get("train_input_fingerprint")==fingerprint and metric.get("prereg_sha256")==prereg_sha and metric.get("status") in {"completed","unscorable"}:
                     raise RuntimeError("matching R10 code/config/TRAIN/prereg fingerprint already recorded")
-    root=Path(cache_dir or os.environ.get("TRADING_DATA_DIR",Path.home()/"CODE/trading_data"))
-    root=root.expanduser().resolve()
-    if root==HERE or HERE in root.parents:
-        raise ValueError("event cache must be outside the repository")
-    output=root/"cache/orderblock"
+    output=require_within_trading_data(cache_root/"cache/orderblock")
     output.mkdir(parents=True,exist_ok=True)
-    event_path=output/f"r10-events-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{uuid.uuid4().hex[:8]}.jsonl"
+    event_path=require_within_trading_data(
+        output/f"r10-events-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{uuid.uuid4().hex[:8]}.jsonl")
     try:
         result=run_symbols(barsets)
         with event_path.open("x",encoding="utf-8") as stream:
@@ -886,6 +891,7 @@ def _json_clean(value):
 
 def run_train(*, data_dir=None, cache_dir=None, loader=None):
     """Use the shared heavy-run lock; a running R4 job is never interrupted."""
+    acquire_process_writer_lock(nonblocking=True)
     from resource_guard import heavy_task
     with heavy_task("B-R10-coin"):
         return _run_train_once(data_dir=data_dir,cache_dir=cache_dir,loader=loader)

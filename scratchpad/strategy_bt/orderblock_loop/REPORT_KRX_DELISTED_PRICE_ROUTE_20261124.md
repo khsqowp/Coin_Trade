@@ -28,3 +28,15 @@ KRX는 상장폐지 종목의 일별 OHLCV가 있을 가능성을 보여주는 �
 - [KRX 홈페이지 이용약관](https://data.krx.co.kr/contents/MDC/INFO/informationController/MDCINFO003.cmd)
 - [KRX OPEN API 데이터 수신방법](https://openapi.krx.co.kr/contents/OPP/DATA/OPPDATA003.jsp)
 - [KRX 데이터 구입 안내](https://openapi.krx.co.kr/contents/OPP/DATA/OPPDATA001.jsp)
+
+## 2026-11-28 약관 재확인 보충
+
+2026-11-28에 KRX Data Marketplace의 현재 홈페이지 이용약관을 다시 읽었다. 약관 페이지에는 2026-08-29 시행이라고 적혀 있다.
+
+- 제10조 제2호는 자동화 수단을 이용한 정보의 무단 수집·복제·배포를 금지한다.
+- 제12조 제2호는 사이트 정보를 KRX의 사전 허락 없이 복사·복제·배포·전송·공중송신하는 것을 금지한다.
+- 제12조의2는 마켓데이터 상품의 구매·이용에 별도 상품 약관이 적용된다고 정한다.
+- 따라서 KRX 화면에 내려받기 기능이 있다는 사실만으로 개인 백테스트 목적의 로컬 복제·보관이 허용된다고 해석할 수 없다. 화면에서 사용자가 직접 받는 행위와 내려받은 자료를 장기 보관·가공하는 권리는 별개로 확인해야 한다. 이 연구 목적에 적용되는 사전 허락 또는 명확한 라이선스는 아직 확인되지 않았다.
+- 이번 보충 확인에서도 화면 데이터 다운로드, API 요청, 계정 생성, 가격 행 열람은 하지 않았다. 한국주식 가격 데이터 권리 게이트는 닫혀 있고 전략 테스트 입력으로 사용할 수 없다.
+
+근거: [KRX 홈페이지 이용약관 제10·12·12조의2](https://data.krx.co.kr/contents/MDC/INFO/informationController/MDCINFO003.cmd)

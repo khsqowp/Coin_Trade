@@ -1,7 +1,7 @@
 # Free / public historical crypto data sources (catalog)
 
-Compiled 2026-11-20 for personal backtesting research (not resold). Data lives OUTSIDE this repo at
-`/Users/user/CODE/trading_data/external/crypto/` (see `MANIFEST.csv` there). Downloader: `.../external/crypto/scripts/dl.py`.
+Compiled 2026-11-20 for personal backtesting research (not resold). Data lives only inside the repository at
+`/Users/user/CODE/Coin_Trade/trading_data/external/crypto/` (see `MANIFEST.csv` there). Downloader: `trading_data/external/crypto/scripts/dl.py`.
 "Verified" = reachability confirmed by HEAD/range/API request on 2026-11-20 (V = yes, U = from knowledge only, not verified).
 Value 1-5 = research value for our strategies (perp/funding/momentum/regime), given what we already hold.
 
@@ -47,7 +47,7 @@ Already held (do not re-download): Binance spot/perp/funding trade ticks 2026-10
 | Hyperliquid | hyperliquid-archive S3 (l2Book, asset_ctxs) | requester-pays / 403 | - | key/AWS requester pays | - | 403 | 3 | AWS phase 2 |
 | dYdX v4 | indexer candles/funding | 2023+ | KB-MB | free | API ToS | V | 2 | P3 |
 | Kraken | OHLCVT bulk download (support article; Google Drive link) + REST OHLC (720 candles only) | 2013+ spot | ~GB | free | Kraken ToS | V (article), bulk is Drive link | 2 | P3 |
-| Coinbase | Exchange REST candles (300/request) | 2015+ spot | KB per call | free | API ToS | V | 2 | P3 (BTC/ETH long daily history) |
+| Coinbase | Exchange REST candles (300/request; zero-trade intervals may be omitted; product history varies) | current/public product candles; historical coverage unverified | KB per call | public endpoint, no paid dataset call | Market Data Terms restrict AI/ML/algorithm development absent written consent | V | 2 | BLOCKED for AI-assisted strategy validation: 2018 30-asset PIT/full archive unproven; see `REPORT_COINBASE_EXCHANGE_2018_COVERAGE_20261124_1735KST.md` |
 | Bitstamp | REST OHLC (1000/req) | 2011+ | small | free | ToS | V | 2 | P3 |
 | Bitfinex | REST trades/hist, liquidations/hist, status/deriv (funding/OI of derivs) | trades full, liquidations recent (limit 2500/call) | small | free, no key | API ToS | V | 3 (liquidations) | collector going forward |
 
@@ -70,7 +70,7 @@ Already held (do not re-download): Binance spot/perp/funding trade ticks 2026-10
 
 ## Downloads in phase 1 (location)
 
-`/Users/user/CODE/trading_data/external/crypto/binance/<dataset>/<SYMBOL>/<YYYY-MM>.parquet` (zstd) plus
+`/Users/user/CODE/Coin_Trade/trading_data/external/crypto/binance/<dataset>/<SYMBOL>/<YYYY-MM>.parquet` (zstd) plus
 `misc/` (small API datasets, `MISC_MANIFEST.csv`) and `MANIFEST.csv` (path, rows, bytes, sha256, source_url, date_range).
 Notes: kline `open_time` is ms for futures; Binance spot switched to microseconds in 2025 (kept raw; normalise on load).
 Metrics are 5-minute rows, `create_time` as UTC string. Current month assembled from daily files up to 2026-11-19.

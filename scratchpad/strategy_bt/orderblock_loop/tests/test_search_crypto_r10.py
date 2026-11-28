@@ -5,12 +5,15 @@ import tempfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+import os
 
+import ledger_writer_lock
 from crypto import Bar, FundingEvent, Zone
 import search_crypto_r10 as r10
 
 H = r10.HOUR_MS
 F = r10.FOUR_HOUR_MS
+DATA_ROOT = Path("/Users/user/CODE/Coin_Trade/trading_data")
 
 
 def bar(ts, *, o=105.0, h=108.0, l=102.0, c=105.0):
@@ -76,23 +79,26 @@ class R10IdentityAndClockTests(unittest.TestCase):
         self.assertEqual(len(rows), 35)
         self.assertEqual({r[0] for r in rows}, set(symbols))
 
-    def test_synthetic_train_adapter_writes_external_cache_and_trial_record(self):
+    def test_synthetic_train_adapter_writes_repository_cache_and_trial_record(self):
         symbols=sorted(r10._expected_symbols())
         p=[bar(0)]
         c=[bar(i*H) for i in range(4)]
         def iterator(*,timeframe,**kwargs):
             bars=p if timeframe=="4h" else c
             return [(symbol,list(bars),{}) for symbol in symbols]
-        with tempfile.TemporaryDirectory(prefix="r10-synthetic-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="r10-synthetic-", dir=DATA_ROOT) as tmp:
             ledger=Path(tmp)/"TRAIN_TRIALS.csv"
+            ledger.write_text(",".join(r10.TRIAL_FIELDS)+"\n",encoding="utf-8")
             cache=Path(tmp)/"external-cache"
-            with patch.object(r10,"TRIAL_CSV_PATH",ledger):
+            with patch.dict(os.environ, {"TRADING_DATA_DIR": str(DATA_ROOT)}), \
+                    patch.object(r10,"TRIAL_CSV_PATH",ledger), \
+                    patch.object(ledger_writer_lock,"LEDGER_PATH",ledger):
                 result=r10._run_train_once(cache_dir=cache,
                     loader=SimpleNamespace(iter_train_bars=iterator))
             self.assertEqual(result["eligible_symbols"],35)
             event_path=Path(result["event_file"])
             self.assertTrue(event_path.is_file())
-            self.assertNotIn(str(r10.HERE),str(event_path))
+            self.assertTrue(event_path.is_relative_to(DATA_ROOT))
             with ledger.open(newline="",encoding="utf-8") as stream:
                 rows=list(csv.DictReader(stream))
             self.assertEqual(len(rows),1)

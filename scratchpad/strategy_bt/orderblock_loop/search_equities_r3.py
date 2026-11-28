@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+from ledger_writer_lock import locked_append, validate_append_target
 import hashlib
 import itertools
 import json
@@ -23,6 +24,8 @@ from data_access import EQUITY_COMMON_SPLIT_MS, load_bars
 from data_quality import SymbolQualityError, filter_equity_bars
 from equities import Bar, preregistered_costs
 from metrics import trade_metrics
+from research_paths import (require_trading_data_dir, require_within_repository,
+                            require_within_trading_data)
 from resource_guard import heavy_task
 
 ROOT = Path(__file__).resolve().parent
@@ -31,7 +34,9 @@ MARKETS = ("US", "KR")
 
 
 def _default_split_path() -> Path:
-    data_dir = Path(os.environ.get("TRADING_DATA_DIR") or (Path.home() / "CODE/Coin_Trade/trading_data"))
+    from research_paths import require_trading_data_dir
+
+    data_dir = require_trading_data_dir(os.environ.get("TRADING_DATA_DIR"))
     return data_dir / "cache/orderblock/equity_splits_r3.json"
 
 
@@ -296,6 +301,11 @@ def _source_code_sha256() -> str:
 
 
 def run(universe_path: Path, trials_path: Path, split_file: Path) -> list[dict[str, Any]]:
+    require_trading_data_dir(os.environ.get("TRADING_DATA_DIR"))
+    universe_path = require_within_repository(universe_path)
+    trials_path = require_within_repository(trials_path)
+    split_file = require_within_trading_data(split_file)
+    validate_append_target(trials_path)
     with universe_path.open(newline="", encoding="utf-8-sig") as handle:
         rows = list(csv.DictReader(handle))
     if not rows or not {"market", "symbol", "daily_path"}.issubset(rows[0]):
@@ -382,7 +392,15 @@ def run(universe_path: Path, trials_path: Path, split_file: Path) -> list[dict[s
     code_sha = _source_code_sha256()
     now = datetime.now(timezone.utc).isoformat()
     output = []
-    with trials_path.open("a", newline="", encoding="utf-8") as handle:
+    with locked_append(trials_path) as handle:
+        planned_ids = {f"R3-{market}-{rank:03d}"
+                       for market in requested_markets
+                       for rank in range(1, len(configs[market]) + 1)}
+        handle.seek(0)
+        existing_ids = {row.get("trial_id", "") for row in csv.DictReader(handle)}
+        if existing_ids.intersection(planned_ids):
+            raise ValueError("R3 trial IDs already exist; refusing duplicate append")
+        handle.seek(0, os.SEEK_END)
         writer = csv.DictWriter(handle, fieldnames=TRIAL_FIELDS)
         if handle.tell() == 0:
             writer.writeheader()

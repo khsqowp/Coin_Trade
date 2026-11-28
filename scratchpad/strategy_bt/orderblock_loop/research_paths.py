@@ -1,0 +1,80 @@
+"""Fail-closed path helpers for local strategy research runners."""
+
+from pathlib import Path
+import os
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+TRADING_DATA_ROOT = REPO_ROOT / "trading_data"
+
+
+def require_trading_data_dir(configured: str | None) -> Path:
+    """Return the canonical repository data root only for an exact env match."""
+    expected = TRADING_DATA_ROOT
+    if configured != str(expected):
+        raise RuntimeError(
+            "TRADING_DATA_DIR must exactly equal the repository trading_data directory"
+        )
+    if expected.is_symlink():
+        raise RuntimeError("canonical trading_data root must not be a symlink")
+    try:
+        resolved = expected.resolve(strict=True)
+    except OSError as exc:
+        raise RuntimeError("canonical trading_data root must exist") from exc
+    if resolved != expected or not resolved.is_dir():
+        raise RuntimeError("canonical trading_data root must resolve inside the repository")
+    return expected
+
+
+def require_within_trading_data(path: Path) -> Path:
+    """Reject lexical escapes and symlinks before any target path is followed."""
+    root = TRADING_DATA_ROOT
+    if root.is_symlink():
+        raise RuntimeError("canonical trading_data root must not be a symlink")
+    candidate = Path(path)
+    if not candidate.is_absolute():
+        candidate = root / candidate
+    try:
+        relative = candidate.relative_to(root)
+    except ValueError as exc:
+        raise RuntimeError("research input/output path is outside canonical trading_data") from exc
+    if any(part == ".." for part in relative.parts):
+        raise RuntimeError("research input/output path contains parent traversal")
+    current = root
+    for part in relative.parts:
+        current = current / part
+        if current.is_symlink():
+            raise RuntimeError("research input/output path crosses a symlink")
+    if candidate != root and root not in candidate.parents:
+        raise RuntimeError("research input/output path escaped the canonical data directory")
+    return candidate
+
+
+def require_within_repository(path: Path) -> Path:
+    """Reject paths outside the checkout or crossing a symlink."""
+    root = REPO_ROOT
+    if root.is_symlink():
+        raise RuntimeError("repository root must not be a symlink")
+    candidate = Path(path)
+    if not candidate.is_absolute():
+        candidate = root / candidate
+    try:
+        relative = candidate.relative_to(root)
+    except ValueError as exc:
+        raise RuntimeError("research path is outside the repository") from exc
+    if any(part == ".." for part in relative.parts):
+        raise RuntimeError("research path contains parent traversal")
+    current = root
+    for part in relative.parts:
+        current = current / part
+        if current.is_symlink():
+            raise RuntimeError("research path crosses a symlink")
+    return candidate
+
+
+def create_exclusive_data_file(path: Path) -> int:
+    """Create a new data artifact without following links or overwriting."""
+    target = require_within_trading_data(path)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if not nofollow:
+        raise RuntimeError("exclusive output requires O_NOFOLLOW support")
+    return os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o600)

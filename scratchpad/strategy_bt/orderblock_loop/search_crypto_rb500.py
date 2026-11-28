@@ -7,6 +7,8 @@ lock helpers of search_crypto_r33_delayed_sweep_bos. No test-period data is read
 """
 from __future__ import annotations
 
+from research_paths import require_trading_data_dir
+
 import bisect
 import csv
 import hashlib
@@ -522,6 +524,8 @@ def append_ledger_locked(records, expected_rows, ledger_path):
     for record in records:
         writer.writerow(record)
     payload = buffer.getvalue().encode()
+    from ledger_writer_lock import acquire_process_writer_lock
+    acquire_process_writer_lock(nonblocking=True)
     fd = os.open(ledger_path, os.O_WRONLY | os.O_APPEND)
     try:
         import fcntl
@@ -544,7 +548,7 @@ def run(commit: bool, configs=None, workers: int = 10):
     import search_crypto as common
     import search_crypto_r19_match_attrition_audit as r19
     import search_crypto_r33_delayed_sweep_bos as r33
-    data_root = Path(os.environ.get("TRADING_DATA_DIR", Path.home() / "CODE/trading_data")).expanduser()
+    data_root = require_trading_data_dir(os.environ.get("TRADING_DATA_DIR"))
     configs = GRID if configs is None else configs
     if commit:
         r19._assert_no_ledger_writer()

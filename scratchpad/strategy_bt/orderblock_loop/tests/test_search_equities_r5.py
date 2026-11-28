@@ -1,6 +1,7 @@
 import csv
 import json
 import math
+import os
 import tempfile
 import unittest
 from datetime import date, datetime, timedelta, timezone
@@ -15,6 +16,13 @@ from search_equities_r5 import (Membership, NEW_CANDIDATES, _append_trials, _ind
 
 
 class SearchEquitiesR5Tests(unittest.TestCase):
+    @staticmethod
+    def temporary_directory():
+        data_root = Path(os.environ["TRADING_DATA_DIR"])
+        temp_root = data_root / "cache/orderblock/equity_r5_tests"
+        temp_root.mkdir(parents=True, exist_ok=True)
+        return tempfile.TemporaryDirectory(dir=temp_root)
+
     @staticmethod
     def quality_frame(count=40, bad_positions=()):
         day = datetime(2010, 1, 4, tzinfo=timezone.utc)
@@ -41,7 +49,7 @@ class SearchEquitiesR5Tests(unittest.TestCase):
         self.assertIsInstance(simulate_e3("E3-A", bars, "US")[0], list)
 
     def test_quality_exclusion_is_per_symbol_and_trial_metrics_are_aggregated(self):
-        with tempfile.TemporaryDirectory() as temp:
+        with self.temporary_directory() as temp:
             root = Path(temp)
             universe, membership, trial_path = root / "universe.csv", root / "membership.csv", root / "trials.csv"
             universe.write_text("market,symbol,daily_path\nUS,BAD,bad.csv\nUS,GOOD,good.csv\n")
@@ -67,7 +75,7 @@ class SearchEquitiesR5Tests(unittest.TestCase):
             self.assertEqual(metric["symbols_data_error"], 0)
 
     def test_unexpected_symbol_error_is_recorded_and_run_continues(self):
-        with tempfile.TemporaryDirectory() as temp:
+        with self.temporary_directory() as temp:
             root = Path(temp)
             universe, membership, trial_path = root / "universe.csv", root / "membership.csv", root / "trials.csv"
             universe.write_text("market,symbol,daily_path\nUS,BROKEN,bad.csv\nUS,GOOD,good.csv\n")
@@ -93,7 +101,7 @@ class SearchEquitiesR5Tests(unittest.TestCase):
             self.assertTrue(all(metric["symbols_data_error"] == 1 for metric in metrics))
 
     def test_membership_market_labels_normalize_and_fail_closed(self):
-        with tempfile.TemporaryDirectory() as temp:
+        with self.temporary_directory() as temp:
             path = Path(temp) / "membership.csv"
             header = "market,symbol,alive_from,alive_through,source,source_asof\n"
             rows = [f"{market},KR{i},2000-01-01,2010-01-01,official,2020-01-01"
@@ -316,7 +324,7 @@ class SearchEquitiesR5Tests(unittest.TestCase):
         self.assertIsNone(indicators["mfi"][29])
 
     def test_trial_writer_keeps_shared_schema_and_code_hash(self):
-        with tempfile.TemporaryDirectory() as temp:
+        with self.temporary_directory() as temp:
             path = Path(temp) / "trials.csv"
             _append_trials([{"market": "US", "strategy": "E3-A",
                              "parameters": {"candidate": "E3-A"}}], path)
@@ -326,6 +334,9 @@ class SearchEquitiesR5Tests(unittest.TestCase):
             self.assertEqual(len(rows[0]), 11)
             self.assertEqual(rows[0]["round"], "R5")
             self.assertEqual(len(rows[0]["code_sha256"]), 64)
+            with self.assertRaisesRegex(ValueError, "already exist"):
+                _append_trials([{"market": "US", "strategy": "E3-A",
+                                 "parameters": {"candidate": "E3-A"}}], path)
 
 
 if __name__ == "__main__":

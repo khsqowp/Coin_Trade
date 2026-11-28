@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+from ledger_writer_lock import locked_append, validate_append_target
 import hashlib
 import json
 import math
@@ -23,6 +24,8 @@ from data_access import EQUITY_COMMON_SPLIT_MS
 from equities import Bar, Trade, preregistered_costs
 from data_quality import SymbolQualityError, filter_equity_bars
 from resource_guard import heavy_task
+from research_paths import (require_trading_data_dir, require_within_repository,
+                            require_within_trading_data)
 
 ROOT = Path(__file__).resolve().parent
 MEMBERSHIP_FIELDS = {"market", "symbol", "alive_from", "alive_through", "source", "source_asof"}
@@ -486,6 +489,7 @@ def _e3j_portfolio_metrics(symbol_bars: dict[str, list[Bar]],
 
 
 def _append_trials(rows: list[dict[str, object]], trials_path: Path) -> None:
+    validate_append_target(trials_path)
     if trials_path.exists() and trials_path.stat().st_size:
         with trials_path.open(newline="", encoding="utf-8") as handle:
             if next(csv.reader(handle)) != TRIAL_FIELDS:
@@ -496,7 +500,13 @@ def _append_trials(rows: list[dict[str, object]], trials_path: Path) -> None:
         digest.update(name.encode() + b"\0" + (ROOT / name).read_bytes())
     code_sha, prereg_sha = digest.hexdigest(), hashlib.sha256((ROOT / "PREREG.md").read_bytes()).hexdigest()
     now = datetime.now(timezone.utc).isoformat()
-    with trials_path.open("a", newline="", encoding="utf-8") as handle:
+    with locked_append(trials_path) as handle:
+        planned_ids = {f"R5-{row['market']}-{row['strategy']}" for row in rows}
+        handle.seek(0)
+        existing_ids = {row.get("trial_id", "") for row in csv.DictReader(handle)}
+        if existing_ids.intersection(planned_ids):
+            raise ValueError("R5 trial IDs already exist; refusing duplicate append")
+        handle.seek(0, os.SEEK_END)
         writer = csv.DictWriter(handle, fieldnames=TRIAL_FIELDS)
         if handle.tell() == 0:
             writer.writeheader()
@@ -512,6 +522,13 @@ def _append_trials(rows: list[dict[str, object]], trials_path: Path) -> None:
 
 def run(universe_path: Path, membership_path: Path, split_file: Path,
         survivors_only: bool = False, trials_path: Path | None = None) -> list[dict[str, object]]:
+    require_trading_data_dir(os.environ.get("TRADING_DATA_DIR"))
+    universe_path = require_within_repository(universe_path)
+    membership_path = require_within_repository(membership_path)
+    split_file = require_within_trading_data(split_file)
+    if trials_path is not None:
+        trials_path = require_within_repository(trials_path)
+        validate_append_target(trials_path)
     from search_equities_r3 import _load_train
     memberships = load_membership(membership_path)
     with universe_path.open(newline="", encoding="utf-8-sig") as handle:

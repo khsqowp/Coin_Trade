@@ -33,3 +33,7 @@ _moved_from_CODE_*/
 /trading_data/
 state/
 /trading_data
+/chart_predictor/data
+/.rs_cache
+/scratchpad/bb_stoch_stc
+/graphify-out/

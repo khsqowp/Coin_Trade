@@ -1,6 +1,8 @@
 """Preregistered R9 crypto OB sweep/reclaim strategy; TRAIN only."""
 from __future__ import annotations
 
+from research_paths import require_trading_data_dir
+
 import argparse
 import csv
 import hashlib
@@ -11,6 +13,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 import os
 
+from ledger_writer_lock import acquire_process_writer_lock, open_locked_append
 import search_crypto as common
 from crypto import (
     Bar, FundingEvent, Setup, Trade, Zone, _atr, r4_zones,
@@ -608,7 +611,7 @@ def _code_hash() -> str:
     digest = hashlib.sha256()
     for name in ("crypto.py", "search_crypto.py", "search_crypto_r9.py",
                  "data_access.py", "metrics.py", "resource_guard.py",
-                 "universe/CRYPTO_35.csv"):
+                 "universe/CRYPTO_35.csv", "ledger_writer_lock.py"):
         digest.update((HERE / name).read_bytes())
     return digest.hexdigest()
 
@@ -650,14 +653,14 @@ def _append(result: dict, fingerprint: str, event_file: str, code_sha: str,
                               separators=(",", ":")),
         "rank": "", "notes": f"status={result['status']}; train_input_fingerprint={fingerprint}",
     }
-    has_rows = common.CSV_PATH.exists() and common.CSV_PATH.stat().st_size > 0
-    if has_rows:
-        with common.CSV_PATH.open(newline="", encoding="utf-8") as stream:
-            if tuple(next(csv.reader(stream))) != common.FIELDS:
-                raise ValueError("TRAIN_TRIALS.csv schema mismatch")
-    with common.CSV_PATH.open("a", newline="", encoding="utf-8") as stream:
+    with open_locked_append(common.CSV_PATH, nonblocking=True) as stream:
+        stream.seek(0)
+        existing_fields = next(csv.reader(stream), None)
+        if existing_fields is not None and tuple(existing_fields) != common.FIELDS:
+            raise ValueError("TRAIN_TRIALS.csv schema mismatch")
+        stream.seek(0, 2)
         writer = csv.DictWriter(stream, fieldnames=common.FIELDS)
-        if not has_rows:
+        if existing_fields is None:
             writer.writeheader()
         writer.writerow(row)
 
@@ -685,6 +688,7 @@ def _already_recorded(code_sha: str, grid_hash: str, fingerprint: str,
 
 
 def run() -> dict:
+    acquire_process_writer_lock(nonblocking=True)
     from resource_guard import heavy_task
 
     code_sha = _verified_loaded_code_hash()
@@ -708,7 +712,7 @@ def run() -> dict:
             raise RuntimeError(
                 "matching R9 code/grid/TRAIN/prereg fingerprint already recorded"
             )
-        cache = Path(os.environ.get("TRADING_DATA_DIR", Path.home() / "CODE/trading_data"))
+        cache = require_trading_data_dir(os.environ.get("TRADING_DATA_DIR"))
         output = cache / "cache/orderblock"
         event_path = output / f"r9-events-{datetime.now(timezone.utc):%Y%m%dT%H%M%SZ}-{uuid.uuid4().hex[:8]}.jsonl"
         stream = None

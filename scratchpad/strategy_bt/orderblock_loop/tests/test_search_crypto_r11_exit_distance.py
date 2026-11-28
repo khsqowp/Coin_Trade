@@ -6,8 +6,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import ledger_writer_lock
 import search_crypto as common
 import search_crypto_r11_exit_distance as r11
+
+DATA_ROOT = Path("/Users/user/CODE/Coin_Trade/trading_data")
 
 
 class SearchCryptoR11ExitDistanceTests(unittest.TestCase):
@@ -23,7 +26,7 @@ class SearchCryptoR11ExitDistanceTests(unittest.TestCase):
         self.assertEqual(digest, r11.PREREG_SHA256)
 
     def test_run_fails_closed_when_preregistration_hash_changes(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(dir=DATA_ROOT) as directory:
             altered = Path(directory) / "prereg.md"
             altered.write_text("modified preregistration", encoding="utf-8")
             with patch.object(r11, "PREREG_PATH", altered):
@@ -33,9 +36,11 @@ class SearchCryptoR11ExitDistanceTests(unittest.TestCase):
     def test_append_writes_one_r11_trial_using_standard_ledger_schema(self):
         config = r11.CONFIGS[0]
         result = {"status": "completed", "trades": 123, "expectancy_bps": 16.0}
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(dir=DATA_ROOT) as directory:
             ledger = Path(directory) / "ledger.csv"
-            with patch.object(common, "CSV_PATH", ledger):
+            ledger.write_text(",".join(common.FIELDS) + "\n", encoding="utf-8")
+            with patch.object(common, "CSV_PATH", ledger), \
+                    patch.object(ledger_writer_lock, "LEDGER_PATH", ledger):
                 r11._append(config, result, "fingerprint", "grid", "code")
             with ledger.open(newline="", encoding="utf-8") as stream:
                 rows = list(csv.DictReader(stream))
@@ -49,7 +54,7 @@ class SearchCryptoR11ExitDistanceTests(unittest.TestCase):
     def test_registered_trials_require_exact_grid_code_fingerprint_and_prereg(self):
         config = r11.CONFIGS[0]
         definition = json.dumps(config, sort_keys=True, separators=(",", ":"))
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(dir=DATA_ROOT) as directory:
             ledger = Path(directory) / "ledger.csv"
             with ledger.open("w", newline="", encoding="utf-8") as stream:
                 writer = csv.DictWriter(stream, fieldnames=common.FIELDS)

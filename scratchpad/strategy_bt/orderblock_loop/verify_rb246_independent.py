@@ -3,25 +3,33 @@
 
 Written from PREREG_RB500_COIN.md only (section 3 F4, section 4-6 execution/cost/gate rules).
 TRAIN ONLY: every bar used has open_time + 4h <= 2023-11-06 16:00Z (enforced by a pyarrow
-filter on read). Read-only with respect to the ledger. Results are written to the session
-scratchpad, never to the ledger.
+filter on read). Read-only with respect to the ledger. Results are written under the canonical
+repository data directory, never to the ledger.
 """
 import json
 import math
 import os
 import sys
 from datetime import datetime, timezone
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 from scipy.stats import norm
 
-BASE = "/Users/user/CODE/Coin_Trade/trading_data"
-BARS_DIR = f"{BASE}/cache/orderblock/bars/4h"
-FUND_DIR = f"{BASE}/external/crypto/binance/um_fundingRate"
-UNIV_CSV = "/Users/user/CODE/Coin_Trade/scratchpad/strategy_bt/orderblock_loop/universe/CRYPTO_35.csv"
-OUT = "/private/tmp/claude-501/-Users-user-CODE-Ochestration/ee6baff2-9664-4b9e-9a9e-5f263219aa7c/scratchpad/rb246_out"
+from research_paths import require_trading_data_dir, require_within_trading_data
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+BASE = REPO_ROOT / "trading_data"
+BARS_DIR = BASE / "cache/orderblock/bars/4h"
+FUND_DIR = BASE / "external/crypto/binance/um_fundingRate"
+UNIV_CSV = Path(__file__).resolve().parent / "universe" / "CRYPTO_35.csv"
+OUT = BASE / "cache/orderblock/rb246_out"
+
+
+def require_data_root() -> Path:
+    return require_trading_data_dir(os.environ.get("TRADING_DATA_DIR"))
 
 TF = 4 * 3600 * 1000
 DAY = 24 * 3600 * 1000
@@ -53,15 +61,18 @@ def f4_grid():
 
 # ---------------------------------------------------------------- data
 def load_universe():
+    require_data_root()
     return pd.read_csv(UNIV_CSV)["symbol"].tolist()
 
 
 def load_panel(syms, cutoff=CUTOFF):
     """Aligned 4h panel on a common grid. Only complete bars with open+4h <= cutoff."""
+    require_data_root()
     frames = {}
     for s in syms:
+        bar_path = require_within_trading_data(BARS_DIR / f"{s}.parquet")
         t = pq.read_table(
-            f"{BARS_DIR}/{s}.parquet",
+            bar_path,
             columns=["open_time", "open", "high", "low", "close", "complete"],
             filters=[("open_time", "<=", cutoff - TF)],
         ).to_pandas()
@@ -96,15 +107,17 @@ def load_panel(syms, cutoff=CUTOFF):
 
 
 def load_funding(sym, cutoff=CUTOFF):
-    d = f"{FUND_DIR}/{sym}"
+    require_data_root()
+    d = require_within_trading_data(FUND_DIR / sym)
     if not os.path.isdir(d):
         return None
     parts = []
     for f in sorted(os.listdir(d)):
         if not f.endswith(".parquet") or f[:7] > "2023-11":
             continue
+        funding_path = require_within_trading_data(d / f)
         parts.append(
-            pq.read_table(f"{d}/{f}", columns=["calc_time", "last_funding_rate"],
+            pq.read_table(funding_path, columns=["calc_time", "last_funding_rate"],
                           filters=[("calc_time", "<", cutoff)]).to_pandas()
         )
     if not parts:

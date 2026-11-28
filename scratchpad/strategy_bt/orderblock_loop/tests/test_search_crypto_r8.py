@@ -1,5 +1,6 @@
 import csv
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -139,7 +140,10 @@ class SearchCryptoR8Tests(unittest.TestCase):
 
     def test_resume_requires_matching_train_input_fingerprint(self):
         fields = ("round", "parameter_grid_hash", "code_sha256", "metric")
-        with tempfile.TemporaryDirectory() as directory:
+        data_root = Path(os.environ["TRADING_DATA_DIR"]).resolve(strict=True)
+        temp_root = data_root / "cache/orderblock/r8_reader_tests"
+        temp_root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=temp_root) as directory:
             ledger = Path(directory) / "ledger.csv"
             with ledger.open("w", newline="", encoding="utf-8") as stream:
                 writer = csv.DictWriter(stream, fieldnames=fields)
@@ -165,7 +169,10 @@ class SearchCryptoR8Tests(unittest.TestCase):
 
     def test_resume_ignores_malformed_or_missing_fingerprint_metrics(self):
         fields = ("round", "parameter_grid_hash", "code_sha256", "metric")
-        with tempfile.TemporaryDirectory() as directory:
+        data_root = Path(os.environ["TRADING_DATA_DIR"]).resolve(strict=True)
+        temp_root = data_root / "cache/orderblock/r8_reader_tests"
+        temp_root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=temp_root) as directory:
             ledger = Path(directory) / "ledger.csv"
             with ledger.open("w", newline="", encoding="utf-8") as stream:
                 writer = csv.DictWriter(stream, fieldnames=fields)

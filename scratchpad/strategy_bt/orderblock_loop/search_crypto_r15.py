@@ -10,6 +10,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+from ledger_writer_lock import acquire_process_writer_lock, open_locked_append
 import search_crypto as common
 import search_crypto_r14 as r14
 from resource_guard import heavy_task
@@ -87,7 +88,7 @@ def _code_hash():
     names = (
         "crypto.py", "search_crypto.py", "search_crypto_r14.py",
         "search_crypto_r15.py", "data_access.py", "metrics.py",
-        "resource_guard.py", "PREREG.md",
+        "resource_guard.py", "PREREG.md", "ledger_writer_lock.py",
         "PREREG_R15_LOCAL_4H_TREND_ALIGNMENT.md", "universe/CRYPTO_35.csv",
     )
     digest = hashlib.sha256()
@@ -138,19 +139,20 @@ def _append(result, fingerprint, denominator, grid_hash, code_sha, prereg_sha):
         "metric": json.dumps(metric, sort_keys=True, separators=(",", ":")),
         "rank": "", "notes": "R15 single preregistered TRAIN diagnostic; not a G decision",
     }
-    exists = common.CSV_PATH.exists() and common.CSV_PATH.stat().st_size > 0
-    if exists:
-        with common.CSV_PATH.open(newline="", encoding="utf-8") as stream:
-            if tuple(next(csv.reader(stream))) != common.FIELDS:
-                raise ValueError("TRAIN_TRIALS.csv schema mismatch")
-    with common.CSV_PATH.open("a", newline="", encoding="utf-8") as stream:
+    with open_locked_append(common.CSV_PATH, nonblocking=True) as stream:
+        stream.seek(0)
+        existing_fields = next(csv.reader(stream), None)
+        if existing_fields is not None and tuple(existing_fields) != common.FIELDS:
+            raise ValueError("TRAIN_TRIALS.csv schema mismatch")
+        stream.seek(0, 2)
         writer = csv.DictWriter(stream, fieldnames=common.FIELDS)
-        if not exists:
+        if existing_fields is None:
             writer.writeheader()
         writer.writerow(record)
 
 
 def run():
+    acquire_process_writer_lock(nonblocking=True)
     import data_access
 
     prereg_sha = hashlib.sha256(PREREG_PATH.read_bytes()).hexdigest()

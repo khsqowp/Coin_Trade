@@ -354,7 +354,8 @@ def simulate_trade(bars: Sequence[Bar], setup: Setup, *, funding: Mapping[int, F
                    slippage_bps_per_side: float = 2.0,
                    bar_duration_ms: int | None = None,
                    validated: bool = False,
-                   funding_order_policy: Literal["fail_closed", "adverse_only"] = "fail_closed") -> Trade | None:
+                   funding_order_policy: Literal["fail_closed", "adverse_only"] = "fail_closed",
+                   forced_exit: tuple[int, float] | None = None) -> Trade | None:
     """Simulate stop/target/time exit and signed funding for a single setup.
 
     Funding mapping keys are exact UTC settlement timestamps, including events
@@ -362,6 +363,9 @@ def simulate_trade(bars: Sequence[Bar], setup: Setup, *, funding: Mapping[int, F
     position was not held just before settlement. If a stop/target exit occurs
     inside the same candle as a funding event, event order is unknowable and
     the trade is marked unscorable.
+    A forced exit executes at a complete candle's open before checking that
+    candle's subsequent high/low path; it models a close-to-next-open market
+    exit without synthesizing a take-profit barrier.
     Returns None when a required next-open time exit is outside the supplied
     series; it never fabricates a close fill.
     """
@@ -385,6 +389,13 @@ def simulate_trade(bars: Sequence[Bar], setup: Setup, *, funding: Mapping[int, F
         return None
     if setup.entry_price != bars[setup.entry_index].open:
         raise ValueError("setup entry price must equal the actual next-bar open")
+    if forced_exit is not None:
+        forced_index, forced_price = forced_exit
+        if (not isinstance(forced_index, int) or forced_index < setup.entry_index
+                or forced_index >= setup.entry_index + max_holding_bars
+                or forced_index >= len(bars) or not bars[forced_index].complete
+                or not isfinite(forced_price) or forced_price != bars[forced_index].open):
+            raise ValueError("forced exit must use a complete bar's exact open")
     stop_gap = setup.entry_price <= setup.stop if setup.zone.direction == "long" else setup.entry_price >= setup.stop
     if stop_gap:
         return None
@@ -397,6 +408,9 @@ def simulate_trade(bars: Sequence[Bar], setup: Setup, *, funding: Mapping[int, F
         i = eligible[pos]
         bar = bars[i]
         long = setup.zone.direction == "long"
+        if forced_exit is not None and i == forced_exit[0]:
+            exit_index, exit_price, reason = i, forced_exit[1], "time"
+            break
         stop_gap = bar.open <= setup.stop if long else bar.open >= setup.stop
         stop_hit = bar.low <= setup.stop if long else bar.high >= setup.stop
         target_hit = bar.high >= setup.target if long else bar.low <= setup.target

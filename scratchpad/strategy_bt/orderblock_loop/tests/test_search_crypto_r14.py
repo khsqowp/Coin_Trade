@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import ledger_writer_lock
 from crypto import Bar, Setup, Zone, r4_zones, simulate_trade
 import search_crypto_r14 as r14
 
@@ -28,7 +29,9 @@ class SearchCryptoR14Tests(unittest.TestCase):
     def test_preflight_failure_sentinel_is_append_only_and_explicit(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "ledger.csv"
-            with patch.object(r14.common, "CSV_PATH", path):
+            path.write_text(",".join(r14.common.FIELDS) + "\n", encoding="utf-8")
+            with patch.object(r14.common, "CSV_PATH", path), \
+                    patch.object(ledger_writer_lock, "LEDGER_PATH", path):
                 r14._record_preflight_failure()
             with path.open(newline="", encoding="utf-8") as stream:
                 rows = list(csv.DictReader(stream))

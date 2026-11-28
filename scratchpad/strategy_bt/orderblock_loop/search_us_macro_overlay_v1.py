@@ -18,6 +18,8 @@ from pathlib import Path
 from statistics import mean, stdev
 from typing import Iterable, Mapping, Sequence
 
+from research_paths import require_trading_data_dir, require_within_trading_data
+
 FREEZE_CUTOFF = date(2026, 5, 31)
 US_ONE_WAY_COST_BPS = 10.0
 DEFAULT_OUTPUT_ROOT = "cache/orderblock/us_macro_overlay_v1"
@@ -565,8 +567,7 @@ def _validate_source_metadata(
     TRAIN inputs supplied to this module are checked against hashes in the
     pinned manifest instead.
     """
-    data_root = Path(os.path.realpath(os.path.expanduser(
-        os.environ.get("TRADING_DATA_DIR", "~/CODE/trading_data"))))
+    data_root = require_trading_data_dir(os.environ.get("TRADING_DATA_DIR"))
     if set(metadata) != set(SOURCE_NAMES):
         raise ValueError(f"source metadata must contain exactly {SOURCE_NAMES}")
     if (len(EXPECTED_SOURCE_MANIFEST_SHA256) != 64
@@ -577,9 +578,7 @@ def _validate_source_metadata(
     first = metadata[SOURCE_NAMES[0]]
     if any(field not in first for field in SOURCE_META_FIELDS):
         raise ValueError("source provenance missing fields for spy")
-    manifest_path = Path(str(first["manifest_path"])).expanduser().resolve()
-    if os.path.commonpath((str(data_root), str(manifest_path))) != str(data_root):
-        raise ValueError("cutoff source manifest is outside TRADING_DATA_DIR")
+    manifest_path = require_within_trading_data(Path(str(first["manifest_path"])))
     if not manifest_path.is_file() or manifest_path.stat().st_size > SOURCE_MANIFEST_MAX_BYTES:
         raise ValueError("cutoff source manifest is missing or exceeds metadata size limit")
     manifest_bytes = manifest_path.read_bytes()
@@ -614,9 +613,7 @@ def _validate_source_metadata(
         if not isinstance(summary, dict) or not required_summary.issubset(summary):
             raise ValueError(f"cutoff manifest summary is incomplete for {source_name}")
         for key in ("source_path", "snapshot_path"):
-            path = Path(str(summary[key])).expanduser().resolve()
-            if os.path.commonpath((str(data_root), str(path))) != str(data_root):
-                raise ValueError(f"{source_name} {key} is outside TRADING_DATA_DIR")
+            path = require_within_trading_data(Path(str(summary[key])))
             summary[key] = str(path)
         snapshot_path = Path(str(summary["snapshot_path"]))
         if not snapshot_path.is_file():
@@ -658,7 +655,7 @@ def _validate_source_metadata(
             if normalized_sha256[source_name] != summary["normalized_sha256"]:
                 raise ValueError(f"supplied TRAIN input does not match frozen {source_name} snapshot")
 
-        transform_path = Path(str(source["transform_path"])).expanduser().resolve()
+        transform_path = require_within_trading_data(Path(str(source["transform_path"])))
         if not transform_path.is_file():
             raise ValueError(f"normalization transform file is missing for {source_name}")
         transform_digest = _file_sha256(transform_path)
@@ -808,16 +805,17 @@ def write_train_results(results: Sequence[Mapping[str, object]], *,
                or any(char not in "0123456789abcdef" for char in str(digest).lower())
                for digest in digests):
             raise ValueError("result artifact contains an invalid reproducibility hash")
-    data_root = os.path.realpath(os.path.expanduser(
-        os.environ.get("TRADING_DATA_DIR", "~/CODE/trading_data")))
+    data_root = require_trading_data_dir(os.environ.get("TRADING_DATA_DIR"))
     if output_path is None:
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        target = os.path.join(data_root, DEFAULT_OUTPUT_ROOT, f"train_{stamp}.json")
+        target = data_root / DEFAULT_OUTPUT_ROOT / f"train_{stamp}.json"
     else:
-        target = os.path.realpath(os.path.expanduser(output_path))
-    if os.path.commonpath((data_root, target)) != data_root or target == data_root:
+        target = Path(output_path)
+    target = require_within_trading_data(target)
+    if target == data_root:
         raise ValueError("result output must be below TRADING_DATA_DIR")
-    os.makedirs(os.path.dirname(target), exist_ok=True)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target = require_within_trading_data(target)
     payload = {"schema_version": 1, "window": "train", "results": list(results)}
     encoded = json.dumps(payload, indent=2, sort_keys=True, default=str) + "\n"
     # Exclusive creation preserves prior research artifacts and rejects a

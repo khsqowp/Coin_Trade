@@ -8,6 +8,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pyarrow as pa
+import pyarrow.parquet as pq
+
 import search_crypto as common
 import search_crypto_r14 as r14
 import search_crypto_r37_fresh_ob_retest as r37
@@ -16,6 +19,11 @@ from crypto import Bar, Zone
 
 H = r14.DURATION_MS
 H4 = r14.ZONE_DURATION_MS
+DATA_ROOT = Path("/Users/user/CODE/Coin_Trade/trading_data")
+
+
+def temporary_data_dir():
+    return tempfile.TemporaryDirectory(dir=DATA_ROOT)
 
 
 def bar(i, open_, high, low, close, *, complete=True, timestamp=None):
@@ -228,15 +236,13 @@ class ApproachFilterTests(unittest.TestCase):
         class MetadataTable:
             schema = SimpleNamespace(names=["open_time", "complete"])
 
-            def __init__(self, complete):
-                self.complete = complete
-
             def column(self, name):
-                return SimpleNamespace(to_pylist=lambda: self.complete)
+                values = {"open_time": [r38.CUTOFF_MS - H], "complete": [True]}
+                return SimpleNamespace(to_pylist=lambda: values[name])
 
         def reader(path, *, columns, filters):
             calls.append((path, columns, filters))
-            return MetadataTable([True, False])
+            return MetadataTable()
 
         self.assertTrue(r38._metadata_has_complete_cutoff_bar(
             "fake.parquet", "1h", reader))
@@ -247,16 +253,62 @@ class ApproachFilterTests(unittest.TestCase):
         class MetadataTable:
             schema = SimpleNamespace(names=["open_time", "complete"])
 
-            def column(self, _name):
-                return SimpleNamespace(to_pylist=lambda: [False, False])
+            def column(self, name):
+                values = {"open_time": [r38.CUTOFF_MS - H4],
+                          "complete": [False]}
+                return SimpleNamespace(to_pylist=lambda: values[name])
 
         self.assertFalse(r38._metadata_has_complete_cutoff_bar(
             "fake.parquet", "4h", lambda *_a, **_kw: MetadataTable()))
 
+    def test_cutoff_metadata_reader_rejects_reader_ignoring_post_cutoff_filter(self):
+        class MetadataTable:
+            schema = SimpleNamespace(names=["open_time", "complete"])
+
+            def column(self, name):
+                values = {"open_time": [r38.CUTOFF_MS - H + 1],
+                          "complete": [True]}
+                return SimpleNamespace(to_pylist=lambda: values[name])
+
+        self.assertFalse(r38._metadata_has_complete_cutoff_bar(
+            "fake.parquet", "1h", lambda *_a, **_kw: MetadataTable()))
+
+    def test_cutoff_metadata_reads_only_synthetic_parquet_metadata_columns(self):
+        with temporary_data_dir() as tmp:
+            path = Path(tmp) / "synthetic.parquet"
+            pq.write_table(pa.table({
+                "open_time": [r38.CUTOFF_MS - H, r38.CUTOFF_MS - H + 1],
+                "complete": [True, True],
+            }), path)
+            self.assertTrue(r38._metadata_has_complete_cutoff_bar(path, "1h"))
+
+    def test_data_root_requires_exact_repository_path(self):
+        with patch.dict("os.environ", {}, clear=True):
+            with self.assertRaisesRegex(RuntimeError, "TRADING_DATA_DIR"):
+                r38._configured_data_root()
+        with patch.dict("os.environ", {"TRADING_DATA_DIR": "/wrong/path"}):
+            with self.assertRaisesRegex(RuntimeError, "TRADING_DATA_DIR"):
+                r38._configured_data_root()
+        with patch.dict("os.environ", {"TRADING_DATA_DIR": str(DATA_ROOT)}):
+            self.assertEqual(r38._configured_data_root(), DATA_ROOT)
+
+    def test_code_manifest_covers_transitive_local_import_sources(self):
+        required = {
+            "crypto.py", "data_access.py", "metrics.py", "resource_guard.py",
+            "search_crypto.py", "search_crypto_r14.py", "search_crypto_r15.py",
+            "search_crypto_r18_ob_matched_candle.py",
+            "search_crypto_r19_match_attrition_audit.py",
+            "search_crypto_r27_bos_fvg_confluence.py",
+            "search_crypto_r29_bos_taker_flow.py",
+            "search_crypto_r37_fresh_ob_retest.py",
+            "trial_ledger_compaction.py",
+        }
+        self.assertTrue(required.issubset(set(r38.CODE_FILES)))
+
 
 class RunnerSafetyTests(unittest.TestCase):
     def test_duplicate_round_rejected_before_market_loader(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with temporary_data_dir() as tmp:
             ledger = Path(tmp) / "TRAIN_TRIALS.csv"
             with ledger.open("w", newline="", encoding="utf-8") as stream:
                 writer = csv.DictWriter(stream, fieldnames=common.FIELDS)
@@ -267,7 +319,7 @@ class RunnerSafetyTests(unittest.TestCase):
                     r38._ledger_state()
 
     def test_row_count_mismatch_fails_before_data_or_append(self):
-        with tempfile.TemporaryDirectory() as tmp, \
+        with temporary_data_dir() as tmp, \
                 patch.object(r38.r19, "_assert_no_ledger_writer"), \
                 patch.object(r38, "_ledger_state", return_value=r38.EXPECTED_ROWS - 1), \
                 patch.object(r38, "_append") as append, \
@@ -279,7 +331,7 @@ class RunnerSafetyTests(unittest.TestCase):
         append.assert_not_called()
 
     def test_prereg_hash_mismatch_fails_before_data_or_append(self):
-        with tempfile.TemporaryDirectory() as tmp, \
+        with temporary_data_dir() as tmp, \
                 patch.object(r38.r19, "_assert_no_ledger_writer"), \
                 patch.object(r38, "_ledger_state", return_value=r38.EXPECTED_ROWS), \
                 patch.object(r38, "_MASTER_SHA", "wrong"), \
@@ -292,7 +344,7 @@ class RunnerSafetyTests(unittest.TestCase):
         append.assert_not_called()
 
     def test_imported_source_hash_mismatch_fails_before_data_or_append(self):
-        with tempfile.TemporaryDirectory() as tmp, \
+        with temporary_data_dir() as tmp, \
                 patch.object(r38.r19, "_assert_no_ledger_writer"), \
                 patch.object(r38, "_ledger_state", return_value=r38.EXPECTED_ROWS), \
                 patch.object(r38, "_IMPORT_CODE_SHA", "wrong-source-hash"), \
@@ -306,7 +358,7 @@ class RunnerSafetyTests(unittest.TestCase):
 
     def test_split_fingerprint_mismatch_fails_before_market_loader_or_append(self):
         fake_data_access = SimpleNamespace(iter_train_bars=lambda **_kw: self.fail("loader ran"))
-        with tempfile.TemporaryDirectory() as tmp, \
+        with temporary_data_dir() as tmp, \
                 patch.object(r38.r19, "_assert_no_ledger_writer"), \
                 patch.object(r38, "_ledger_state", return_value=r38.EXPECTED_ROWS), \
                 patch.object(r38, "_code_hash", return_value="fixed"), \
@@ -319,7 +371,7 @@ class RunnerSafetyTests(unittest.TestCase):
 
     def test_minimum_metadata_symbol_gate_fails_before_candle_loader(self):
         fake_data_access = SimpleNamespace(iter_train_bars=lambda **_kw: self.fail("loader ran"))
-        with tempfile.TemporaryDirectory() as tmp, \
+        with temporary_data_dir() as tmp, \
                 patch.object(r38.r19, "_assert_no_ledger_writer"), \
                 patch.object(r38, "_ledger_state", return_value=r38.EXPECTED_ROWS), \
                 patch.object(r38, "_code_hash", return_value="fixed"), \
@@ -336,7 +388,7 @@ class RunnerSafetyTests(unittest.TestCase):
 
     def test_loaded_symbol_shortfall_is_unscorable_not_a_strategy_result(self):
         fake_data_access = SimpleNamespace(iter_train_bars=lambda **_kw: None)
-        with tempfile.TemporaryDirectory() as tmp, \
+        with temporary_data_dir() as tmp, \
                 patch.object(r38.r19, "_assert_no_ledger_writer"), \
                 patch.object(r38, "_ledger_state", return_value=r38.EXPECTED_ROWS), \
                 patch.object(r38.r29, "_split_cache_state",
@@ -366,7 +418,7 @@ class RunnerSafetyTests(unittest.TestCase):
         append.assert_not_called()
 
     def test_low_disk_fails_before_split_or_data_access(self):
-        with tempfile.TemporaryDirectory() as tmp, \
+        with temporary_data_dir() as tmp, \
                 patch.object(r38.r19, "_assert_no_ledger_writer"), \
                 patch.object(r38, "_ledger_state", return_value=r38.EXPECTED_ROWS), \
                 patch.object(r38, "_code_hash", return_value="fixed"), \
@@ -380,7 +432,7 @@ class RunnerSafetyTests(unittest.TestCase):
         append.assert_not_called()
 
     def test_shared_locks_exclude_second_runner_and_release(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with temporary_data_dir() as tmp:
             root = Path(tmp)
             (root / "cache/orderblock/runs").mkdir(parents=True)
             held = r38._acquire_locks(root)
@@ -393,7 +445,7 @@ class RunnerSafetyTests(unittest.TestCase):
             self.assertEqual(list((root / "cache/orderblock/runs").iterdir()), [])
 
     def test_temp_ledger_append_records_source_manifest_and_denominator(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with temporary_data_dir() as tmp:
             ledger = Path(tmp) / "TRAIN_TRIALS.csv"
             ledger.write_text(",".join(common.FIELDS) + "\n", encoding="utf-8")
             config = {**r38.CONFIG, "bonferroni_n": r38.EXPECTED_N}
@@ -410,7 +462,7 @@ class RunnerSafetyTests(unittest.TestCase):
             self.assertEqual(metric["code_file_sha256"], manifest)
 
     def test_short_append_is_uncertain_and_not_retried(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with temporary_data_dir() as tmp:
             ledger = Path(tmp) / "TRAIN_TRIALS.csv"
             ledger.write_text(",".join(common.FIELDS) + "\n", encoding="utf-8")
             with patch.object(common, "CSV_PATH", ledger), \
@@ -422,7 +474,7 @@ class RunnerSafetyTests(unittest.TestCase):
                                 {**r38.CONFIG, "bonferroni_n": r38.EXPECTED_N})
 
     def test_fsync_failure_is_uncertain_after_single_write(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with temporary_data_dir() as tmp:
             ledger = Path(tmp) / "TRAIN_TRIALS.csv"
             ledger.write_text(",".join(common.FIELDS) + "\n", encoding="utf-8")
             with patch.object(common, "CSV_PATH", ledger), \
@@ -436,7 +488,7 @@ class RunnerSafetyTests(unittest.TestCase):
             self.assertEqual(write_mock.call_count, 1)
 
     def test_close_failure_is_uncertain_after_single_write(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with temporary_data_dir() as tmp:
             ledger = Path(tmp) / "TRAIN_TRIALS.csv"
             ledger.write_text(",".join(common.FIELDS) + "\n", encoding="utf-8")
             close = r38.os.close

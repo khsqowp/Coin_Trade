@@ -7,6 +7,7 @@ import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
+import ledger_writer_lock
 from crypto import Bar
 import search_crypto_r18_ob_matched_candle as r18
 import search_crypto as common
@@ -229,7 +230,8 @@ class R18MatchedCandleTests(unittest.TestCase):
             original = common.CSV_PATH
             common.CSV_PATH = path
             try:
-                r18._append({"status": "failed"}, 1, "grid", "code", "prereg", "fingerprint")
+                with patch.object(ledger_writer_lock, "LEDGER_PATH", path):
+                    r18._append({"status": "failed"}, 1, "grid", "code", "prereg", "fingerprint")
                 with path.open(newline="", encoding="utf-8") as stream:
                     rows = list(csv.DictReader(stream))
                 self.assertEqual(len(rows), 1)
@@ -241,12 +243,14 @@ class R18MatchedCandleTests(unittest.TestCase):
     def test_short_append_is_rolled_back_without_corrupting_shared_rows(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "trials.csv"
-            initial = (",".join(common.FIELDS) + "\nexisting-row\n").encode()
+            initial = (",".join(common.FIELDS) + "\n"
+                       + ",".join("existing" for _ in common.FIELDS) + "\n").encode()
             path.write_bytes(initial)
             original = common.CSV_PATH
             common.CSV_PATH = path
             try:
-                with patch.object(r18.os, "write", return_value=1):
+                with patch.object(ledger_writer_lock, "LEDGER_PATH", path), \
+                        patch.object(r18.os, "write", return_value=1):
                     with self.assertRaisesRegex(OSError, "short append"):
                         r18._append({"status": "failed"}, 2, "grid", "code", "prereg", "fingerprint")
                 self.assertEqual(path.read_bytes(), initial)

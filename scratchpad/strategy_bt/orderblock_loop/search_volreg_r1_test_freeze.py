@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import csv
+from ledger_writer_lock import locked_append
 import json
 import os
 import sys
@@ -155,7 +156,11 @@ def main() -> int:
         "metric": json.dumps(metric, sort_keys=True, separators=(",", ":")),
         "rank": "", "notes": "Single frozen TEST observation; continuous state from START; no rerun",
     }
-    with LEDGER.open("a", newline="", encoding="utf-8") as handle:
+    with locked_append(LEDGER) as handle:
+        current_ids, current_count, current_fields = ledger_snapshot()
+        if (current_fields != fields or current_count != EXPECTED_LEDGER_ROWS
+                or TRIAL_ID in current_ids):
+            raise RuntimeError("Ledger changed during TEST run; refusing stale append")
         writer = csv.DictWriter(handle, fieldnames=fields, lineterminator="\n")
         writer.writerow(row)
         handle.flush()

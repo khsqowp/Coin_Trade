@@ -1,12 +1,12 @@
 # Equity / macro / cross-asset free data sources (catalog)
 
-Compiled 2026-11-20. Personal backtesting research only, not for resale. Data lives OUTSIDE the repo:
-`/Users/user/CODE/trading_data/external/equities/` (see `MANIFEST.csv` there). Never commit data.
+Compiled 2026-11-20; automated-collection terms rechecked 2026-11-28. Research use is the intended purpose; this catalog does not establish a right to collect, store, or backtest each source. Data lives only inside the repository at
+`/Users/user/CODE/Coin_Trade/trading_data/external/equities/` (see `MANIFEST.csv` there). Never commit data.
 
 Already held before this catalog (not re-downloaded):
-- KR daily OHLCV csv, 184 tickers: `~/CODE/trading_data/market_data/kis-cache/KR_<code>.csv` (KIS API, e.g. 005930-type files from 2010-08 to 2026-11-17).
+- KR daily OHLCV csv, 184 tickers: `/Users/user/CODE/Coin_Trade/trading_data/market_data/kis-cache/KR_<code>.csv` (KIS API; verify per-file coverage and rights before research use).
 - `trading/.rs_cache` (2.5G, US/KR daily panels, funding, ohlcv, sl_* study outputs).
-- KR price-only ticks 2026-10-18..11-11: `~/CODE/trading_data/tick/raw_kr` (tar.zst).
+- KR price-only ticks 2026-10-18..11-11: `/Users/user/CODE/Coin_Trade/trading_data/tick/raw_kr` (tar.zst).
 - Crypto under `external/crypto` (coingecko, defillama, deribit, metrics).
 
 Verified column = reachability tested from this Mac on 2026-11-20 (Y = data actually fetched, H = HTTP 200 on landing/HEAD only, N = blocked, U = unverified/knowledge only).
@@ -16,7 +16,7 @@ Status column: DL = downloaded in phase 1, P2 = phase 2 candidate, SKIP = not do
 
 | Source | Dataset | Coverage | Size est | Access | License / ToS note | Verified | Value | Priority | Status |
 |---|---|---|---|---|---|---|---|---|---|
-| FinanceDataReader (Naver fchart) | KR daily OHLCV, all ~2.8k current KRX stocks + 1.2k ETFs + KS11/KQ11/KS200 | listing to 2026-11, adjusted | ~130 MB parquet | free, no key | Naver ToS: personal use; scraping, keep rate low | Y | 4 | 1 | DL |
+| FinanceDataReader (Naver fchart) | KR daily OHLCV, all ~2.8k current KRX stocks + 1.2k ETFs + KS11/KQ11/KS200 | listing to 2026-11, adjusted | ~130 MB parquet | free, no key | Naver general ToS (effective 2026-10-01) restricts specified automated service uses without prior permission; applicability to finance-data extraction, long-term local storage, and repeat research is unverified | Y | 4 | 1 | DL; research-use hold |
 | FinanceDataReader (KRX KIND) | KRX delisting list (4229 rows, reason, dates) + current listing/marcap snapshot + ETF list | snapshot | <1 MB | free | KRX info | Y | 4 | 1 | DL |
 | Naver delisted price history | prices of delisted codes | mostly absent (most delisted codes return nothing) | - | free | - | Y | 3 | - | DL: 1190 of 4229 delisted codes returned prices (2.35M rows, 1996+); rest empty, survivorship only partly solved |
 | KRX data portal data.krx.co.kr (pykrx) | investor-type net buys (foreign/inst/indiv), short-selling balance, market cap, index constituents, PER/PBR | 1990s+ | ~1-3 GB | **login now required** (pykrx needs KRX_ID/KRX_PW env) | KRX ToS: personal; do not bypass login | H (login wall confirmed) | 5 | P2 if user supplies own KRX account | SKIP: login gate |
@@ -27,7 +27,7 @@ Status column: DL = downloaded in phase 1, P2 = phase 2 candidate, SKIP = not do
 | KIS Open API (apiportal.koreainvestment.com) | KR minute bars (inquiry-time-itemchartprice: ~30 rows/call, only today/recent days), daily 100 rows/call, investor flows per stock | minute: ~1 month back max | - | account + app key (already have; used for kis-cache) | KIS ToS; rate 20 req/s real / 2 req/s paper | H | 4 | P2 (accrue minute bars forward) | SKIP: key/already held |
 | Naver fchart minute (`sise.nhn timeframe=minute`) | KR minute bars | ~few days to weeks | small | free, undocumented | gray | H (200) | 2 | - | SKIP: short history, undocumented |
 | Stooq | daily bulk (stooq.com/db/h/), per-symbol CSV | global stocks/idx/FX/cmdty | ~GB | free | **now behind JS proof-of-work bot check** (page returns "Please enable JavaScript"); not bypassed | N (challenge) | 4 | - | SKIP: bot challenge |
-| Yahoo Finance (yfinance) | daily OHLCV + adj close + dividends/splits: ~1.5k US stocks (S&P 500/400/600/NDX/DJIA + extras), ~230 ETFs, ~60 global indices, ~35 futures, ~33 FX, 7 crypto | max history (1927 for SPX) | ~300-600 MB | free, no key, unofficial | Yahoo ToS: personal use only; rate-limited; survivors only | Y | 5 | 1 | DL |
+| Yahoo Finance (yfinance) | daily OHLCV + adj close + dividends/splits: ~1.5k US stocks (S&P 500/400/600/NDX/DJIA + extras), ~230 ETFs, ~60 global indices, ~35 futures, ~33 FX, 7 crypto | max history (1927 for SPX) | ~300-600 MB | free, no key, unofficial | Yahoo ToS §9 requires express prior permission for automated data collection; local research storage/reprocessing rights unverified; survivors only | Y | 5 | 1 | DL; research-use hold |
 | Yahoo intraday | 1m last 7 days (8 days max), 5m/15m last 60 days, 1h last 730 days | - | - | free | same | Y (documented limits) | 2 | - | SKIP: shallow history |
 | FRED fredgraph.csv (keyless) | ~85 series: Treasury CMT 1M-30Y, TIPS, breakevens, FFR/SOFR, HY/IG OAS, DXY broad, USD pairs incl. KRW, WTI/Brent/NatGas, VIX family, NFCI, claims, CPI, M2, Fed balance sheet, KR macro (OECD-fed) | 1962+ | ~15 MB | free (csv endpoint works without key; API needs key) | FRED ToS: some series 3rd-party copyrighted (S&P/Nasdaq/DJIA limited to ~10y) | Y | 5 | 1 | DL |
 | US Treasury par yield curve | official daily curve CSV | 1990+ | ~3 MB | free | public domain | Y | 4 | 1 | DL |
@@ -55,6 +55,12 @@ Status column: DL = downloaded in phase 1, P2 = phase 2 candidate, SKIP = not do
 | ETF flows / shares outstanding | issuer pages (iShares/SPDR holdings, daily shares outstanding) | recent | small | free per-fund CSV, no history | issuer ToS | U | 3 | P2 (accrue daily forward) | SKIP |
 | Crypto-equities (COIN, MSTR, MARA, RIOT, miners, IBIT/FBTC/GBTC) | via Yahoo | listing to now | included | free | - | Y | 4 | 1 | DL (inside Yahoo us_stocks / us_etf) |
 | Japan / Europe / China / Korea ETFs & indices | EWJ, EWY, FXI, MCHI, EZU, VGK, ^N225, ^HSI, ^FTSE, ^GDAXI, 000300.SS etc | via Yahoo | included | free | - | Y | 4 | 1 | DL |
+
+## Rights recheck — 2026-11-28
+
+- Naver's current general Terms of Service, effective 2026-10-01, restrict specified automated service uses, including robot/scraper access for functions intended for human use, without prior permission. Applicability to finance-price extraction is not explicit in the reviewed language, and no finance-specific exception authorizing long-term local retention or repeated backtesting was found. The stored FinanceDataReader/Naver-fchart panel remains on research-use hold until the scope is clarified. Source: [NAVER Terms of Service](https://policy.naver.com/rules/service.html).
+- Yahoo's current general Terms of Service section 9 prohibit accessing or collecting service data by automated means without express, prior permission. No Finance-specific permission for the stored yfinance panel's automated collection, local retention, or repeated backtesting was confirmed. The stored Yahoo Finance price panel is on research-use hold pending affirmative permission. Source: [Yahoo Terms of Service](https://legal.yahoo.com/us/en/yahoo/terms/otos/index.html).
+- This is a source-rights gate, separate from the existing point-in-time and delisting-coverage gaps. No price rows were opened during this recheck. Existing manifest metadata shows the files are present, but presence does not establish permission to use them.
 
 ## Phase 1 output (all under external/equities/, ~1.0 GB total, cap 15 GB)
 us 451 MB (Yahoo daily 6 groups, FINRA short volume, S&P500 constituents), cot 164 MB, kr 160 MB, sec 133 MB (23.8M fact rows; note `end` has a few bad filer dates e.g. 2215), factors 117 MB, macro 2.8 MB, vix 1.4 MB. MANIFEST.csv has path, rows, bytes, sha256, source URL, date range. Misses: Yahoo BFB BITF BRKB CWEN-A SQ RSX ERUS COW ^BVSP ^DJUSBK VX=F USDCNH=X; FRED WILL5000PR.

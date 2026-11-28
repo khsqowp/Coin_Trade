@@ -11,6 +11,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+from ledger_writer_lock import acquire_process_writer_lock, open_locked_append
 import search_crypto as common
 from crypto import (Setup, enforce_single_active_zone, r4_zones,
                     simulate_trade, trade_daily_pnl)
@@ -210,7 +211,8 @@ def _trial(config, barsets, prepared=None, btc_regime=None):
 def _code_hash():
     digest = hashlib.sha256()
     for name in ("crypto.py", "search_crypto.py", "search_crypto_r7.py",
-                 "data_access.py", "metrics.py", "resource_guard.py"):
+                 "data_access.py", "metrics.py", "resource_guard.py",
+                 "ledger_writer_lock.py"):
         digest.update((HERE / name).read_bytes())
     return digest.hexdigest()
 
@@ -227,14 +229,14 @@ def _append(config, result, grid_hash, code_sha):
         "code_sha256": code_sha, "train_period": "bar close <=2023-11-06T16:00:00Z",
         "metric": metric, "rank": "", "notes": f"status={result['status']}; TRAIN only",
     }
-    has_rows = common.CSV_PATH.exists() and common.CSV_PATH.stat().st_size > 0
-    if has_rows:
-        with common.CSV_PATH.open(newline="", encoding="utf-8") as stream:
-            if tuple(next(csv.reader(stream))) != common.FIELDS:
-                raise ValueError("TRAIN_TRIALS.csv schema mismatch; R7 row not appended")
-    with common.CSV_PATH.open("a", newline="", encoding="utf-8") as stream:
+    with open_locked_append(common.CSV_PATH, nonblocking=True) as stream:
+        stream.seek(0)
+        existing_fields = next(csv.reader(stream), None)
+        if existing_fields is not None and tuple(existing_fields) != common.FIELDS:
+            raise ValueError("TRAIN_TRIALS.csv schema mismatch; R7 row not appended")
+        stream.seek(0, 2)
         writer = csv.DictWriter(stream, fieldnames=common.FIELDS)
-        if not has_rows:
+        if existing_fields is None:
             writer.writeheader()
         writer.writerow(record)
 
@@ -246,6 +248,7 @@ def configs_for(experiment="R7-BTC-REGIME"):
 
 
 def run(experiment="R7-BTC-REGIME"):
+    acquire_process_writer_lock(nonblocking=True)
     import data_access
 
     loader = getattr(data_access, "iter_train_bars", None)

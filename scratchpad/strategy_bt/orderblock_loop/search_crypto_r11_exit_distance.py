@@ -14,6 +14,7 @@ import shutil
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+from ledger_writer_lock import acquire_process_writer_lock, open_locked_append  # noqa: E402
 import search_crypto as common
 from search_crypto_r4 import _load_timeframe, _trial
 
@@ -49,7 +50,7 @@ def _code_hash() -> str:
     names = (
         "crypto.py", "search_crypto.py", "search_crypto_r4.py",
         "search_crypto_r11_exit_distance.py", "data_access.py", "metrics.py",
-        "resource_guard.py",
+        "resource_guard.py", "ledger_writer_lock.py",
     )
     digest = hashlib.sha256()
     for name in names:
@@ -102,20 +103,21 @@ def _append(config: dict, result: dict, fingerprint: str,
         "rank": "",
         "notes": f"status={result['status']}; prereg={PREREG_SHA256}",
     }
-    has_rows = common.CSV_PATH.exists() and common.CSV_PATH.stat().st_size > 0
-    if has_rows:
-        with common.CSV_PATH.open(newline="", encoding="utf-8") as stream:
-            if tuple(next(csv.reader(stream))) != common.FIELDS:
-                raise ValueError("TRAIN_TRIALS.csv schema mismatch; R11 row not appended")
-    with common.CSV_PATH.open("a", newline="", encoding="utf-8") as stream:
+    with open_locked_append(common.CSV_PATH, nonblocking=True) as stream:
+        stream.seek(0)
+        existing_fields = next(csv.reader(stream), None)
+        if existing_fields is not None and tuple(existing_fields) != common.FIELDS:
+            raise ValueError("TRAIN_TRIALS.csv schema mismatch; R11 row not appended")
+        stream.seek(0, 2)
         writer = csv.DictWriter(stream, fieldnames=common.FIELDS)
-        if not has_rows:
+        if existing_fields is None:
             writer.writeheader()
         writer.writerow(record)
         stream.flush()
 
 
 def run() -> int:
+    acquire_process_writer_lock(nonblocking=True)
     if hashlib.sha256(PREREG_PATH.read_bytes()).hexdigest() != PREREG_SHA256:
         raise RuntimeError("R11 preregistration hash changed; no trials were run")
     if shutil.disk_usage("/").free < 40 * 1024**3:

@@ -490,12 +490,12 @@ GRID: list[dict] = build_grid()
 
 
 def run(commit: bool, configs=None, workers: int = 10):
+    data_root = rb.require_trading_data_dir(os.environ.get("TRADING_DATA_DIR"))
     import multiprocessing
     from concurrent.futures import ProcessPoolExecutor
     import search_crypto as common
     import search_crypto_r19_match_attrition_audit as r19
     import search_crypto_r33_delayed_sweep_bos as r33
-    data_root = Path(os.environ.get("TRADING_DATA_DIR", Path.home() / "CODE/trading_data")).expanduser()
     configs = GRID if configs is None else configs
     locks = []
     if commit:

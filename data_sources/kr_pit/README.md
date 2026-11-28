@@ -1,16 +1,16 @@
 # 한국 상폐·시점별 상장 종목 수집기
 
-수집기는 직접 실행할 때만 `FinanceDataReader`와 `pykrx`를 호출하며 가격 상한은 **2026-05-31**이다. 기본 출력은 `/Users/user/CODE/trading_data/external/kr_pit/`이며 repo에는 데이터를 쓰지 않는다.
+수집기는 직접 실행할 때만 `FinanceDataReader`와 `pykrx`를 호출하며 가격 상한은 **2026-05-31**이다. 기본 출력은 `/home/noroot/CODE/Coin_Trade/trading_data/external/kr_pit/`이며 repo에는 데이터를 쓰지 않는다.
 
 ## 설치·실행 명령
 
 ```sh
-python3 -m venv /Users/user/CODE/trading_data/cache/kr_pit/venv
-/Users/user/CODE/trading_data/cache/kr_pit/venv/bin/python -m pip install --upgrade pip
-/Users/user/CODE/trading_data/cache/kr_pit/venv/bin/python -m pip install pykrx finance-datareader pyarrow pandas
+python3 -m venv /home/noroot/CODE/Coin_Trade/trading_data/cache/kr_pit/venv
+/home/noroot/CODE/Coin_Trade/trading_data/cache/kr_pit/venv/bin/python -m pip install --upgrade pip
+/home/noroot/CODE/Coin_Trade/trading_data/cache/kr_pit/venv/bin/python -m pip install pykrx finance-datareader pyarrow pandas
 cd /home/noroot/CODE/Coin_Trade/data_sources/kr_pit
-/Users/user/CODE/trading_data/cache/kr_pit/venv/bin/python -m unittest -v test_collector.py
-/Users/user/CODE/trading_data/cache/kr_pit/venv/bin/python collector.py --rate-seconds 0.5
+/home/noroot/CODE/Coin_Trade/trading_data/cache/kr_pit/venv/bin/python -m unittest -v test_collector.py
+/home/noroot/CODE/Coin_Trade/trading_data/cache/kr_pit/venv/bin/python collector.py --rate-seconds 0.5
 ```
 
 ## 출력과 한계
@@ -38,12 +38,12 @@ cd /home/noroot/CODE/Coin_Trade/data_sources/kr_pit
 1. **ListingDate 결측(2026-11-23 확인 기준 25/4,229행, 전부 수익증권·리츠·스팩·우선주·권리상장 "R" 코드 등 특수종목)은 alive_from을 추정하지 않고 membership에서 전부 제외한다.** 제외 코드·개수를 별도 CSV(`excluded_missing_listing_date.csv`)로 남긴다.
 2. `delisting_list.csv` 내부에서 동일 `Symbol`이 중복되는 행은 없음을 확인(2026-11-23, 0건)했지만, 코드가 재사용되어 외부 current-listing 입력과 기간이 겹치면 두 레코드 모두 제외하고 보고한다(어느 쪽이 맞는지 추정하지 않음). 겹치지 않으면 `source`를 다르게 달아 별도 레코드로 유지한다.
 3. 현재 상장 종목(예: FDR `StockListing('KRX')`)을 `--current-listing` 입력으로 받으면 `alive_through=2026-05-31`(가격 상한과 동일 고정일), `source`는 입력이 명시한 그대로 기록한다. 입력이 없으면 상폐 종목만의 membership을 만들고 그 사실을 콘솔에 출력한다.
-4. 출력 경로: `~/CODE/trading_data/cache/orderblock/equity_membership_kr.csv`. repo에는 쓰지 않는다.
+4. 출력 경로: `~/CODE/Coin_Trade/trading_data/cache/orderblock/equity_membership_kr.csv`. repo에는 쓰지 않는다.
 5. **(2026-11-23 추가) 현재상장 입력의 `listing_date`가 가격 상한 고정일 `2026-05-31`보다 뒤면 그 행 전체를 membership에서 제외한다.** `alive_from`을 상한일로 당기거나 그 외 추정값으로 바꾸지 않는다(그렇게 하면 `alive_from>alive_through` 역전이 생겨 하류 로더가 `invalid membership interval/source`로 전부 중단됨, 2026-11-23 실제 발생). 제외 코드·개수를 별도 CSV(`excluded_after_cutoff.csv`)로 남기고, 생성 직후 모든 출력 행이 `alive_from<=alive_through`인지 스크립트가 직접 검증해 콘솔에 보고한다.
 
 ## 현재 상장 종목 결합 재생성 (2026-11-23)
 
-`~/CODE/trading_data/external/kr_pit/current_listing_for_membership.csv`(FDR KRX-DESC, 2,769행)를 `--current-listing`으로 넣어 재생성했다. 구 파일은 `equity_membership_kr.csv.bak_20261123_pre_current_listing`/`excluded_missing_listing_date.csv.bak_20261123_pre_current_listing`로 보존했다.
+`~/CODE/Coin_Trade/trading_data/external/kr_pit/current_listing_for_membership.csv`(FDR KRX-DESC, 2,769행)를 `--current-listing`으로 넣어 재생성했다. 구 파일은 `equity_membership_kr.csv.bak_20261123_pre_current_listing`/`excluded_missing_listing_date.csv.bak_20261123_pre_current_listing`로 보존했다.
 
 - 결과: membership 6,973행(상폐 4,204 + 현재상장 2,769), ListingDate 결측 제외 25건, 중복 Symbol 0건, **겹침 충돌 0건**.
 - 현재상장 입력 쪽 ListingDate 결측 109건은 리눅스 투자 세션이 파일 생성 전에 이미 걸러냈다고 보고했다. 이 세션은 그 원본(필터 전) 목록을 받지 못해 109건의 코드 목록을 독립적으로 재현·기록하지 못한다 — 숫자만 전달받은 값이고 검증되지 않았다.

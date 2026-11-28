@@ -8,7 +8,6 @@ from search_rb500_us, and adds trade-level records for the supplementary checks
 from __future__ import annotations
 
 import csv
-import fcntl
 import hashlib
 import io
 import json
@@ -24,6 +23,7 @@ from scipy import stats as sps
 
 import rb1000_us_grid as grid
 import search_rb500_us as base
+from ledger_writer_lock import acquire_process_writer_lock, open_locked_append_fd
 from metrics import wilson_lower
 
 ROOT = Path(__file__).resolve().parent
@@ -633,25 +633,23 @@ def ledger_rows_count(path: Path) -> int:
 def append_ledger(make_rows) -> int:
     """Append-only under flock. make_rows(count) returns rows using the count seen under the lock."""
     RUNS.mkdir(parents=True, exist_ok=True)
-    lock_path = RUNS / ".cointrade_train_trials.lock"
-    with open(lock_path, "a+") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        count = ledger_rows_count(LEDGER)
-        rows = make_rows(count)
-        buf = io.StringIO(newline="")
-        writer = csv.DictWriter(buf, fieldnames=TRIAL_FIELDS)
-        for row in rows:
-            writer.writerow(row)
-        payload = buf.getvalue().encode("utf-8")
-        fd = os.open(LEDGER, os.O_WRONLY | os.O_APPEND)
-        try:
-            before = os.fstat(fd).st_size
-            written = os.write(fd, payload)
-            if written != len(payload):
-                os.ftruncate(fd, before)
-                raise OSError("short append; partial rows rolled back")
-        finally:
-            os.close(fd)
+    acquire_process_writer_lock(nonblocking=False)
+    count = ledger_rows_count(LEDGER)
+    rows = make_rows(count)
+    buf = io.StringIO(newline="")
+    writer = csv.DictWriter(buf, fieldnames=TRIAL_FIELDS)
+    for row in rows:
+        writer.writerow(row)
+    payload = buf.getvalue().encode("utf-8")
+    fd = open_locked_append_fd(LEDGER)
+    try:
+        before = os.fstat(fd).st_size
+        written = os.write(fd, payload)
+        if written != len(payload):
+            os.ftruncate(fd, before)
+            raise OSError("short append; partial rows rolled back")
+    finally:
+        os.close(fd)
     return count
 
 

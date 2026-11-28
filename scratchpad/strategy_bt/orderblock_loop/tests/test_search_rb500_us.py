@@ -19,6 +19,11 @@ def _flat(n=6, price=100.0):
 
 
 class GridTests(unittest.TestCase):
+    def test_research_path_preflight_rejects_escaped_input(self):
+        with patch.object(r, "PARQUET", r.DATA_DIR.parent / "escape.parquet"):
+            with self.assertRaises(RuntimeError):
+                r.assert_research_paths()
+
     def test_exactly_500_unique_configs_with_fixed_hash(self):
         configs = grid.build_grid()
         self.assertEqual(len(configs), 500)
@@ -103,7 +108,7 @@ class LoaderCutoffTests(unittest.TestCase):
         dates = pd.to_datetime(["2018-10-24", "2018-10-25", "2018-10-26", "2018-10-29", "2018-11-01"])
         df = pd.DataFrame({"ticker": "AAA", "date": dates, "open": 10.0, "high": 11.0, "low": 9.0,
                            "close": 10.5, "adj_close": 10.5, "volume": 1000.0})
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(dir=r.DATA_DIR) as tmp:
             path = Path(tmp) / "panel.parquet"
             df.to_parquet(path)
             with patch.object(r, "PARQUET", path):
@@ -117,7 +122,7 @@ class LoaderCutoffTests(unittest.TestCase):
 class LedgerTests(unittest.TestCase):
     def test_append_only_with_denominator_guard(self):
         header = ",".join(r.TRIAL_FIELDS) + "\n"
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(dir=r.DATA_DIR) as tmp:
             ledger = Path(tmp) / "TRAIN_TRIALS.csv"
             ledger.write_text(header + "old,R0,US,t,{},h,c,p,{},,n\n", encoding="utf-8")
             runs = Path(tmp) / "runs"

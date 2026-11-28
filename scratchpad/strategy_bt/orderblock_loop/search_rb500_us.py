@@ -7,7 +7,6 @@ exits, 20bp round-trip cost. Results are sufficient statistics per config.
 from __future__ import annotations
 
 import csv
-import fcntl
 import hashlib
 import io
 import json
@@ -26,9 +25,12 @@ import rb500_us_grid as grid
 from data_quality import SymbolQualityError, filter_equity_bars
 from equities import preregistered_costs
 from metrics import wilson_lower
+from research_paths import (create_exclusive_data_file, require_trading_data_dir, require_within_repository,
+                            require_within_trading_data)
+from ledger_writer_lock import acquire_process_writer_lock, open_locked_append_fd
 
 ROOT = Path(__file__).resolve().parent
-DATA_DIR = Path(os.environ.get("TRADING_DATA_DIR", "/Users/user/CODE/Coin_Trade/trading_data"))
+DATA_DIR = require_trading_data_dir(os.environ.get("TRADING_DATA_DIR"))
 PARQUET = DATA_DIR / "external/equities/us/yahoo_daily_us_stocks.parquet"
 UNIVERSE = ROOT / "universe/US.csv"
 LEDGER = ROOT / "TRAIN_TRIALS.csv"
@@ -53,8 +55,9 @@ CTX: dict = {}
 # ---------------------------------------------------------------- data
 def load_frames(symbols: list[str]) -> tuple[dict, dict]:
     """Return ({symbol: frame}, {symbol: reason}) using only TRAIN-dated rows."""
+    source_path = require_within_trading_data(PARQUET)
     df = pd.read_parquet(
-        PARQUET, columns=["ticker", "date", "open", "high", "low", "close", "adj_close", "volume"],
+        source_path, columns=["ticker", "date", "open", "high", "low", "close", "adj_close", "volume"],
         filters=[("date", "<=", CUTOFF), ("ticker", "in", sorted(symbols))])
     if not df.empty and df["date"].max() > CUTOFF:
         raise RuntimeError("post-cutoff row returned by loader")
@@ -65,6 +68,13 @@ def load_frames(symbols: list[str]) -> tuple[dict, dict]:
         except (SymbolQualityError, ValueError) as exc:
             failures[sym] = f"{type(exc).__name__}: {exc}"
     return frames, failures
+
+
+def assert_research_paths() -> None:
+    require_within_trading_data(PARQUET)
+    require_within_trading_data(RUNS)
+    require_within_repository(LEDGER)
+    require_within_repository(UNIVERSE)
 
 
 def _clean_symbol(sym: str, g: pd.DataFrame) -> pd.DataFrame:
@@ -502,27 +512,25 @@ def ledger_rows_count(path: Path) -> int:
 
 
 def append_ledger(rows: list[dict], expected_before: int) -> None:
-    """Append-only write under an exclusive flock; refuses if the denominator moved."""
+    """Recheck the shared denominator under the process-wide lock, then append."""
     RUNS.mkdir(parents=True, exist_ok=True)
-    lock_path = RUNS / ".cointrade_train_trials.lock"
-    with open(lock_path, "a+") as lock:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        if ledger_rows_count(LEDGER) != expected_before:
-            raise RuntimeError("ledger row count changed since run start; not appended")
-        buf = io.StringIO(newline="")
-        writer = csv.DictWriter(buf, fieldnames=TRIAL_FIELDS)
-        for row in rows:
-            writer.writerow(row)
-        payload = buf.getvalue().encode("utf-8")
-        fd = os.open(LEDGER, os.O_WRONLY | os.O_APPEND)
-        try:
-            before = os.fstat(fd).st_size
-            written = os.write(fd, payload)
-            if written != len(payload):
-                os.ftruncate(fd, before)
-                raise OSError("short append; partial rows rolled back")
-        finally:
-            os.close(fd)
+    acquire_process_writer_lock(nonblocking=False)
+    if ledger_rows_count(LEDGER) != expected_before:
+        raise RuntimeError("ledger row count changed since run start; not appended")
+    buf = io.StringIO(newline="")
+    writer = csv.DictWriter(buf, fieldnames=TRIAL_FIELDS)
+    for row in rows:
+        writer.writerow(row)
+    payload = buf.getvalue().encode("utf-8")
+    fd = open_locked_append_fd(LEDGER)
+    try:
+        before = os.fstat(fd).st_size
+        written = os.write(fd, payload)
+        if written != len(payload):
+            os.ftruncate(fd, before)
+            raise OSError("short append; partial rows rolled back")
+    finally:
+        os.close(fd)
 
 
 def code_sha256() -> str:
@@ -540,6 +548,7 @@ def main() -> int:
     parser.add_argument("--processes", type=int, default=max(1, (os.cpu_count() or 4) - 1))
     parser.add_argument("--no-ledger", action="store_true")
     args = parser.parse_args()
+    assert_research_paths()
     if grid.grid_sha256(CONFIGS) != "41b901a96c2cda2121ec2d21595bf16f294fbc9b490a00f475109c3d8bc14b2c":
         raise RuntimeError("grid hash mismatch with preregistered value")
     n_pre = ledger_rows_count(LEDGER)
@@ -569,8 +578,10 @@ def main() -> int:
         row["neighbor_half_share"] = len(half) / len(neigh) if neigh else None
     RUNS.mkdir(parents=True, exist_ok=True)
     out_csv = RUNS / "RB500_US_configs.csv"
+    out_csv = require_within_trading_data(out_csv)
     fields = list(rows[0].keys())
-    with out_csv.open("w", newline="", encoding="utf-8") as fh:
+    output_fd = create_exclusive_data_file(out_csv)
+    with os.fdopen(output_fd, "w", newline="", encoding="utf-8") as fh:
         w = csv.DictWriter(fh, fieldnames=fields)
         w.writeheader()
         for r in rows:
@@ -578,7 +589,10 @@ def main() -> int:
     summary = {"n_pre": n_pre, "n_total": n_total, "symbols_loaded": len(frames),
                "symbols_failed": failures, "errors": len(errors),
                "code_sha256": code_sha256(), "grid_sha256": grid.grid_sha256(CONFIGS)}
-    (RUNS / "RB500_US_summary.json").write_text(json.dumps(summary, indent=2, default=str), encoding="utf-8")
+    summary_path = require_within_trading_data(RUNS / "RB500_US_summary.json")
+    summary_fd = create_exclusive_data_file(summary_path)
+    with os.fdopen(summary_fd, "w", encoding="utf-8") as summary_stream:
+        summary_stream.write(json.dumps(summary, indent=2, default=str))
     if not args.no_ledger:
         now = datetime.now(timezone.utc).isoformat()
         ledger_rows_out = []

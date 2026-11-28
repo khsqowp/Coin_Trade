@@ -15,6 +15,7 @@ import pandas as pd
 import pyarrow.dataset as ds
 
 from crypto import Bar, FundingEvent
+from research_paths import require_trading_data_dir, require_within_trading_data
 
 UTC_CUTOFF = pd.Timestamp("2026-05-31 23:59:00", tz="UTC")
 UTC_CUTOFF_MS = int(UTC_CUTOFF.timestamp() * 1000)
@@ -61,8 +62,9 @@ def load_bars(path: str | Path, *, window: Window, split_file: str | Path,
         raise ValueError("close-aligned split requires fixed boundary and bar duration")
     if end_ms is not None and end_ms > UTC_CUTOFF_MS and not final_freeze:
         raise ValueError("post-2026-05-31 data requires final_freeze=True")
-    source = Path(path)
-    split_path = Path(split_file)
+    require_trading_data_dir(os.environ.get("TRADING_DATA_DIR"))
+    source = require_within_trading_data(Path(path))
+    split_path = require_within_trading_data(Path(split_file))
     # Predicate pushdown ensures later row groups are not materialized in normal mode.
     filters = []
     effective_end = end_ms
@@ -287,10 +289,16 @@ def iter_train_bars(timeframe: str, *, shard_index: int = 0, shard_count: int = 
         raise ValueError(f"unsupported timeframe: {timeframe!r}")
     if shard_count < 1 or not 0 <= shard_index < shard_count:
         raise ValueError("shard must satisfy 0 <= index < count")
-    base = Path(data_dir or os.environ.get("TRADING_DATA_DIR", Path.home() / "CODE/Coin_Trade/trading_data")).expanduser()
-    split_path = Path(split_file).expanduser() if split_file else base / "cache/orderblock/crypto_splits_close_boundary.json"
+    base = require_trading_data_dir(os.environ.get("TRADING_DATA_DIR"))
+    if data_dir is not None and Path(data_dir) != base:
+        raise ValueError("data_dir must equal the canonical repository trading_data path")
+    split_path = require_within_trading_data(
+        Path(split_file) if split_file is not None
+        else base / "cache/orderblock/crypto_splits_close_boundary.json")
     source_dir = base / "cache/orderblock/bars" / timeframe
-    paths = sorted(source_dir.glob("*.parquet"))
+    require_within_trading_data(source_dir)
+    paths = [require_within_trading_data(path)
+             for path in sorted(source_dir.glob("*.parquet"))]
     if not paths:
         raise FileNotFoundError(f"no preregistered bars found at {source_dir}")
     for path in paths[shard_index::shard_count]:
