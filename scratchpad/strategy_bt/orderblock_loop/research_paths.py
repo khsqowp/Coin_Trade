@@ -4,7 +4,8 @@ from pathlib import Path
 import os
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-TRADING_DATA_ROOT = REPO_ROOT / "trading_data"
+TRADING_DATA_ROOT = Path("/home/noroot/CODE/Coin_Trade/trading_data")
+TRADING_DATA_TARGET = Path("/mnt/hdd2tb/trading_data")
 
 
 def require_trading_data_dir(configured: str | None) -> Path:
@@ -14,22 +15,24 @@ def require_trading_data_dir(configured: str | None) -> Path:
         raise RuntimeError(
             "TRADING_DATA_DIR must exactly equal the repository trading_data directory"
         )
-    if expected.is_symlink():
-        raise RuntimeError("canonical trading_data root must not be a symlink")
+    try:
+        link_target = expected.readlink()
+    except OSError as exc:
+        raise RuntimeError("canonical trading_data root must be the server HDD symlink") from exc
+    if link_target != TRADING_DATA_TARGET:
+        raise RuntimeError("canonical trading_data link must point directly to the server HDD path")
     try:
         resolved = expected.resolve(strict=True)
-    except OSError as exc:
-        raise RuntimeError("canonical trading_data root must exist") from exc
-    if resolved != expected or not resolved.is_dir():
-        raise RuntimeError("canonical trading_data root must resolve inside the repository")
+    except (OSError, RuntimeError) as exc:
+        raise RuntimeError("canonical trading_data HDD target must exist") from exc
+    if resolved != TRADING_DATA_TARGET or not resolved.is_dir():
+        raise RuntimeError("canonical trading_data must resolve to the server HDD directory")
     return expected
 
 
 def require_within_trading_data(path: Path) -> Path:
     """Reject lexical escapes and symlinks before any target path is followed."""
-    root = TRADING_DATA_ROOT
-    if root.is_symlink():
-        raise RuntimeError("canonical trading_data root must not be a symlink")
+    root = require_trading_data_dir(os.environ.get("TRADING_DATA_DIR"))
     candidate = Path(path)
     if not candidate.is_absolute():
         candidate = root / candidate
