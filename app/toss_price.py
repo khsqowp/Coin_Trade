@@ -42,7 +42,7 @@ def issue_token(force: bool = False) -> str:
 
 
 def get_prices(symbols: list[str]) -> dict[str, float]:
-    """심볼 -> 현재가(USD). 최대 200개, 콤마로 묶어 한 번에 조회."""
+    """국내·미국 심볼의 거래 통화 현재가. 한 번에 최대 200개."""
     token = issue_token()
     resp = requests.get(
         f"{BASE_URL}/api/v1/prices",
@@ -55,8 +55,14 @@ def get_prices(symbols: list[str]) -> dict[str, float]:
     return {row["symbol"]: float(row["lastPrice"]) for row in resp.json()["result"]}
 
 
+class CandleLookupError(RuntimeError):
+    def __init__(self, status: int):
+        self.status = status
+        super().__init__(f"토스 일봉 조회 실패 HTTP {status}")
+
+
 def get_daily_closes(symbol: str, since_iso: str, max_pages: int = 5) -> dict[str, float]:
-    """날짜("YYYY-MM-DD") -> 일봉 종가(USD). since_iso 이전까지 `before` 커서로 페이지네이션."""
+    """날짜별 거래 통화 일봉 종가. before 커서로 과거 일봉을 확인한다."""
     token = issue_token()
     out: dict[str, float] = {}
     before: str | None = None
@@ -71,7 +77,7 @@ def get_daily_closes(symbol: str, since_iso: str, max_pages: int = 5) -> dict[st
             timeout=10,
         )
         if resp.status_code != 200:
-            raise RuntimeError(f"토스 일봉 조회 실패({symbol}): {resp.status_code} {resp.text}")
+            raise CandleLookupError(resp.status_code)
         result = resp.json()["result"]
         candles = result.get("candles", [])
         if not candles:

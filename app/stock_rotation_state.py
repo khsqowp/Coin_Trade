@@ -1,9 +1,4 @@
-"""국장/미장 top-N 모멘텀 로테이션 페이퍼봇 상태 저장소.
-
-KIS 잔고조회가 실제 보유/현금의 진실 소스이고, 여기엔 전략 부가정보(리밸런스 타이밍,
-목표 바스켓, 대기 주문 큐, 원가 원장, 대시보드용 히스토리)만 둔다. kr_state/us_state 와
-같은 패턴, 경로만 ROTATION_STATE_PATH 로 분리한다.
-"""
+"""국장·미장 로테이션 가상 장부와 대시보드 상태 저장소."""
 from __future__ import annotations
 
 import json
@@ -34,7 +29,7 @@ _DEFAULT_STATE = {
     "manual_flat_ts": None,
     "manual_flat_pending": False,  # 장 마감 중 청산 명령 — 다음 개장 때 실행 대기
     "consumed_control_nonce": None,
-    # --- 봇 헬스 (KIS 모의투자 서버 연결 불안정 감지용) ---
+    # --- 봇 헬스 (시세 조회·가상 장부 처리 상태) ---
     "consecutive_cycle_failures": 0,  # 연속으로 실패한 루프 사이클 수, 한 번이라도 성공하면 0으로 리셋
     "last_cycle_error": None,         # 마지막 실패 사유 문자열
     "last_cycle_error_ts": None,      # 마지막 실패 시각
