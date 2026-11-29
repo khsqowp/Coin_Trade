@@ -94,14 +94,14 @@ def test_parent_replaced_with_link_cannot_redirect_output_fd(files, monkeypatch)
     _input(source)
     original = tool._stage
 
-    def replace(reader, panel, fd):
+    def replace(stack, reader, panel, fd):
         pinned = output.parent.with_name("pinned")
         output.parent.rename(pinned)
         unrelated = pinned.with_name("unrelated")
         unrelated.mkdir()
         output.parent.symlink_to(unrelated, target_is_directory=True)
         assert not (unrelated / panel.filename).exists()
-        return original(reader, panel, fd)
+        return original(stack, reader, panel, fd)
 
     monkeypatch.setattr(tool, "_stage", replace)
     with pytest.raises(OSError):
@@ -109,7 +109,7 @@ def test_parent_replaced_with_link_cannot_redirect_output_fd(files, monkeypatch)
     assert not output.exists()
     pinned = output.parent.with_name("pinned")
     assert not (pinned / output.name).exists()
-    assert len(list(pinned.glob("*.partial"))) == 1
+    assert not list(pinned.iterdir())
 
 
 def test_existing_child_symlink_rejected_and_existing_destination_preserved(files):
@@ -137,8 +137,32 @@ def test_date_timestamp_must_be_midnight_and_unambiguous(files):
     assert not output.exists()
 
 
-def test_ks11_projection_remains_calendar_only():
-    from train_split_tool import PANELS
+def test_ks200_kr_etf_and_fred_follow_confirmed_schema():
+    kr_etf, ks200, fred = tool.PANELS[1:]
+    assert kr_etf.columns == ("date", "code", "open", "high", "low", "close", "volume")
+    assert ks200.columns == ("date", "code", "open", "high", "low", "close")
+    assert ks200.ids == {"KS200"}
+    assert fred.id_column == "series"
+    batch = pa.record_batch({"date": pa.array([tool.KS200_START - timedelta(days=1),
+                                               tool.KS200_START, tool.CUTOFF]),
+                             "code": ["KS200", "KS200", "KS11"]})
+    assert tool._filter(batch, ks200)["date"].to_pylist() == [tool.KS200_START]
 
-    assert PANELS[2].columns == ("code", "date")
-    assert PANELS[2].ids == {"KS11"}
+
+def test_published_file_is_verified_open_inode(files, monkeypatch):
+    import os
+
+    source, output = files
+    _input(source)
+    real_link = tool.os.link
+    observed = []
+
+    def record(source_fd, name, **kwargs):
+        fd = int(source_fd.rsplit("/", 1)[1])
+        stat = os.fstat(fd)
+        observed.append((stat.st_dev, stat.st_ino))
+        return real_link(source_fd, name, **kwargs)
+
+    monkeypatch.setattr(tool.os, "link", record)
+    tool.split()
+    assert observed == [(output.stat().st_dev, output.stat().st_ino)]

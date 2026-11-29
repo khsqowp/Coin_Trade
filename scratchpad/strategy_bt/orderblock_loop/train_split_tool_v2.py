@@ -1,14 +1,14 @@
 """Filter approved mixed Parquet input into TRAIN-only snapshots."""
 
 from contextlib import ExitStack
-import ctypes
 import hashlib
 import json
 import os
 from pathlib import Path
 import stat
 import sys
-from uuid import uuid4
+from dataclasses import replace
+from datetime import date
 
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -16,9 +16,19 @@ import pyarrow.parquet as pq
 
 from research_paths import TRADING_DATA_TARGET, require_trading_data_dir
 from resource_guard import heavy_task
-from train_split_tool import CUTOFF, OUTPUT_DIR, PANELS
+from train_split_tool import CUTOFF, OUTPUT_DIR, PANELS as ORIGINAL_PANELS
 
 DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+PANELS = (
+    ORIGINAL_PANELS[0],
+    replace(ORIGINAL_PANELS[1], columns=("date", "code", "open", "high", "low", "close", "volume")),
+    replace(ORIGINAL_PANELS[2], filename="kr_ks200_index.parquet",
+            ids=frozenset({"KS200"}), columns=("date", "code", "open", "high", "low", "close")),
+    replace(ORIGINAL_PANELS[3], id_column="series"),
+)
+KS200_START = date(2010, 1, 4)
 
 
 def _directory(stack, parent, parts, *, create=False):
@@ -71,6 +81,8 @@ def _filter(batch, panel):
     allowed = pa.array(sorted(panel.ids), type=pa.string())
     mask = pc.and_(pc.less_equal(days, pa.scalar(CUTOFF, type=pa.date32())),
                    pc.is_in(identifiers, value_set=allowed))
+    if panel.ids == {"KS200"}:
+        mask = pc.and_(mask, pc.greater_equal(days, pa.scalar(KS200_START, type=pa.date32())))
     return batch.filter(mask)
 
 
@@ -107,43 +119,39 @@ def _write_selected(reader, stream, panel):
     return rows, latest
 
 
-def _stage(reader, panel, output):
-    name = f".{panel.filename}.{uuid4().hex}.partial"
-    flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
-    with os.fdopen(os.open(name, flags, 0o600, dir_fd=output), "w+b") as stream:
-        summary = _write_selected(reader, stream, panel)
-        stream.flush()
-        os.fsync(stream.fileno())
-        stream.seek(0)
-        if _summarize(pq.ParquetFile(stream), panel) != summary:
-            raise ValueError("serialized output verification failed")
-        stream.seek(0)
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    return name, panel.filename, {"rows": summary[0], "max_date": summary[1].isoformat(),
-                                  "sha256": digest}
-
-
-def _rename(output, source, target):
-    libc = ctypes.CDLL(None, use_errno=True)
-    rename = libc.renameat2
-    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p,
-                       ctypes.c_uint)
-    rename.restype = ctypes.c_int
-    if rename(output, os.fsencode(source), output, os.fsencode(target), 1):
-        code = ctypes.get_errno()
-        raise OSError(code, os.strerror(code))
+def _stage(stack, reader, panel, output):
+    # Keep the verified unnamed inode open until linkat publishes it.
+    fd = os.open(".", os.O_RDWR | os.O_TMPFILE | os.O_CLOEXEC, 0o600, dir_fd=output)
+    stream = stack.enter_context(os.fdopen(fd, "w+b"))
+    summary = _write_selected(reader, stream, panel)
+    stream.flush()
+    os.fsync(stream.fileno())
+    stream.seek(0)
+    if _summarize(pq.ParquetFile(stream), panel) != summary:
+        raise ValueError("serialized output verification failed")
+    stream.seek(0)
+    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+    return stream.fileno(), panel.filename, {"rows": summary[0],
+        "max_date": summary[1].isoformat(), "sha256": digest}
 
 
 def _publish(output, staged):
     published = []
     try:
-        for partial, filename, _ in staged:
-            _rename(output, partial, filename)
-            published.append((partial, filename))
+        for fd, filename, _ in staged:
+            # With a destination dir_fd this is linkat(AT_SYMLINK_FOLLOW).
+            # The source is the open inode, and an existing destination fails.
+            os.link(f"/proc/self/fd/{fd}", filename, dst_dir_fd=output, follow_symlinks=True)
+            published.append((fd, filename))
+            if not os.path.samestat(os.fstat(fd), os.stat(filename, dir_fd=output,
+                                                         follow_symlinks=False)):
+                raise OSError("published inode changed")
         os.fsync(output)
     except OSError:
-        for partial, filename in reversed(published):
-            _rename(output, filename, partial)
+        for fd, filename in reversed(published):
+            current = os.stat(filename, dir_fd=output, follow_symlinks=False)
+            if os.path.samestat(os.fstat(fd), current):
+                os.unlink(filename, dir_fd=output)
         raise
     return [summary for _, _, summary in staged]
 
@@ -177,7 +185,7 @@ def split():
             path = Path(panel.source)
             parent = _directory(stack, root, ("external", "equities", *path.parts[:-1]))
             readers.append((_source(stack, parent, path.name), panel))
-        staged = [_stage(reader, panel, output) for reader, panel in readers]
+        staged = [_stage(stack, reader, panel, output) for reader, panel in readers]
         current = _directory(stack, root, OUTPUT_DIR.parts)
         if not os.path.samestat(os.fstat(output), os.fstat(current)):
             raise OSError("output directory replaced")
