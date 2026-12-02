@@ -1,0 +1,2 @@
+# AGENTS/CODEX instructions exceed the CLI default project-doc cap in this repo.
+project_doc_max_bytes = 65536
