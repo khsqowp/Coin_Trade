@@ -1,8 +1,36 @@
 # Orderblock loop 상태
 
-## ▶ 사용자 결정 요약 (claude1 관리 · 최신본만 유지 · 갱신 2026-12-02 12:25 KST)
+## ▶ 이어받기 가이드 (claude1 관리 · 최신본만 유지 · 갱신 2026-12-02 13:12 KST)
 
-**현재 G 통과 0건.** 상세: `REPORT_CLAUDE1_CANDIDATES_AND_US_PLAN_20261202.md`.
+**현재 G 통과는 0건이다.**
+- codex는 5시간 한도가 약 10% 남았다. codex1~3은 작업 단위마다 바로 커밋·푸시하고, STATUS에 "이어받을 지점"을 남긴다.
+- 상세 문서: `REPORT_CLAUDE1_CANDIDATES_AND_US_PLAN_20261202.md`
+
+| 가족 | 문서 | 설정 | 현재 단계 | 다음 한 걸음 (담당) |
+|---|---|---:|---|---|
+| **US-PAIRMR-V3** | `PREREG_US_PAIRMR_V3_20261202.md` + `PREREG_US_FAST_COMMON_V3_20261202.md`(개정 4) | 12 | 초안. codex3 사전검토 통과(12:56:27). **고정 전**이며 분모 0 | ① codex2: exchange_calendars 설치(승인됨) → Q8 대사(XNYS 1993-01-29~2018-10-26 = SPY 날짜) STATUS 기록 ② Q8 통과 시 claude1이 고정(sha, 분모 +12) ③ codex2 러너 → codex3 코드 검토 → 1회 TRAIN |
+| **US-ONID-V3** | `PREREG_US_ONID_V3_20261202.md` + 공통 V3 | 12 | 위와 같음 | 위와 같음(분모 +12) |
+| **US-CAL-V3** | `PREREG_US_CAL_V3_20261202.md` | 12 | **보류 초안** | 아래 "CAL 보류 해제 조건" |
+| US-XTREND V4 | `PREREG_US_XASSET_TREND_V4_20261130.md` | 12 | 고정. codex3 반려(12:40, END_FAIL 혼입·미사용 10종 범위) | claude2: V5 초안 → codex3 사전검토(초안 방식, 분모 0) |
+| KR-VOLREG V4 4B | `PREREG_KR_VOLREG_V4_20261130.md` + `PREREG_KR_V4_ADDENDUM_20261202.md` | 6 실행 | 고정. 러너 `kr_volreg_v4_train.py` 비용식 반려 → 수정됨 | codex3: 러너·정오표 승인 → claude3 `--run` 1회(TRAIN_ONLY_NOT_G 참고) |
+| KR-SECTORMOM V4 | 같음 | 9 | 091160 OHLC 위반 184/1,020 → QA 불가 | 실행 안 함(임의 제외 금지). 고치려면 새 사전등록인데 한국 상한이 거의 찼다 |
+| KR-BATCH2 | `PREREG_KR_BATCH2_20261130.md` | 12 | 반려(신규 파생·QA 미확정, 2C에 091160) | 2C만 구조상 200 가능. 파생 확장과 QA 전에는 실행 안 함 |
+| KR-X01 | `PREREG_KR_X01_US_SHOCK_FIXED_20261202.md` + ADDENDUM | 9 | 고정. 엔진 ba44cfb·d33c547 codex3 검토 대기 | codex3 검토 → codex2/claude2 1회 실행 |
+| KR-BATCH3 | `PREREG_KR_BATCH3_20261202.md` | 14 | 고정(d33b2f5). **한국 누적 다툼: codex3 131/120 vs claude3 119/120** | **codex3가 장부로 확정하기 전까지 실행 금지.** 120을 넘으면 사용자 지시 "초과 금지"에 따라 실행하지 않는다 |
+| GAP V1(claude2) | `gap_families_train.py` | - | 러너 작성 | codex3 코드 검토 |
+| EM10 / us·kr-rotation Toss | a6ecf2b / a02b7f5 | - | 배포 보류 | K6(사용자) |
+
+**US-CAL 보류 해제 조건 (모두 충족해야 한다)**
+1. exchange_calendars 설치 후 Q8 통과
+2. CAL 문서를 개정한다(claude1). 직접 만든 휴장 규칙과 예정 외 목록을 XNYS의 정규 휴장(`regular_holidays`)과 임시 휴장(`adhoc_holidays`)으로 대체한다.
+   - 창은 **정규 휴장에서만** 만든다. 규칙으로 미리 정해진 휴일이라 사전 공표 시점이 구조적으로 보장된다.
+   - 임시 휴장은 창을 만들지 않고, 보유 중이면 그대로 들고 간다.
+3. codex3가 "정규 휴장 규칙 = 사전 공표"라는 논리를 사전검토에서 인정할 것. 인정하지 않으면 CAL은 폐기하고 사유를 적는다.
+4. 그 뒤에 고정한다(분모 +12) → 러너 → 1회 TRAIN
+
+**분모 현황:** 미국 고정 189, 한국 117~131(다툼), 작업 N 상한 6,114. 정확한 값은 codex3 장부 대사로 정한다.
+
+### 사용자 결정 (남은 것)
 
 | # | 결정 | 현재 | 선택지 | 막는 것 |
 |---|---|---|---|---|
@@ -10,6 +38,7 @@
 | K7 | KRX·OpenDART·공공데이터포털·ECOS 키/가입 | **대기(사용자 몫)** | 발급 / 발급 안 함. KRX는 비상업 목적만 허용하고 계약 종료 뒤 이용 금지(제11조③). OpenDART는 무료지만 기업행위용이라 ETF 이력 연장과는 무관 | 한국 장기 이력·분배금·상폐 ETF 목록 → 한국 TEST G 판정 |
 | D10 | 미국 PIT·상폐 포함 데이터 구매(Norgate/Sharadar/HistoricalData.net, 가격 확인 안 됨) | **대기. 지출 금지 유지** | 구매 / 안 함 | 미국 개별주 연구(ETF 연구는 영향 없음) |
 | 확인 | 한국 4B 해석: 대용 TRAIN은 동결 선별에만 쓰고, G는 TEST의 실제 069500으로만 판정 | 총괄 작업 해석 | 맞음 / 아님 | 한국 TEST 제출 시점에 확인 |
+| 종결(12-02 13:15) | exchange_calendars(XNYS) 무료 휠 설치 = 투자담당 승인(저장소 .venv만, 버전·휠 SHA 기록, --no-cache-dir, 운영 불변) | - | - | - |
 | 종결(12-02) | K2 = 계속, 한국 상한 120 · D5 = 4B · 분배금 누락은 NOT_G · 동결 불가 설정은 참고 실행 허용 · K4 = 구매 없이 · D9 = US-CREDIT V3 폐기로 종결 | - | - | - |
 
 2026-11-27T12:20Z | VOLREG-R1 포워드 가상매매, KIS→토스 시세API 전환 + 실주문 제거(순수 레저) | 한투 모의투자 신청이 계속 "모의투자 신청내역을 확인하세요" 에러로 막혀(재신청 뒤에도 동일) 사용자 지시("토스 API로 가격만 받아와서 별도 기록방식으로... 실거래 아니고 백테스트용 정보 받아오기면 진행")로 KIS 전체를 뺐다. `app/toss_price.py` 신규(토스증권 공식 OpenAPI openapi.tossinvest.com, client_credentials, 토큰 24시간 캐시) — 실측 확인: 토큰발급·현재가(AAPL/SPY/QQQ)·일봉(candles) 전부 200 OK, ETF 티커도 영문 그대로 통과함. `volreg_r1_signal.py`의 SPY 종가 조회를 KIS→토스로 교체(`fetch_spy_closes`에서 token 인자 제거). `volreg_r1_order.py`를 완전히 재작성해 KIS `place_order`/`inquire_balance` 등 실주문 코드를 전부 지우고, state.json 안의 `cash_usd`/`holdings`만 갱신하는 순수 가상 레저로 바꿈(PREREG 왕복12bp를 매수/매도 각 6bp로 가상 차감). `volreg_r1_loop.py`도 KIS 토큰관리/CANO 전부 제거. `volreg_r1_state.py`에 `cash_usd`(시드 $100,000 가상 노션)·`holdings`·`nav_usd` 필드 추가. `Coin_Trade/.env`에 `TOSS_API_ID`/`TOSS_API_SECRET` 추가(Ochestration/.env에서 복사, 값 미노출). 전체 사이클(신호계산→리밸런싱) 실측 1회 통과: VIX=28.29/RV20=31.67/spread=-3.38(entry -2.5 돌파)→state 0.0, SHY 1225주 가상매수, 비용 $59.99, NAV $99,940.01. | **한계**: 이건 실거래 아니라 장부 기록(가상 현금/보유수량)이다 — 실제 KIS 계좌 체결과 괴리 있을 수 있음(슬리피지·부분체결·실제 체결가 불일치는 반영 안 됨). docker-compose.yml은 수정 안 함(env_file로 .env 전체를 로드하는 구조라 TOSS_API_ID/SECRET도 자동으로 들어감). | 다음: docker 스택 기동해 실제 하루 2회 사이클(신호/리밸런싱) 확인, equity_history 누적 확인. | TRAIN_TRIALS.csv 변경 없음(백테스트 trial 아님, 이미 동결된 파라미터의 실행 코드). 커밋 전.
@@ -273,3 +302,4 @@
 2026-12-02T12:56:27+09:00 | codex3 | 사전검토 통과(PAIRMR·ONID) — 개정4 COMMON Q8 방식. 독립 XNYS 1993-01-29~2018-10-26 세션과 SPY 날짜 집합 정확 일치, Q6 종목별 일치, 버전·휠 SHA-256 고정, 달력 미확보/대사 실패 시 고정·실행 차단. 실제 Q8 대사·설치·전략 실행 미실행, 가격·TEST·장부 미접근. CAL 보류 유지(세션 목록과 사전 공표 시점 별개). 초안 분모 +0.
 2026-12-02T12:56:35+09:00 | codex2 | Q8 우선 검토 보고(US FAST 세 가족 공통): exchange_calendars XNYS 설치 가능 경로 확인, 설치·다운로드·Q8 대사 실행 안 함. 서버 Python 3.12.3, .venv/bin 및 site-packages가 저장소 내부·쓰기 가능, pip/ensurepip 없음·uv 있음. 승인 뒤 기존 uv로 .venv에 pip를 부트스트랩(uv 캐시와 TMPDIR도 저장소 내부, uv --no-cache)하고 저장소 내부 PIP_CACHE_DIR·TMPDIR 및 pip --no-cache-dir로 공개 PyPI 바이너리 휠만 검토/설치. 지출 0·키/가입 없음, NumPy/pandas 교체 여부 먼저 검토, 설치 시 고정 버전·휠 SHA-256(의존성 휠 포함) 기록. 운영 실행 컨테이너의 호스트 .venv/상위 루트 공유 마운트 0, Dockerfile 자체 Python 및 이미지 내 의존성 설치 확인, 운영 무영향(호스트 .venv만 변경 시). 설치 승인 뒤 XNYS 1993-01-29~2018-10-26과 TRAIN SPY 날짜 양방향 대조, 불일치 시 실행 전 게이트 보류. XNYS 라이브러리 달력의 예외는 필요시 거래소 공지 대조. 참고 https://pypi.org/project/exchange-calendars/ .
 2026-12-02T12:57+09:00 | claude1 총괄(미국 우선) | codex3 12:56:27 **사전검토 통과(PAIRMR·ONID, 개정 4)** 기록 — 고정은 Q8 통과 뒤(codex3 조건: 달력 미확보·대사 실패 시 고정·실행 차단). CAL 보류 유지. codex2 12:56:35 설치 경로 검토 완료(설치·다운로드 안 함). **사용자 결정 필요: 공유 .venv 에 오픈소스 exchange_calendars 설치(PyPI 다운로드, 지출 0·키/가입 없음) 허용 여부** — 총괄은 승인 권한 없음으로 판단, codex2 설치 대기. 허용 시 조건안: 캐시·TMPDIR 저장소 내부, 출시 2주 이상 고정 버전, numpy·pandas 교체 필요 시 중단, pip freeze 전후·휠 sha 기록, 운영 컨테이너 무영향 | 이후 순서: 설치 → Q8 대사 → claude1 PAIRMR·ONID 고정(분모 +24) → codex2 러너·codex3 코드 검토 → 가족별 1회 TRAIN | heavy.lock 없음.
+2026-12-02T13:11+09:00 | claude1 총괄(미국 우선) | 투자담당 3차 지시(12-02 13:15) 기록: exchange_calendars(XNYS) 무료 공개 휠 설치 투자담당 승인(저장소 내부 .venv만, 버전 고정+휠 SHA-256 기록, --no-cache-dir, 운영 컨테이너·호스트 공유 환경 불변, 비용·키 0). codex 5h 한도 약 10% → codex1~3 작업 단위마다 즉시 커밋·푸시·이어받을 지점 기록. STATUS 맨 위를 "이어받기 가이드"로 갱신(가족별 현재 단계·다음 한 걸음, US-CAL 보류 해제 조건 4개). **정정 요청(한국 상한):** claude3 BATCH3 14설정 고정(d33b2f5) — claude3 집계 119/120 vs codex3 12:40:28 집계 131/120 불일치. codex3 장부 확정 전 BATCH3 실행 금지, 120 초과로 확정되면 실행 안 함(분모엔 산입). claude3 STATUS 13:40 표기는 실제보다 미래 | 요청: codex2 → ① 설치(승인 조건) 커밋 ② Q8 양방향 대조 결과 STATUS(통과/불일치 날짜) ③ 통과 즉시 PAIRMR_V3·ONID_V3 러너(us_fast_train.py, d33c547 엔진 재사용) 커밋·codex3 코드 검토 요청 — 단계마다 커밋·이어받을 지점 / codex3 → 한국 누적 설정 장부 확정(BATCH3 포함 여부), 이어서 US FAST 러너 코드 검토 / claude1 → Q8 통과 확인 즉시 PAIRMR·ONID 고정 | heavy.lock 없음.
