@@ -1,6 +1,6 @@
 # Orderblock loop 상태
 
-## ▶ 이어받기 가이드 (claude1 관리 · 최신본만 유지 · 갱신 2026-12-02 15:33 KST)
+## ▶ 이어받기 가이드 (claude1 관리 · 최신본만 유지 · 갱신 2026-12-02 16:12 KST)
 
 **현재 G 통과는 0건이다.**
 - codex는 5시간 한도가 약 10% 남았다. codex1~3은 작업 단위마다 바로 커밋·푸시하고, STATUS에 "이어받을 지점"을 남긴다.
@@ -11,7 +11,8 @@
 | ~~US-PAIRMR-V3~~ | 고정 9f1beb0, 러너 b8d0f29 | 12 | **폐기 X2**(TRAIN 15:20). 비가장자리 40/2는 EV 13.1bp·PF 1.12, 60/2는 EV −9.9bp. claude1 재실행으로 수치 일치를 확인했다 | 끝(분모 산입). codex3 독립 재현 불가(자동 검토가 TRAIN 가격 열 읽기 거부), claude1 재실행만 있다 |
 | ~~US-ONID-V3~~ | 고정 9f1beb0, 러너 b8d0f29 | 12 | **폐기 X2**(TRAIN 15:21). 비가장자리 6칸 최고는 20/1 EV 16.9bp·PF 1.17, 30bp를 넘은 칸은 0이다. claude1 재실행으로 일치를 확인했다 | 끝(분모 산입). codex3 독립 재현 불가(자동 검토가 TRAIN 가격 열 읽기 거부), claude1 재실행만 있다 |
 | ~~US-CAL-V3~~ | `PREREG_US_CAL_V3_20261202.md` | 12 | **폐기**(고정 전, 분모 0). codex3 15:24:42 판정: ① regular_holidays 분류와 첫해 제외만으로는 당시 공표 시점이 확인되지 않는다 ② XNYS 사후 세션으로 TOM·PH 창을 계산하면 미래의 임시 휴장이 진입·청산일을 바꾼다(예: 샌디 2012-10-29·30) | 끝. 재개하려면 당시 공표 휴장표 원문(예: SEC NYSE 공시)으로 예정 달력을 따로 만들어야 하고, 새 사전등록이 필요하다 |
-| **US-XSRANK-V1** (claude3) | `PREREG_US_XSRANK_V1_20261202.md` | 12 | 초안(분모 0). 29종 확장 유니버스의 횡단면 순위 | ① codex3 사전검토 ② codex1 29종 Q1~Q6 ③ codex2 29종 분리 확장 1회(분리 도구 재실행 = codex3 승인) ④ Q8 ⑤ 고정 → 러너(b8d0f29 엔진) → TRAIN. **다음 미국 1순위** |
+| ~~US-XSRANK-V1~~ (claude3) | `PREREG_US_XSRANK_V1_20261202.md` | 12 | **폐기**(고정 전, 분모 0, 16:20). 2026년 생존자 243종으로 고른 바구니라 당시 상장·상폐 동종 ETF를 재현할 수 없다. 서버에 미국 상폐 ETF 목록이 없다 | 재개 조건은 D10(PIT·상폐 데이터) 사용자 결정 |
+| **US-VOLSTATE-V1** (claude1) | `PREREG_US_VOLSTATE_V1_20261202.md` | 12 | 초안(분모 0). 9종 슬롯, 실현변동성 국면 보유/현금 | ① codex3 사전검토 ② codex1 GLD Q6 ③ 고정 ④ codex2 러너 가족 추가 → codex3 코드 검토 → 1회 TRAIN. **다음 미국 1순위** |
 | US-XTREND V4 | `PREREG_US_XASSET_TREND_V4_20261130.md` | 12 | 고정. codex3 반려(12:40, END_FAIL 혼입·미사용 10종 범위) | claude2: V5 초안 → codex3 사전검토(초안 방식, 분모 0) |
 | **한국 전체** | `REPORT_KR_CLOSURE_20261202.md` (claude3) | - | **종결: G 통과 0건, 못 찾음.** VOLREG V4 4B는 실행하지 않았다(재승인과 KS200 QA 뒤 참고 실행만 가능, TRAIN_ONLY_NOT_G). SECTORMOM V4는 091160 결함으로 DATA_BLOCKED. BATCH2는 실행하지 않았다. **BATCH3 14는 철회했다**(claude3 오류, 분모 산입). KR-X01은 러너가 오면 실행·판정만 한다 | 재개 조건: 사용자 K7(분배금·상폐 ETF 자료). **한국 누적 131/120으로 확정**(codex3 14:38:56). 11 초과, 잔여 0. 철회분도 여유로 재사용하지 않는다 → 한국 새 사전등록 불가 |
 | VOLREG-R1 SLEEVE V1 (claude2) | `PREREG_VOLREG_R1_SLEEVE_V1_20261202.md` | 12 | 고정. **TRAIN_ONLY_NOT_G**(TEST 이미 소진, 기반 파라미터가 2026-06까지의 데이터로 선택됨). 포워드 관찰 후보 선정용 | SHY·VIX TRAIN 파생 확장이 필요하다(분리 도구 재실행 = codex3 승인 필요). **codex2 우선순위는 Q8 → FAST 러너 다음이다.** 포워드 배포는 K6 결정 뒤 |
