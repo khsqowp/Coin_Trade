@@ -80,3 +80,84 @@ def test_full_grid_flat_synthetic_is_discarded(family):
     assert result["freeze_candidate"] is None
     assert len(result["rows"]) == 12
     assert all(row["trades"] == 0 for row in result["rows"])
+
+
+def test_onid_skipped_signals_suspend_pending_and_true_does_not_cancel_failed_exit():
+    days, raw, _ = panel(fast.ONID, size=9)
+    for i in (1, 5):
+        raw["SPY"][days[i]] = RawBar(150, 100, 0, 0)
+    series = {symbol: total_return_prices(days, bars, end_ms=fast.TRAIN_END_MS,
+                                            split_basis="already_adjusted")
+              for symbol, bars in raw.items()}
+    signal = [True, None, True, True, False, None, True, False, False]
+    run = fast._simulate(fast.ONID, days, raw, series,
+                         [signal, [False]*9, [False]*9], (10, 1))
+    assert [(t.entry, t.exit) for t in run[0]] == [(3, 7)]
+
+
+def test_unheld_post_warmup_gap_counts_unique_symbol_days():
+    days, raw, _ = panel(fast.ONID, size=310)
+    del raw["QQQ"][days[290]]
+    result = fast.run_family(fast.ONID, days, raw, end_ms=fast.TRAIN_END_MS)
+    assert result["discard"] == "X5"
+    assert result["rows"][0]["invalid"] == "RUN_INVALID"
+    assert result["rows"][0]["missing_symbol_days"] == {
+        "numerator": 1, "denominator": (310-257)*3,
+    }
+    assert result["rows"][-1]["missing_symbol_days"]["denominator"] == 0
+
+
+def test_pair_expiry_reserves_slot_until_actual_delayed_open():
+    days, raw, _ = panel(fast.PAIR)
+    raw["SPY"][days[11]] = RawBar(150, 100, 0, 0)
+    series = {symbol: total_return_prices(days, bars, end_ms=fast.TRAIN_END_MS,
+                                            split_basis="already_adjusted")
+              for symbol, bars in raw.items()}
+    streams = [[-2.5] * len(days)] + [[0] * len(days) for _ in range(5)]
+    exits = fast._exit_grid(fast.PAIR, days, raw, series, streams)
+    assert exits[0, "SPY", 1] == 12
+    run = fast._simulate(fast.PAIR, days, raw, series, streams, (40, 2.))
+    assert (run[0][0].entry, run[0][0].exit) == (1, 12)
+
+
+def test_pair_nulls_rebuild_overlap_clusters():
+    days, raw, series = panel(fast.PAIR)
+    active = [-3.] + [-.5] * 4 + [1.] * (len(days)-5)
+    inactive = [0.] * len(days)
+    streams = [active, active, inactive, inactive, inactive, inactive]
+    setting = (40, 2.)
+    run = fast._simulate(fast.PAIR, days, raw, series, streams, setting)
+    nulls = fast._nulls(fast.PAIR, days, raw, series, streams, setting, run)
+    assert nulls["random"]["valid"] == 200
+    assert nulls["circular"]["valid"] == 1000
+    assert nulls["circular"]["cluster_count_range"] == (1, 1)
+
+
+def test_cross_family_selection_checks_daily_correlation_before_selecting():
+    def candidate(family, setting, net, curve):
+        return {"family": family, "setting": setting, "net": net, "daily_net": curve}
+
+    days, _, _ = panel(fast.PAIR, size=4)
+    pair = candidate(fast.PAIR, (40, 2.), .10, [1, 2, 3, 4])
+    onid_same = candidate(fast.ONID, (10, 1), .09, [2, 4, 6, 8])
+    onid_inverse = candidate(fast.ONID, (20, 2), .08, [4, 3, 2, 1])
+    result = fast.select_candidates({
+        fast.PAIR: {"sessions": days, "candidates": [pair]},
+        fast.ONID: {"sessions": days, "candidates": [onid_same, onid_inverse]},
+    })
+    assert result["selected"] == {fast.PAIR: (40, 2.), fast.ONID: (20, 2)}
+    assert [item["correlation"] for item in result["comparisons"]] == pytest.approx([1., -1.])
+
+
+def test_approval_digest_includes_metric_path_lock_and_erratum():
+    from hashlib import sha256
+    from pathlib import Path
+    here = Path(fast.__file__).parent
+    names = [
+        "us_fast_train.py", "us_fast_v3_prices.py", "etf_train_evaluation.py",
+        "kr_slot_train.py", "metrics.py", "research_paths.py", "ledger_writer_lock.py",
+        "PREREG_US_FAST_V3_ERRATUM_20261202.md",
+    ]
+    assert fast.code_sha256() == sha256(
+        b"".join(sha256((here / name).read_bytes()).digest() for name in names)
+    ).hexdigest()

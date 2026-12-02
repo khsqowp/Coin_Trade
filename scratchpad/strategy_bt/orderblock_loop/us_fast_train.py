@@ -11,7 +11,7 @@ from math import isfinite, log
 import os
 from pathlib import Path
 from random import Random
-from statistics import mean, median, stdev
+from statistics import correlation, mean, median, stdev
 
 from etf_train_evaluation import TRAIN_END, TRAIN_END_MS, evaluate
 from kr_slot_train import _cutoff_day
@@ -202,11 +202,11 @@ def _slot_run(family, slot_id, days, raw, series, signal, *, threshold, cost, de
                 a, b = slot
                 sell_pending |= (i - entry >= 10 or exit_signal is not None and (
                     held == a and exit_signal >= 0 or held == b and exit_signal <= 0))
-            elif exit_signal is not None:
-                sell_pending = not exit_signal
+            elif exit_signal is False:
+                sell_pending = True
             if capture:
                 opened = series[held][days[i]].total_open
-            if final or sell_pending:
+            if final or (sell_pending and exit_signal is not None):
                 price = _trade_open(raw, series, held, days, i)
                 if price is not None or final:
                     cash_out = price if price is not None else previous_mark
@@ -227,7 +227,7 @@ def _slot_run(family, slot_id, days, raw, series, signal, *, threshold, cost, de
                 want = _desired(family, slot, exit_signal, pending, threshold)
                 if want != pending:
                     pending, ready = want, i + delay
-            if pending is not None and i >= ready:
+            if pending is not None and i >= ready and (planned is not None or exit_signal is not None):
                 # No observation for an unlisted member means the moved signal is skipped.
                 if days[i] not in raw[pending]:
                     skip += 1
@@ -299,12 +299,15 @@ def _exit_grid(family, days, raw, series, streams):
         for symbol in slot:
             sell_at = terminal
             reported = terminal
+            next_valid = [terminal] * (terminal + 1)
             for i in range(terminal - 1, 0, -1):
-                exits[j, symbol, i] = min(reported, i + 10) if family == PAIR else reported
+                expiry = next_valid[min(terminal, i + 10)]
+                exits[j, symbol, i] = min(reported, expiry) if family == PAIR else reported
                 value = streams[j][i-1]
-                valid_open = _trade_open(raw, series, symbol, days, i) is not None
+                valid_open = value is not None and _trade_open(raw, series, symbol, days, i) is not None
                 if valid_open:
                     sell_at = i
+                next_valid[i] = sell_at
                 if value is not None and (
                     (not value) if family == ONID else (value >= 0 if symbol == slot[0] else value <= 0)
                 ):
@@ -362,6 +365,7 @@ def _nulls(family, days, raw, series, streams, setting, observed, *, limits=(200
     output = {}
     for mode, count in zip(("random", "circular"), limits):
         accepted = []
+        cluster_counts = []
         attempts = 0
         if not actual or len(days) <= 40:
             output[mode] = {"valid": 0, "attempts": 0, "p95": None}
@@ -381,10 +385,14 @@ def _nulls(family, days, raw, series, streams, setting, observed, *, limits=(200
                 if moved is None:
                     continue
                 run = _simulate(family, days, raw, series, moved, setting, capture=False)
+            if family == PAIR:
+                cluster_counts.append(_cluster(_completion(run), len(streams))["count"])
             accepted.append(_totals(run))
         accepted.sort()
         output[mode] = {"valid": len(accepted), "attempts": attempts,
                         "p95": accepted[(95 * count + 99)//100-1] if len(accepted) == count else None}
+        if cluster_counts:
+            output[mode]["cluster_count_range"] = (min(cluster_counts), max(cluster_counts))
     return output
 
 
@@ -417,14 +425,15 @@ def _edge(family, setting):
 def _benchmark(series, days, gross, costs):
     close = [series["SPY"][d].total_close for d in days]
     bench = [0.] + [b / a - 1 for a, b in zip(close, close[1:])]
-    nav, relative_gross, turnover = 1., [], []
+    nav, relative_gross, turnover, daily_net = 1., [], [], []
     for gain, fee in zip(gross, costs):
         if nav <= 0:
             raise RunInvalid("RUN_INVALID")
         relative_gross.append(gain / nav)
         turnover.append(fee / (.002 * nav))
+        daily_net.append((gain - fee) / nav)
         nav += gain - fee
-    return evaluate(days, relative_gross, bench, turnover, market="US")
+    return evaluate(days, relative_gross, bench, turnover, market="US"), daily_net
 
 
 def _exposure_report(exposures, days, slots):
@@ -445,10 +454,11 @@ def _setting(family, days, raw, series, setting):
     pf = _worse(all_stats.profit_factor, done_stats.profit_factor)
     ev = _worse(all_stats.expectancy_bps, done_stats.expectancy_bps)
     net = _totals(base)
+    benchmark, daily_net = _benchmark(series, days, base[1], base[2])
     result = {"setting": setting, "edge": edge, "trades": len(filled),
               "end_fail": len(base[0]) - len(filled), "pf": pf, "expectancy_bps": ev,
               "metrics_all": asdict(all_stats), "metrics_filled": asdict(done_stats),
-              "net": net, "benchmark": _benchmark(series, days, base[1], base[2]),
+              "net": net, "benchmark": benchmark, "daily_net": daily_net,
               "ledger": [{**asdict(t), "entry_date": days[t.entry].isoformat(),
                           "exit_date": days[t.exit].isoformat()} for t in base[0]],
               "exposure": _exposure_report(base[3], len(days), len(streams))}
@@ -504,6 +514,50 @@ def _qualifies(row):
             and all(year in annual and annual[year]["excess"] >= 0 for year in (2008, 2018)))
 
 
+def _missing_coverage(family, days, raw, setting):
+    first = {symbol: next((i for i, day in enumerate(days) if day in bars), len(days))
+             for symbol, bars in raw.items()}
+    start = {}
+    for slot in SLOTS[family]:
+        warmup = setting[0] + (252 if family == ONID else 0)
+        after = max(first[symbol] for symbol in slot) + warmup
+        for symbol in slot:
+            start[symbol] = min(start.get(symbol, len(days)), after)
+    denominator = sum(len(days) - offset for offset in start.values())
+    missing = sum(day not in raw[symbol] for symbol, offset in start.items()
+                  for day in days[offset:])
+    return {"numerator": missing, "denominator": denominator}
+
+
+def select_candidates(results):
+    """Select at most one setting per family after comparing aligned TRAIN returns."""
+    if set(results) != {PAIR, ONID} or results[PAIR]["sessions"] != results[ONID]["sessions"]:
+        raise ValueError("both families on the same TRAIN grid required")
+    selected = {}
+    comparisons = []
+    candidates = sorted(
+        (row for result in results.values() for row in result["candidates"]),
+        key=lambda row: (-row["net"], row["family"], row["setting"]),
+    )
+    for row in candidates:
+        if row["family"] in selected:
+            continue
+        for prior in selected.values():
+            try:
+                coefficient = correlation(row["daily_net"], prior["daily_net"])
+            except (ValueError, ZeroDivisionError):
+                coefficient = None
+            comparisons.append({"left": (row["family"], row["setting"]),
+                                "right": (prior["family"], prior["setting"]),
+                                "correlation": coefficient})
+            if coefficient is None or not isfinite(coefficient) or coefficient >= .5:
+                break
+        else:
+            selected[row["family"]] = row
+    return {"selected": {family: row["setting"] for family, row in selected.items()},
+            "comparisons": comparisons}
+
+
 def run_family(family, days, raw, *, end_ms):
     end = _cutoff_day(end_ms)
     days = tuple(days)
@@ -516,15 +570,23 @@ def run_family(family, days, raw, *, end_ms):
               for symbol, bars in raw.items()}
     rows, contexts = [], []
     for setting in GRIDS[family]:
+        coverage = _missing_coverage(family, days, raw, setting)
         try:
+            if coverage["numerator"]:
+                raise RunInvalid("RUN_INVALID")
             row, streams, base = _setting(family, days, raw, series, setting)
             contexts.append((streams, base))
         except RunInvalid:
-            row = {"setting": setting, "invalid": True}
+            row = {"setting": setting, "invalid": "RUN_INVALID"}
             contexts.append(None)
+        row["missing_symbol_days"] = coverage
         rows.append(row)
+    # Shortest warmup gives the union of assessed symbol-days across the grid.
+    family_coverage = rows[0]["missing_symbol_days"]
     if any(row.get("invalid") for row in rows):
-        return {"family": family, "discard": "X5", "rows": rows}
+        return {"family": family, "discard": "X5", "rows": rows,
+                "sessions": days, "candidates": [], "freeze_candidate": None,
+                "missing_symbol_days": family_coverage}
 
     returns = {row["setting"]: row["net"] for row in rows}
     for row, (streams, base) in zip(rows, contexts):
@@ -536,9 +598,9 @@ def run_family(family, days, raw, *, end_ms):
             row["nulls"] = _nulls(family, days, raw, series, streams, row["setting"], base)
     discard = _discard(rows)
     candidates = [row for row in rows if "nulls" in row and _qualifies(row)] if discard is None else []
-    winner = max(candidates, key=lambda row: row["net"], default=None)
-    return {"family": family, "discard": discard, "rows": rows,
-            "freeze_candidate": winner["setting"] if winner else None,
+    return {"family": family, "discard": discard, "rows": rows, "sessions": days,
+            "candidates": [{**row, "family": family} for row in candidates],
+            "freeze_candidate": None, "missing_symbol_days": family_coverage,
             "bear_period_2018_end": TRAIN_END.isoformat()}
 
 
@@ -564,7 +626,7 @@ def encode_ledger(result, code_sha):
     stamp = datetime.now(timezone.utc).isoformat()
     for i, row in enumerate(rows, 1):
         params = json.dumps(row["setting"])
-        metrics = {k: v for k, v in row.items() if k != "ledger"}
+        metrics = {k: v for k, v in row.items() if k not in {"ledger", "daily_net"}}
         metrics.update(input_sha256=DIGEST, family_discard=result["discard"])
         writer.writerow((f"{family}-{i:02d}", family, "us", stamp, params,
                          hashlib.sha256(params.encode()).hexdigest(), code_sha,
@@ -575,7 +637,11 @@ def encode_ledger(result, code_sha):
 
 def code_sha256():
     here = Path(__file__).resolve().parent
-    sources = (Path(__file__), here / "us_fast_v3_prices.py")
+    sources = [here / name for name in (
+        "us_fast_train.py", "us_fast_v3_prices.py", "etf_train_evaluation.py",
+        "kr_slot_train.py", "metrics.py", "research_paths.py", "ledger_writer_lock.py",
+        "PREREG_US_FAST_V3_ERRATUM_20261202.md",
+    )]
     return hashlib.sha256(b"".join(hashlib.sha256(path.read_bytes()).digest()
                                  for path in sources)).hexdigest()
 
