@@ -7,7 +7,9 @@ Toss adjustment equivalence to Yahoo adj_close is unverified.
 
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
+from functools import lru_cache
 from math import isfinite
+import time
 from zoneinfo import ZoneInfo
 
 import requests
@@ -110,13 +112,38 @@ def opening_price(symbol: str, session: Session) -> float:
     raise RuntimeError("REGULAR_OPEN_UNAVAILABLE")
 
 
-def monthly_signal(day: date, closes: dict[str, dict[date, float]]) -> tuple[dict, list, dict]:
-    """Compare close to the close 252 common sessions earlier, with stable ties."""
-    common = sorted(set.intersection(*(set(closes[s]) for s in ASSETS)))
-    common = [session for session in common if session <= day]
-    if len(common) <= LOOKBACK or common[-1] != day:
-        raise ValueError("INSUFFICIENT_COMMON_CLOSES")
-    start = common[-LOOKBACK - 1]
+@lru_cache(maxsize=600)
+def _previous_session(day: date) -> date:
+    # Cache confirmed links so subsequent months fetch only new calendar dates.
+    time.sleep(0.25)
+    result = _get("/api/v1/market-calendar/US", {"date": day.isoformat()})
+    today = _session(result["today"])
+    previous = _session(result["previousBusinessDay"])
+    if today is None or today.day != day or previous is None or previous.day >= day:
+        raise ValueError("INVALID_MARKET_CALENDAR_CHAIN")
+    return previous.day
+
+
+def required_sessions(day: date) -> tuple[date, ...]:
+    days = [day]
+    for _ in range(LOOKBACK):
+        days.append(_previous_session(days[-1]))
+    return tuple(reversed(days))
+
+
+def monthly_signal(day: date, closes: dict[str, dict[date, float]],
+                   expected_sessions: tuple[date, ...]) -> tuple[dict, list, dict]:
+    """Use exactly 253 exchange sessions, including the signal day."""
+    if (len(expected_sessions) != LOOKBACK + 1 or expected_sessions[-1] != day
+            or any(a >= b for a, b in zip(expected_sessions, expected_sessions[1:]))):
+        raise ValueError("INVALID_SIGNAL_CALENDAR")
+    for symbol in ASSETS:
+        series = closes.get(symbol, {})
+        for required_day in expected_sessions:
+            price = series.get(required_day)
+            if price is None or not isfinite(price) or price <= 0:
+                raise ValueError("INSUFFICIENT_COMMON_CLOSES")
+    start = expected_sessions[0]
     momentum = {symbol: closes[symbol][day] / closes[symbol][start] - 1 for symbol in SECTORS}
     selected = sorted(SECTORS, key=momentum.__getitem__, reverse=True)[:2]
     weights = dict.fromkeys(ASSETS, 0.0)

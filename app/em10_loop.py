@@ -6,7 +6,7 @@ from math import fsum, isfinite
 import time
 
 from app.em10_signal import (ASSETS, BENCHMARK, ET, daily_closes, market_sessions,
-                             monthly_signal, opening_price)
+                             monthly_signal, opening_price, required_sessions)
 from app.em10_state import SEED_CASH_USD, load_state, save_state
 
 FEE = 0.0006
@@ -98,7 +98,7 @@ def cycle(state, now, today, following):
     if (today.day.year, today.day.month) != (following.day.year, following.day.month) and (
             state["last_signal_date"] != day):
         closes = {symbol: daily_closes(symbol, today, history=True) for symbol in ASSETS}
-        momentum, selected, weights = monthly_signal(today.day, closes)
+        momentum, selected, weights = monthly_signal(today.day, closes, required_sessions(today.day))
         state.update(momentum=momentum, selected=selected, last_signal_date=day,
                      pending_target_state={"signal_date": day,
                                            "execution_date": following.day.isoformat(),

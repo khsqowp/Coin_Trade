@@ -31,17 +31,18 @@ def test_252_common_sessions_stable_ranking_and_cash_sleeve():
     for series in prices.values():
         days = sorted(series)
         series[days[-254]] = 9.0
-    momentum, selected, weights = signal.monthly_signal(MONTH_END.day, prices)
+    sessions = tuple(sorted(prices['XLE'])[-253:])
+    momentum, selected, weights = signal.monthly_signal(MONTH_END.day, prices, sessions)
     assert momentum["XLE"] == pytest.approx(.10)
     assert selected == ["XLE", "XLF"]
     assert weights["XLE"] == weights["SHY"] == .5
     prices["XLE"][MONTH_END.day] = 100
-    _, selected, weights = signal.monthly_signal(MONTH_END.day, prices)
+    _, selected, weights = signal.monthly_signal(MONTH_END.day, prices, sessions)
     assert selected == ["XLE", "XLF"]
     assert weights["SHY"] == 1
     prices["XLF"].pop(MONTH_END.day)
     with pytest.raises(ValueError, match="INSUFFICIENT"):
-        signal.monthly_signal(MONTH_END.day, prices)
+        signal.monthly_signal(MONTH_END.day, prices, sessions)
 
 
 def test_month_end_waits_for_close_and_restart_executes_once(monkeypatch, tmp_path):
@@ -50,6 +51,7 @@ def test_month_end_waits_for_close_and_restart_executes_once(monkeypatch, tmp_pa
     state = store.load_state()
     prices = histories(MONTH_END.day)
     monkeypatch.setattr(loop, "daily_closes", lambda symbol, *_args, **_kwargs: prices[symbol])
+    monkeypatch.setattr(loop, "required_sessions", lambda day: tuple(sorted(prices["XLE"])[-253:]))
     opening = Mock(return_value=100.0)
     monkeypatch.setattr(loop, "opening_price", opening)
 
@@ -178,3 +180,39 @@ def test_switch_cost_is_per_traded_dollar_and_spy_marks_buy_and_hold(monkeypatch
     point, = state["equity_history"]
     assert point["nav"] == pytest.approx(nav * 1.01)
     assert point["spy_nav"] == 120_000
+
+
+def test_missing_interior_session_for_all_assets_does_not_extend_lookback():
+    prices = histories(MONTH_END.day)
+    expected = tuple(sorted(prices["XLE"])[-253:])
+    for series in prices.values():
+        del series[expected[101]]
+    assert len(set.intersection(*(set(series) for series in prices.values()))) >= 253
+    with pytest.raises(ValueError, match="INSUFFICIENT_COMMON_CLOSES"):
+        signal.monthly_signal(MONTH_END.day, prices, expected)
+
+
+def test_required_calendar_follows_official_previous_sessions_and_caches(monkeypatch):
+    days = tuple(sorted(histories(MONTH_END.day)["XLE"])[-253:])
+    previous = dict(zip(days[1:], days))
+
+    def row(day):
+        value = session(day)
+        return {"date": str(day), "regularMarket": {
+            "startTime": value.opens.isoformat(), "endTime": value.closes.isoformat()}}
+
+    def lookup(path, params):
+        assert path == "/api/v1/market-calendar/US"
+        day = date.fromisoformat(params["date"])
+        return {"today": row(day), "previousBusinessDay": row(previous[day])}
+
+    monkeypatch.setattr(signal.time, "sleep", lambda _: None)
+    get = Mock(side_effect=lookup)
+    monkeypatch.setattr(signal, "_get", get)
+    signal._previous_session.cache_clear()
+    try:
+        assert signal.required_sessions(MONTH_END.day) == days
+        assert signal.required_sessions(MONTH_END.day) == days
+        assert get.call_count == 252
+    finally:
+        signal._previous_session.cache_clear()
