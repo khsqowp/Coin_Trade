@@ -57,7 +57,7 @@ def test_benchmark_enters_first_valid_open_and_evaluation_exits():
     bars[3] = v.Bar(bars[3].day, 121, 121, 121)
     bars[4] = v.Bar(bars[4].day, 121, 121, 121)
     res = v.simulate(bars)
-    assert res.trades == [pytest.approx((1 - B) * 1.21 * (1 - S) - 1)]
+    assert res.trades == [pytest.approx(1.21 - 1 - B - S)]
     assert res.trade_spans[0][2] is True
 
 
@@ -68,7 +68,7 @@ def test_sell_signal_fills_next_open_and_reentry_is_new_trade():
     res = v.simulate(bars, p, decisions=[3, 6], q=80)
     assert [s[:2] for s in res.trade_spans] == [(bars[1].day, bars[4].day),
                                                 (bars[7].day, bars[9].day)]
-    assert res.trades == [pytest.approx((1 - B) * (1 - S) - 1)] * 2
+    assert res.trades == [pytest.approx(-B - S)] * 2
     assert res.orders == 2
 
 

@@ -137,14 +137,15 @@ def simulate(bars, p=None, decisions=(), q=None):
         if pending is not None:
             if valid_open(bar):
                 if pending["target"]:
-                    holding, entry_day, mult = True, bar.day, 1 - BUY_COST
-                    step = (1 - BUY_COST) * bar.close / bar.open
-                    ret, mult = step, mult * bar.close / bar.open
+                    # subtractive costs (31bp round trip): mult tracks the GROSS trade return
+                    holding, entry_day = True, bar.day
+                    mult = bar.close / bar.open
+                    ret = mult - BUY_COST
                 else:
-                    step = bar.open / bar.prev_close * (1 - SELL_COST)
-                    ret = step
+                    step = bar.open / bar.prev_close
                     mult *= step
-                    res.trades.append(mult - 1)
+                    ret = step - SELL_COST
+                    res.trades.append(mult - 1 - BUY_COST - SELL_COST)
                     res.trade_spans.append((entry_day, bar.day, False))
                     holding = False
                 pending = None
@@ -160,9 +161,8 @@ def simulate(bars, p=None, decisions=(), q=None):
             ret = bar.close / bar.prev_close
             mult *= ret
         if i == len(bars) - 1 and holding:      # TRAIN end evaluation exit
-            ret *= 1 - SELL_COST
-            mult *= 1 - SELL_COST
-            res.trades.append(mult - 1)
+            ret -= SELL_COST
+            res.trades.append(mult - 1 - BUY_COST - SELL_COST)
             res.trade_spans.append((entry_day, bar.day, True))
             holding = False
         res.daily.append((bar.day, ret - 1))
