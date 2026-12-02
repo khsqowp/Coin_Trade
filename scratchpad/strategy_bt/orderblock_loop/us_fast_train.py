@@ -14,7 +14,7 @@ from random import Random
 from statistics import correlation, mean, median, stdev
 
 from etf_train_evaluation import TRAIN_END, TRAIN_END_MS, evaluate
-from kr_slot_train import _cutoff_day
+from kr_slot_train import _cutoff_day, _price
 from metrics import trade_metrics, wilson_lower
 from research_paths import require_trading_data_dir, require_within_trading_data
 from us_fast_v3_prices import RawBar, plateau, total_return_prices
@@ -206,7 +206,7 @@ def _slot_run(family, slot_id, days, raw, series, signal, *, threshold, cost, de
                 sell_pending = True
             if capture:
                 opened = series[held][days[i]].total_open
-            if final or (sell_pending and exit_signal is not None):
+            if final or sell_pending:
                 price = _trade_open(raw, series, held, days, i)
                 if price is not None or final:
                     cash_out = price if price is not None else previous_mark
@@ -304,7 +304,7 @@ def _exit_grid(family, days, raw, series, streams):
                 expiry = next_valid[min(terminal, i + 10)]
                 exits[j, symbol, i] = min(reported, expiry) if family == PAIR else reported
                 value = streams[j][i-1]
-                valid_open = value is not None and _trade_open(raw, series, symbol, days, i) is not None
+                valid_open = _trade_open(raw, series, symbol, days, i) is not None
                 if valid_open:
                     sell_at = i
                 next_valid[i] = sell_at
@@ -514,6 +514,10 @@ def _qualifies(row):
             and all(year in annual and annual[year]["excess"] >= 0 for year in (2008, 2018)))
 
 
+def _missing_price(bar):
+    return bar is None or _price(bar.open) is None or _price(bar.close) is None
+
+
 def _missing_coverage(family, days, raw, setting):
     first = {symbol: next((i for i, day in enumerate(days) if day in bars), len(days))
              for symbol, bars in raw.items()}
@@ -524,7 +528,7 @@ def _missing_coverage(family, days, raw, setting):
         for symbol in slot:
             start[symbol] = min(start.get(symbol, len(days)), after)
     denominator = sum(len(days) - offset for offset in start.values())
-    missing = sum(day not in raw[symbol] for symbol, offset in start.items()
+    missing = sum(_missing_price(raw[symbol].get(day)) for symbol, offset in start.items()
                   for day in days[offset:])
     return {"numerator": missing, "denominator": denominator}
 

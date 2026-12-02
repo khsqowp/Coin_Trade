@@ -82,22 +82,30 @@ def test_full_grid_flat_synthetic_is_discarded(family):
     assert all(row["trades"] == 0 for row in result["rows"])
 
 
-def test_onid_skipped_signals_suspend_pending_and_true_does_not_cancel_failed_exit():
+@pytest.mark.parametrize("next_signal", [None, True])
+def test_onid_skips_pending_entry_but_retries_confirmed_exit(next_signal):
     days, raw, _ = panel(fast.ONID, size=9)
     for i in (1, 5):
         raw["SPY"][days[i]] = RawBar(150, 100, 0, 0)
     series = {symbol: total_return_prices(days, bars, end_ms=fast.TRAIN_END_MS,
                                             split_basis="already_adjusted")
               for symbol, bars in raw.items()}
-    signal = [True, None, True, True, False, None, True, False, False]
+    signal = [True, None, True, True, False, next_signal, False, False, False]
     run = fast._simulate(fast.ONID, days, raw, series,
                          [signal, [False]*9, [False]*9], (10, 1))
-    assert [(t.entry, t.exit) for t in run[0]] == [(3, 7)]
+    assert [(t.entry, t.exit) for t in run[0]] == [(3, 6)]
 
 
-def test_unheld_post_warmup_gap_counts_unique_symbol_days():
+@pytest.mark.parametrize("bad_bar", [
+    None, RawBar(None, 100), RawBar(100, None), RawBar(0, 100),
+    RawBar(100, -1), RawBar(float("nan"), 0),
+])
+def test_unheld_post_warmup_gap_counts_unique_symbol_days(bad_bar):
     days, raw, _ = panel(fast.ONID, size=310)
-    del raw["QQQ"][days[290]]
+    if bad_bar is None:
+        del raw["QQQ"][days[290]]
+    else:
+        raw["QQQ"][days[290]] = bad_bar
     result = fast.run_family(fast.ONID, days, raw, end_ms=fast.TRAIN_END_MS)
     assert result["discard"] == "X5"
     assert result["rows"][0]["invalid"] == "RUN_INVALID"
@@ -161,3 +169,16 @@ def test_approval_digest_includes_metric_path_lock_and_erratum():
     assert fast.code_sha256() == sha256(
         b"".join(sha256((here / name).read_bytes()).digest() for name in names)
     ).hexdigest()
+
+
+
+def test_pair_expiry_executes_and_reserves_at_h10_despite_skipped_signal():
+    days, raw, series = panel(fast.PAIR)
+    streams = [[-2.5] * len(days)] + [[0] * len(days) for _ in range(5)]
+    streams[0][10] = None
+    exits = fast._exit_grid(fast.PAIR, days, raw, series, streams)
+    assert exits[0, "SPY", 1] == 11
+    observed = fast._simulate(fast.PAIR, days, raw, series, streams, (40, 2.))
+    plans = [{1: "SPY"}] + [{} for _ in range(5)]
+    randomized = fast._simulate(fast.PAIR, days, raw, series, streams, (40, 2.), plans=plans)
+    assert [(run[0][0].entry, run[0][0].exit) for run in (observed, randomized)] == [(1, 11)] * 2
