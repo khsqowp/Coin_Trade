@@ -162,7 +162,7 @@ def test_approval_digest_includes_metric_path_lock_and_erratum():
     from pathlib import Path
     here = Path(fast.__file__).parent
     names = [
-        "us_fast_train.py", "us_fast_v3_prices.py", "etf_train_evaluation.py",
+        "us_fast_train.py", "us_fast_v3_prices.py", "us_volstate_v1.py", "etf_train_evaluation.py",
         "kr_slot_train.py", "metrics.py", "research_paths.py", "ledger_writer_lock.py",
         "PREREG_US_FAST_V3_ERRATUM_20261202.md",
     ]

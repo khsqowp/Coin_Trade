@@ -18,18 +18,23 @@ from kr_slot_train import _cutoff_day, _price
 from metrics import trade_metrics, wilson_lower
 from research_paths import require_trading_data_dir, require_within_trading_data
 from us_fast_v3_prices import RawBar, plateau, total_return_prices
+import us_volstate_v1 as volstate
 
 PANEL = Path("cache/orderblock/train_split/2018-10-26/us_design_etf.parquet")
 DIGEST = "3c5a244f6d7d2870b1de529b5f6f3ef9aa0502ac77396b90152f0602ed1acbe2"
 COMMON = "6d38b2e7a0ccb0c2acbc650b625cb750d8f79c3b3586b18f91ce2ae146b419e6"
 PAIR = "US-PAIRMR-V3"
 ONID = "US-ONID-V3"
+VOL = "US-VOLSTATE-V1"
 PAIRS = (("SPY", "QQQ"), ("SPY", "IWM"), ("EFA", "EEM"), ("TLT", "IEF"),
          ("IEF", "LQD"), ("SPY", "EFA"))
-SLOTS = {PAIR: PAIRS, ONID: (("SPY",), ("QQQ",), ("IWM",))}
+SLOTS = {PAIR: PAIRS, ONID: (("SPY",), ("QQQ",), ("IWM",)),
+         VOL: tuple((s,) for s in ("SPY", "QQQ", "IWM", "EFA", "EEM", "TLT", "IEF", "LQD", "GLD"))}
 GRIDS = {PAIR: tuple((w, z) for w in (20, 40, 60, 120) for z in (1.5, 2., 2.5)),
-         ONID: tuple((w, f) for w in (5, 10, 20, 60) for f in (1, 2, 3))}
-DOCS = {PAIR: ("PAIRMR", "7ab321fa9bea7758e76cbeab4eedf5f9f33bfc623c6ff8b6d821c75b29193638"),
+         ONID: tuple((w, f) for w in (5, 10, 20, 60) for f in (1, 2, 3)),
+         VOL: tuple((w, q) for w in (10, 20, 40, 60) for q in (.6, .7, .8))}
+DOCS = {VOL: ("VOLSTATE", "7d7cdb9f96450b2d0619b542ca7ad8fb9344f0fd42e057a4d427e30750dc3758"),
+        PAIR: ("PAIRMR", "7ab321fa9bea7758e76cbeab4eedf5f9f33bfc623c6ff8b6d821c75b29193638"),
         ONID: ("ONID", "0864a351305fd882aa998ff0de02d3fa413ebcc3a2be0346a84196465dec60c8")}
 FEE = .001
 SEED = 20261122
@@ -45,8 +50,9 @@ def required_symbols(family):
 
 def _documents(family):
     here = Path(__file__).resolve().parent
+    revision = 1 if family == VOL else 3
     files = (here / "PREREG_US_FAST_COMMON_V3_20261202.md",
-             here / f"PREREG_US_{DOCS[family][0]}_V3_20261202.md")
+             here / f"PREREG_US_{DOCS[family][0]}_V{revision}_20261202.md")
     if tuple(hashlib.sha256(p.read_bytes()).hexdigest() for p in files) != (COMMON, DOCS[family][1]):
         raise ValueError("frozen preregistration digest mismatch")
     return files
@@ -142,6 +148,9 @@ def _onid_signal(series, days, symbol, setting):
 
 
 def signals(family, days, series, setting):
+    if family == VOL:
+        return [list(volstate.percentiles(days, series[symbol], setting[0]))
+                for (symbol,) in SLOTS[VOL]]
     if family == PAIR:
         return [_pair_signal(series, days, pair, setting[0]) for pair in PAIRS]
     return [_onid_signal(series, days, symbol, setting) for (symbol,) in SLOTS[ONID]]
@@ -174,7 +183,7 @@ def _trade_open(raw, series, symbol, days, i):
 def _desired(family, slot, value, pending, threshold):
     if value is None:
         return pending
-    if family == ONID:
+    if family in {ONID, VOL}:
         return slot[0] if value else None
     a, b = slot
     if pending:
@@ -183,11 +192,14 @@ def _desired(family, slot, value, pending, threshold):
 
 
 def _slot_run(family, slot_id, days, raw, series, signal, *, threshold, cost, delay,
-              planned=None, capture=True):
+              planned=None, capture=True, exit_delay=0):
     slot = SLOTS[family][slot_id]
     held = pending = None
     entry, anchor, previous_mark, ready = 0, 0., 0., 0
     sell_pending = False
+    sell_ready = planned_exit = None
+    if family == VOL:
+        signal = list(volstate.desired(signal, threshold))
     trades, gross, fees = [], [0.] * len(days), [0.] * len(days)
     exposures = defaultdict(int) if capture else None
     skip = 0
@@ -202,8 +214,17 @@ def _slot_run(family, slot_id, days, raw, series, signal, *, threshold, cost, de
                 a, b = slot
                 sell_pending |= (i - entry >= 10 or exit_signal is not None and (
                     held == a and exit_signal >= 0 or held == b and exit_signal <= 0))
-            elif exit_signal is False:
+            elif family != VOL and exit_signal is False:
                 sell_pending = True
+            if family == VOL:
+                if planned is not None:
+                    sell_pending = i == planned_exit
+                elif exit_signal is True:
+                    sell_ready = None
+                elif exit_signal is False and sell_ready is None:
+                    sell_ready = i + exit_delay
+                if planned is None:
+                    sell_pending = exit_signal is not None and sell_ready is not None and i >= sell_ready
             if capture:
                 opened = series[held][days[i]].total_open
             if final or sell_pending:
@@ -217,12 +238,15 @@ def _slot_run(family, slot_id, days, raw, series, signal, *, threshold, cost, de
                                         "FILLED" if price is not None else "END_FAIL"))
                     held = pending = None
                     sell_pending = False
+                    sell_ready = planned_exit = None
                     trade_closed = True
         if final:
             break
         if held is None and not trade_closed:
             if planned is not None:
                 pending, ready = planned.get(i), i
+                if family == VOL and pending is not None:
+                    planned_exit, pending = pending, slot[0]
             else:
                 want = _desired(family, slot, exit_signal, pending, threshold)
                 if want != pending:
@@ -250,7 +274,7 @@ def _slot_run(family, slot_id, days, raw, series, signal, *, threshold, cost, de
 
 
 def _simulate(family, days, raw, series, streams, setting, *, cost=FEE, delay=0,
-              plans=None, capture=True):
+              plans=None, capture=True, exit_delay=0):
     trades, gross, fees = [], [0.] * len(days), [0.] * len(days)
     exposures = defaultdict(int)
     skips = 0
@@ -258,7 +282,7 @@ def _simulate(family, days, raw, series, streams, setting, *, cost=FEE, delay=0,
     for j, signal in enumerate(streams):
         rows, gains, charges, held, skip, night, day = _slot_run(
             family, j, days, raw, series, signal, threshold=setting[1], cost=cost, delay=delay,
-            planned=plans[j] if plans is not None else None, capture=capture)
+            planned=plans[j] if plans is not None else None, capture=capture, exit_delay=exit_delay)
         trades.extend(rows)
         gross = [a + b for a, b in zip(gross, gains)]
         fees = [a + b for a, b in zip(fees, charges)]
@@ -396,6 +420,55 @@ def _nulls(family, days, raw, series, streams, setting, observed, *, limits=(200
     return output
 
 
+def _vol_nulls(family, days, raw, series, streams, setting, observed):
+    rng = Random(SEED)
+    concurrency = _concurrency(observed[0])
+    completed = _completion(observed)
+    counts = Counter(t.slot for t in observed[0])
+    durations = defaultdict(list)
+    for t in completed:
+        durations[t.slot].append(t.exit - t.entry)
+    valid = [[_trade_open(raw, series, symbol, days, i) is not None for i in range(len(days))]
+             for (symbol,) in SLOTS[VOL]]
+    exits = [volstate.exit_dates(stream, opens, setting[1])
+             for stream, opens in zip(streams, valid)]
+    output = {}
+    for mode, target in (("random", 200), ("circular", 1000), ("fixed_period", 200)):
+        samples = []
+        attempts = 0
+        while len(samples) < target and attempts < target * 2:
+            attempts += 1
+            if mode == "circular":
+                shifted = volstate.shift(rng, streams)
+                if shifted is None:
+                    continue
+                run = _simulate(family, days, raw, series, shifted, setting, capture=False)
+            else:
+                plans = [volstate.place_slot(
+                    rng, stream, opens, exit_at,
+                    durations=durations[j] if mode == "fixed_period" else None,
+                    count=counts[j])
+                    for j, (stream, opens, exit_at) in enumerate(zip(streams, valid, exits))]
+                if any(plan is None for plan in plans):
+                    continue
+                run = _simulate(family, days, raw, series, streams, setting,
+                                plans=plans, capture=False)
+                maximum = _concurrency(run[0])
+                if mode == "random":
+                    if maximum != concurrency or Counter(t.slot for t in run[0]) != counts:
+                        continue
+                elif maximum > concurrency or Counter(
+                    (t.slot, t.exit - t.entry) for t in _completion(run)
+                ) != Counter((t.slot, t.exit - t.entry) for t in completed):
+                    continue
+            samples.append(_totals(run))
+        samples.sort()
+        output[mode] = {"valid": len(samples), "attempts": attempts,
+                        "invalid": attempts - len(samples),
+                        "p95": samples[(95 * target + 99)//100-1] if len(samples) == target else None}
+    return output
+
+
 def _cluster(trades, slots):
     groups = {}
     for t in sorted(trades, key=lambda row: (row.symbol, row.entry)):
@@ -419,6 +492,8 @@ def _worse(a, b):
 
 def _edge(family, setting):
     w, f = setting
+    if family == VOL:
+        return w in (10, 60) or f != .7
     return w in (20, 120) or f != 2 if family == PAIR else w in (5, 60)
 
 
@@ -470,6 +545,13 @@ def _setting(family, days, raw, series, setting):
                                                    setting, cost=FEE*2, capture=False)),
                         "delay": _totals(_simulate(family, days, raw, series, streams,
                                                   setting, delay=1, capture=False))}
+    if family == VOL:
+        result["stress"]["entry_exit_delay"] = _totals(
+            _simulate(family, days, raw, series, streams, setting, delay=1, exit_delay=1, capture=False))
+        result["symbol_expectancy_bps"] = {
+            symbol: trade_metrics([t.net for t in filled if t.symbol == symbol]).expectancy_bps
+            for (symbol,) in SLOTS[VOL]
+        }
     return result, streams, base
 
 
@@ -490,7 +572,7 @@ def _discard(rows):
         if row.get("plateau") is not None and row["plateau"] < .7:
             return True
         return any(check["p95"] is not None and row["net"] <= check["p95"]
-                   for check in row.get("nulls", {}).values())
+                   for name, check in row.get("nulls", {}).items() if name != "fixed_period")
     return "X4" if all(contradicted(row) for row in sturdy) else None
 
 
@@ -506,7 +588,7 @@ def _qualifies(row):
                     or cluster["wilson"] <= cluster["breakeven"]):
         return False
     if any(check["p95"] is None or row["net"] <= check["p95"]
-           for check in row["nulls"].values()):
+           for name, check in row["nulls"].items() if name != "fixed_period"):
         return False
     annual = row["benchmark"]["annual"]
     contribution = row["benchmark"]["profit_concentration"]["largest_year_share"]
@@ -523,7 +605,7 @@ def _missing_coverage(family, days, raw, setting):
              for symbol, bars in raw.items()}
     start = {}
     for slot in SLOTS[family]:
-        warmup = setting[0] + (252 if family == ONID else 0)
+        warmup = setting[0] + (252 if family in {ONID, VOL} else 0)
         after = max(first[symbol] for symbol in slot) + warmup
         for symbol in slot:
             start[symbol] = min(start.get(symbol, len(days)), after)
@@ -535,8 +617,11 @@ def _missing_coverage(family, days, raw, setting):
 
 def select_candidates(results):
     """Select at most one setting per family after comparing aligned TRAIN returns."""
-    if set(results) != {PAIR, ONID} or results[PAIR]["sessions"] != results[ONID]["sessions"]:
-        raise ValueError("both families on the same TRAIN grid required")
+    if not results or not set(results) <= set(SLOTS):
+        raise ValueError("known families required")
+    sessions = next(iter(results.values()))["sessions"]
+    if any(result["sessions"] != sessions for result in results.values()):
+        raise ValueError("same TRAIN grid required")
     selected = {}
     comparisons = []
     candidates = sorted(
@@ -595,11 +680,12 @@ def run_family(family, days, raw, *, end_ms):
     returns = {row["setting"]: row["net"] for row in rows}
     for row, (streams, base) in zip(rows, contexts):
         row["plateau"] = plateau(row["setting"], GRIDS[family], returns,
-                                 numeric_axes=(0, 1) if family == PAIR else (0,))
+                                 numeric_axes=(0,) if family == ONID else (0, 1))
         # X2–X3 elimination is fixed before the nulls are run.
         if (not row["edge"] and (row["pf"] or 0) >= 1.3 and
                 (row["expectancy_bps"] or 0) >= 30 and min(row["stress"].values()) > 0):
-            row["nulls"] = _nulls(family, days, raw, series, streams, row["setting"], base)
+            null_runner = _vol_nulls if family == VOL else _nulls
+            row["nulls"] = null_runner(family, days, raw, series, streams, row["setting"], base)
     discard = _discard(rows)
     candidates = [row for row in rows if "nulls" in row and _qualifies(row)] if discard is None else []
     return {"family": family, "discard": discard, "rows": rows, "sessions": days,
@@ -642,7 +728,8 @@ def encode_ledger(result, code_sha):
 def code_sha256():
     here = Path(__file__).resolve().parent
     sources = [here / name for name in (
-        "us_fast_train.py", "us_fast_v3_prices.py", "etf_train_evaluation.py",
+        "us_fast_train.py", "us_fast_v3_prices.py", "us_volstate_v1.py",
+        "etf_train_evaluation.py",
         "kr_slot_train.py", "metrics.py", "research_paths.py", "ledger_writer_lock.py",
         "PREREG_US_FAST_V3_ERRATUM_20261202.md",
     )]
