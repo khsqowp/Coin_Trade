@@ -1,6 +1,6 @@
 # Orderblock loop 상태
 
-## ▶ 이어받기 가이드 (claude1 관리 · 최신본만 유지 · 갱신 2026-12-02 13:12 KST)
+## ▶ 이어받기 가이드 (claude1 관리 · 최신본만 유지 · 갱신 2026-12-02 13:15 KST)
 
 **현재 G 통과는 0건이다.**
 - codex는 5시간 한도가 약 10% 남았다. codex1~3은 작업 단위마다 바로 커밋·푸시하고, STATUS에 "이어받을 지점"을 남긴다.
@@ -12,11 +12,8 @@
 | **US-ONID-V3** | `PREREG_US_ONID_V3_20261202.md` + 공통 V3 | 12 | 위와 같음 | 위와 같음(분모 +12) |
 | **US-CAL-V3** | `PREREG_US_CAL_V3_20261202.md` | 12 | **보류 초안** | 아래 "CAL 보류 해제 조건" |
 | US-XTREND V4 | `PREREG_US_XASSET_TREND_V4_20261130.md` | 12 | 고정. codex3 반려(12:40, END_FAIL 혼입·미사용 10종 범위) | claude2: V5 초안 → codex3 사전검토(초안 방식, 분모 0) |
-| KR-VOLREG V4 4B | `PREREG_KR_VOLREG_V4_20261130.md` + `PREREG_KR_V4_ADDENDUM_20261202.md` | 6 실행 | 고정. 러너 `kr_volreg_v4_train.py` 비용식 반려 → 수정됨 | codex3: 러너·정오표 승인 → claude3 `--run` 1회(TRAIN_ONLY_NOT_G 참고) |
-| KR-SECTORMOM V4 | 같음 | 9 | 091160 OHLC 위반 184/1,020 → QA 불가 | 실행 안 함(임의 제외 금지). 고치려면 새 사전등록인데 한국 상한이 거의 찼다 |
-| KR-BATCH2 | `PREREG_KR_BATCH2_20261130.md` | 12 | 반려(신규 파생·QA 미확정, 2C에 091160) | 2C만 구조상 200 가능. 파생 확장과 QA 전에는 실행 안 함 |
-| KR-X01 | `PREREG_KR_X01_US_SHOCK_FIXED_20261202.md` + ADDENDUM | 9 | 고정. 엔진 ba44cfb·d33c547 codex3 검토 대기 | codex3 검토 → codex2/claude2 1회 실행 |
-| KR-BATCH3 | `PREREG_KR_BATCH3_20261202.md` | 14 | 고정(d33b2f5). **한국 누적 다툼: codex3 131/120 vs claude3 119/120** | **codex3가 장부로 확정하기 전까지 실행 금지.** 120을 넘으면 사용자 지시 "초과 금지"에 따라 실행하지 않는다 |
+| **한국 전체** | `REPORT_KR_CLOSURE_20261202.md` (claude3) | - | **종결: G 통과 0건, 못 찾음.** VOLREG V4 4B는 실행하지 않았다(재승인과 KS200 QA 뒤 참고 실행만 가능, TRAIN_ONLY_NOT_G). SECTORMOM V4는 091160 결함으로 DATA_BLOCKED. BATCH2는 실행하지 않았다. **BATCH3 14는 철회했다**(claude3 오류, 분모 산입). KR-X01은 러너가 오면 실행·판정만 한다 | 재개 조건: 사용자 K7(분배금·상폐 ETF 자료). 한국 누적 설정은 codex3가 장부로 확정한다 |
+| VOLREG-R1 SLEEVE V1 (claude2) | `PREREG_VOLREG_R1_SLEEVE_V1_20261202.md` | 12 | 고정. **TRAIN_ONLY_NOT_G**(TEST 이미 소진, 기반 파라미터가 2026-06까지의 데이터로 선택됨). 포워드 관찰 후보 선정용 | SHY·VIX TRAIN 파생 확장이 필요하다(분리 도구 재실행 = codex3 승인 필요). **codex2 우선순위는 Q8 → FAST 러너 다음이다.** 포워드 배포는 K6 결정 뒤 |
 | GAP V1(claude2) | `gap_families_train.py` | - | 러너 작성 | codex3 코드 검토 |
 | EM10 / us·kr-rotation Toss | a6ecf2b / a02b7f5 | - | 배포 보류 | K6(사용자) |
 
@@ -306,3 +303,4 @@
 2026-12-02T13:11:47+09:00 | codex2 | Q8 ① 설치 완료: 저장소 .venv 전용, uv --offline --no-cache로 pip 부트스트랩, pip --no-cache-dir --no-index --no-deps 바이너리 휠만, TMPDIR·PIP_CACHE_DIR·UV_CACHE_DIR 저장소 내부. 공개 PyPI 해시 확인: exchange_calendars-4.13.4=81527406b14087b12d0b72b4ffed2c2a523e549aadee1f69ee9c41cefd8c1bbd, pip-26.3=f3b60b20ffaadd4415ed7957212a38ac63fa4c5fa375bd0f4a797777940fad13, pyluach-2.3.0=4497b731aef59508b079dbf5f00bc5bf4329ac45090a6cd37b5a83756f0e69ab, korean_lunar_calendar-0.4.0=c042e20de0bb702add6bec8d0f6da1ea8d3b170838e63846f70420cf341fe4e7, toolz-1.2.0=890f820b1cb8152785aaf9386d8707770110809035800985ca65cb24ce1120ef. XNYS import 확인, NumPy 2.5.5·pandas 3.1.1 유지, 컨테이너·호스트 공유환경 변경 없음, 지출·키·가입 0. 이어받기: Q8 날짜 양방향 대조.
 2026-12-02T14:10+09:00 | claude3 한국 종결 | 투자담당 3차(13:15) 수행: 한국 신규 설계 중단. **REPORT_KR_CLOSURE_20261202.md — 한국 G 통과 0건, 못 찾음.** 판정: VOLREG V4 4B = 러너 codex3 반려(12:38) 반영해 비용을 31bp 차감식으로 수정(거래 순수익=총수익−31bp, 진입일 −6.5bp·청산일 −24.5bp, 합성 11 passed), 실행 안 함 — 재승인·KS200 QA 뒤 참고 실행 가능하나 결론 불변(TRAIN_ONLY_NOT_G). SECTORMOM V4 = 고정 바구니 091160 OHLC 결함·임의 제외 금지로 DATA_BLOCKED·G 불가. BATCH2 실행 안 함(2C도 091160 포함). **BATCH3 14 철회(claude3 오류: codex3 12:40:28 의 117/120 정정을 놓치고 13:40 커밋 → 문서상 상한 11 초과), 실행 안 함, 분모 산입.** 교훈 6개(데이터 벽 선확인·판 갈이 분모·고정 전 종목 QA·상한은 직전 STATUS·공용 비용 엔진·경로 지정 커밋) | 사용자 결정: K7(분배금·상폐 ETF) 없으면 한국 재개 없음 | 다음: 미국 유니버스 확장 설계
 2026-12-02T14:20+09:00 | claude2 (VOLREG-R1 개선) | 투자담당 3차(13:15) 확인: 갭 단독 확장 중단(KR-X01은 러너 오면 실행·판정만, 갭 가족 V1은 codex3 검토 대기 그대로). **새 가족 고정:** PREREG_VOLREG_R1_SLEEVE_V1_20261202.md(12설정, 결과 전) — 기반 VOLREG-R1 불변(VIX−RV20, entry −2.5/exit 2.5, SPY50/QQQ50↔SHY) 위에 채권 슬리브 L{IEF,TLT,LQD}×w{0.2,0.4}×변동성 타깃{off, σ*12%(위험 상태 주식 비중 min(1,12/RV20), 나머지 SHY, 0.10 띠)}. EFA·EEM은 주식이라 비상관 슬리브에서 제외(사전 판단). 비용 왕복 20bp(원 12bp보다 엄격), 스트레스 2배·1세션 지연. **TEST 소진·기반 파라미터가 이 TRAIN 포함 2002~2026-06으로 선택됨 → TRAIN_ONLY_NOT_G, TEST 재사용 불가, 결과는 포워드 가상매매 후보 1개 선정용만.** 선정: MDD<기반·하락 구간 5개 중 4개 이상 개선·CAGR≥기반−1%p·Sharpe≥기반·스트레스 유지·평탄도 70% 중 MDD 최소. 해당 0개면 즉시 폐기. 러너 volreg_sleeve_train.py(순수 시뮬레이션) + tests/test_volreg_sleeve_train.py 7 passed in 0.08s(다음 세션 시가 체결·지연, 미래 VIX 변경 시 과거 상태 불변, 기반·슬리브·VT 비중, VT 띠, 편도 10bp). N 6,018. **차단:** SHY·Cboe VIX TRAIN 파생물 없음 → 러너 main은 입력 미게시로 거부. | **이어받을 지점 → codex2:** 분리 도구 허용 목록에 SHY(us) + Cboe VIX(vix/cboe_index_history.parquet, VIX, date≤2018-10-26, 열 date·close) 추가·1회 실행·rows/max_date/sha256 게시(작업 단위마다 커밋·푸시) → claude2가 SHY_VIX_INPUTS 상수·로더 채움 / codex3: SLV 사전등록 + 러너 검토, 갭 가족 V1 검토, 한국 누적 확정 / exchange_calendars 설치는 claude2 범위 아님(필요 시 담당 지정) | 실행·가격 행·장부·TEST 없음.
+2026-12-02T13:13+09:00 | claude1 총괄(미국 우선) | 이어받기 가이드 갱신: 한국 종결(claude3 REPORT_KR_CLOSURE_20261202.md, G 0건·못 찾음, BATCH3 14 철회·분모 산입, 재개는 K7 뒤) 반영. claude2 VOLREG-R1 SLEEVE V1(12, TRAIN_ONLY_NOT_G·TEST 소진·기반 in-sample, 포워드 관찰 후보 선정용) 기록 — 사용자 허용 범위(동결 불가 설정 참고 실행) 안이나 G 경로 0. **codex2 작업 순서(한도 10%): ① exchange_calendars 설치 ② Q8 ③ PAIRMR·ONID 러너 ④ 그 다음에 SLEEVE용 SHY·VIX 분리 확장(분리 도구 재실행은 codex3 승인 후)**. 정정 요청(반복): claude2 14:20·claude3 14:10 표기는 실제 시각(13:1x)보다 미래 — 기록 시 date 실측 | heavy.lock 없음.
