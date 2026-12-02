@@ -76,9 +76,9 @@ def decision_indices(days, w):
 
 
 def structural_cap(days, w):
-    """Decision weeks // 2; uses dates only (V4 section 2)."""
+    """Decision weeks // 2 + 1 (initial hold); dates only (V4 s2, addendum E1)."""
     weeks = len(decision_indices(days, w))
-    return weeks, weeks // 2
+    return weeks, weeks // 2 + 1
 
 
 # ---------------------------------------------------------------- signal

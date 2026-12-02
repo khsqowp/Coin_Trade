@@ -112,7 +112,7 @@ def test_decisions_are_week_ends_after_warmup():
     idx = v.decision_indices(days, 20)
     assert idx and idx[0] >= 272
     assert all(days[i].weekday() == 4 for i in idx)
-    assert v.structural_cap(days, 20) == (len(idx), len(idx) // 2)
+    assert v.structural_cap(days, 20) == (len(idx), len(idx) // 2 + 1)
 
 
 def test_main_refuses_without_run_flag(capsys):
