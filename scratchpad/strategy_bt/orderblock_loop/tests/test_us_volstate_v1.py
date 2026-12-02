@@ -87,3 +87,45 @@ def test_post_gap_rewarm_counts_new_segment_seed():
     actual = list(vol.percentiles(days, series, 10))
     assert actual[275:537] == [None] * 262
     assert actual[537] == 1.
+
+
+class EarliestDraw:
+    def randrange(self, start, stop):
+        assert start < stop
+        return start
+
+
+@pytest.mark.parametrize("duration", [None, 2])
+def test_null_open_does_not_require_same_day_close(duration):
+    values = [None, None, .5, None, .65, .65]
+    valid = [True] * 6
+    kwargs = {"count": 1} if duration is None else {"durations": [duration]}
+    assert vol.place_slot(EarliestDraw(), values, valid, [5] * 6, **kwargs) == {3: 5}
+    values[3] = .65
+    assert vol.place_slot(EarliestDraw(), values, valid, [5] * 6, **kwargs) == {3: 5}
+
+
+def test_random_open_defers_through_invalid_open_and_previous_skip_without_entering_on_l():
+    values = [None, .5, None, .65, .65, .65]
+    valid = [True, True, False, True, True, True]
+    assert vol.place_slot(EarliestDraw(), values, valid, [5] * 6, count=1) == {4: 5}
+    assert vol.place_slot(EarliestDraw(), values, valid, [5] * 6, durations=[1]) is None
+    valid[4] = False
+    assert vol.place_slot(EarliestDraw(), values, valid, [5] * 6, count=1) is None
+
+
+def test_primary_null_rejects_same_entry_counts_with_lower_maximum_overlap(monkeypatch):
+    days, raw, series = panel(fast.VOL, size=8)
+    streams = [[.65] * 8 for _ in range(9)]
+    setting = (20, .7)
+    original = [{1: 4}, {1: 4}] + [{} for _ in range(7)]
+    observed = fast._simulate(fast.VOL, days, raw, series, streams, setting, plans=original)
+    assert fast._concurrency(observed[0]) == 2
+    placements = iter([{1: 3}, {4: 6}] + [{} for _ in range(7)])
+
+    from itertools import cycle
+    repeated = cycle(placements)
+    monkeypatch.setattr(vol, "place_slot", lambda *args, **kwargs: next(repeated))
+    monkeypatch.setattr(vol, "shift", lambda *args: None)
+    result = fast._vol_nulls(fast.VOL, days, raw, series, streams, setting, observed)
+    assert result["random"] == {"valid": 0, "attempts": 400, "invalid": 400, "p95": None}

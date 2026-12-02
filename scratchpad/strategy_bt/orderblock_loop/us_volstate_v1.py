@@ -72,14 +72,14 @@ def exit_dates(values, valid, threshold):
 
 def place_slot(rng, values, valid, exits, durations=None, count=0):
     terminal = len(values) - 1
-    start = next((i for i, p in enumerate(values[:-1]) if p is not None), terminal)
+    start = next((i + 1 for i, p in enumerate(values[:-1]) if p is not None), terminal)
     if start >= terminal:
         return {} if not count and not durations else None
     occupied = set()
     plans = {}
     next_open = [terminal] * (terminal + 1)
     for i in range(terminal - 1, start - 1, -1):
-        next_open[i] = i if valid[i] and i > 0 and values[i] is not None else next_open[i+1]
+        next_open[i] = i if valid[i] and values[i-1] is not None else next_open[i+1]
     for duration in sorted(durations, reverse=True) if durations is not None else [None] * count:
         for _ in range(100):
             drawn = rng.randrange(start, terminal)
