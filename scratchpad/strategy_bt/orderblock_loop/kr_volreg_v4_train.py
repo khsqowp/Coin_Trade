@@ -267,6 +267,8 @@ def summarize(strategy, bench, cap):
         "structural_cap": cap,
         "freeze_eligible_structure": cap[1] >= 200,
         **trade_stats(strategy.trades),
+        # 200-trade count uses completed exits only; TRAIN-end evaluation exits excluded
+        "completed_trades": sum(1 for span in strategy.trade_spans if not span[2]),
         "cagr": cagr(strategy.daily),
         "benchmark_cagr": cagr(bench.daily),
         "excess_cagr": cagr(strategy.daily) - cagr(bench.daily),
