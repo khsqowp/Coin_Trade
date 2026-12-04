@@ -341,6 +341,8 @@ def positive(value):
 
 
 def compare_to_spy(row, spy):
+    if spy is None:
+        return dict(spy_return=None, spy_mdd=None, spy_2008=None, spy_2018=None)
     base = row["base"]
     return {
         "spy_return": base["net"] >= spy["net"],
@@ -353,7 +355,7 @@ def compare_to_spy(row, spy):
 
 
 def pick_winner(rows, spy):
-    if spy is None or any(row["base"] is None for row in rows):
+    if any(row["base"] is None for row in rows):
         return None, {}
     winner = max(rows, key=lambda row: row["base"]["net"])
     benchmark = compare_to_spy(winner, spy)
@@ -376,14 +378,22 @@ def pick_winner(rows, spy):
 def run_family(days, raw):
     opens, closes, returns = forward_inputs(days, raw)
     pairs = {w: lag_pairs(returns, w, len(days)) for w in (9, 15, 25)}
-    baseline = performance(simulate(("SPY",) * (len(days) - FIRST - 1), opens, closes), days[FIRST:])
+    baseline = None
+    benchmark_reason = None
+    try:
+        benchmark_run = simulate(("SPY",) * (len(days) - FIRST - 1), opens, closes)
+    except InvalidRun as error:
+        benchmark_reason = str(error)
+    else:
+        baseline = performance(benchmark_run, days[FIRST:])
     rows = [make_row(setting, days, pairs[setting[0]], opens, closes) for setting in GRID]
     for i, row in enumerate(rows, 1):
         row["id"] = f"{FAMILY}-{i:02d}"
         if row["base"] is not None:
             row["spy_comparison"] = compare_to_spy(row, baseline)
     winner, gates = pick_winner(rows, baseline)
-    return dict(rows=rows, benchmark=baseline, winner=winner, winner_gates=gates,
+    return dict(rows=rows, benchmark=baseline, benchmark_reason=benchmark_reason,
+                winner=winner, winner_gates=gates,
                 train_comparison_pass=bool(gates) and all(gates.values()))
 
 

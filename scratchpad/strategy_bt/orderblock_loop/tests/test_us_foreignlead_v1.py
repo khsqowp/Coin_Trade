@@ -124,6 +124,30 @@ class TestForeignLead(unittest.TestCase):
         self.assertAlmostEqual(stats["mdd"], .002)
         self.assertEqual(strategy.compare_to_spy({"base": stats}, stats)["spy_return"], True)
 
+    def test_benchmark_close_failure_preserves_valid_strategy_cells(self):
+        days = tuple(strategy.EFA_SPLIT + timedelta(days=i - 15) for i in range(55))
+        rng = Random(2)
+        raw = {symbol: {day: strategy.RawBar(price, price)
+                        for day, price in zip(days, (100 + rng.uniform(-3, 3) for _ in days))}
+               for symbol in strategy.SYMBOLS}
+        raw["EFA"][strategy.EFA_SPLIT] = strategy.RawBar(100, 100, 0, 3)
+        normal = strategy.run_family(days, raw)
+        self.assertTrue(all(row["base"] is not None for row in normal["rows"]))
+
+        raw["SPY"][days[-1]] = strategy.RawBar(.1, .1)
+        strategy.check_bars(days, raw)
+        result = strategy.run_family(days, raw)
+        self.assertIsNone(result["benchmark"])
+        self.assertEqual(result["benchmark_reason"], "nonpositive or nonfinite closing NAV")
+        self.assertIsNone(result["winner"])
+        self.assertFalse(result["train_comparison_pass"])
+        valid = [i for i, row in enumerate(result["rows"], 1) if row["base"] is not None]
+        self.assertEqual(valid, [4, 7])
+        for i in valid:
+            self.assertEqual(result["rows"][i - 1]["base"], normal["rows"][i - 1]["base"])
+            self.assertTrue(all(value is None for value in
+                                result["rows"][i - 1]["spy_comparison"].values()))
+
     def test_winner_unscored_null_no_fallback_and_missing_base_stops(self):
         sample = dict(count=210, profit_factor=1.8, expectancy_bps=50,
                       wilson_lower_95=.6, breakeven_win_rate=.4)
@@ -137,6 +161,11 @@ class TestForeignLead(unittest.TestCase):
         self.assertEqual(winner, "4")
         self.assertFalse(gates["circular"])
         self.assertTrue(gates["flatness"])
+        winner, gates = strategy.pick_winner(rows, None)
+        self.assertEqual(winner, "4")
+        self.assertTrue(gates["flatness"])
+        self.assertTrue(all(gates[key] is None for key in
+                            ("spy_return", "spy_mdd", "spy_2008", "spy_2018")))
         rows[8]["base"] = None
         self.assertEqual(strategy.pick_winner(rows, base), (None, {}))
 
