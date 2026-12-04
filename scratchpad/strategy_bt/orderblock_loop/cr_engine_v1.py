@@ -1091,6 +1091,7 @@ def encode_ledger_rows(result: Mapping[str, object], *, code_sha: str, prereg_sh
             "n_eff": result["n_eff"],
             "prereg_sha256": prereg_sha,
             "input_fingerprint_sha256": result["input_fingerprint_sha256"],
+            "opened_file_count": result["opened_file_count"],
             "interior": row["interior"],
             "expectancy_net_bps": row["base"]["adverse_only"]["cycle_ev_bps"],
             "trades": row["base"]["adverse_only"]["n_completed_cycles"],
@@ -1126,7 +1127,42 @@ def _write_all(fd: int, payload: bytes) -> None:
         written += n
 
 
-def _make_run_invalid_result(family: str, reason: str, n_eff: int) -> dict[str, object]:
+def _append_ledger_atomic(fd: int, payload: bytes) -> None:
+    """Append complete 12-row payload under exclusive flock, truncating back on any failure."""
+    initial_size = os.fstat(fd).st_size
+    try:
+        _write_all(fd, payload)
+        os.fsync(fd)
+    except BaseException:
+        try:
+            os.ftruncate(fd, initial_size)
+            os.fsync(fd)
+        except OSError:
+            pass
+        raise
+
+
+def _resolve_approved_family_spec(
+    family: str,
+) -> tuple[Callable[[LoadedTrainData, int], dict[str, np.ndarray]], bool, bool]:
+    """Bind each preregistered family exclusively to its canonical signal builder and gates."""
+    if family == "CR-SPOTFLOW-XS-V1":
+        from cr_spotflow_xs_v1 import build_spotflow_signals
+        return build_spotflow_signals, False, False
+    if family == "CR-BASIS-XS-V1":
+        from cr_basis_xs_v1 import build_basis_signals
+        return build_basis_signals, True, True
+    raise RunInvalid(f"unknown family: {family}")
+
+
+def _make_run_invalid_result(
+    family: str,
+    reason: str,
+    n_eff: int,
+    *,
+    opened_file_count: int = 0,
+    input_fingerprint_sha256: str | None = None,
+) -> dict[str, object]:
     """Build a deterministic 12-row X5/RUN_INVALID result when runtime QA rejects data."""
     rows = []
     for idx, (w, h) in enumerate(GRID_12, 1):
@@ -1156,8 +1192,8 @@ def _make_run_invalid_result(family: str, reason: str, n_eff: int) -> dict[str, 
         "rows": rows,
         "candidates": [],
         "selected_candidate": None,
-        "input_fingerprint_sha256": None,
-        "opened_file_count": 0,
+        "input_fingerprint_sha256": input_fingerprint_sha256,
+        "opened_file_count": int(opened_file_count),
         "funding_cadence_transitions": 0,
         "mark_fallback_count": 0,
         "coverage_gap_count": 0,
@@ -1166,10 +1202,7 @@ def _make_run_invalid_result(family: str, reason: str, n_eff: int) -> dict[str, 
 
 def execute_approved_family(
     family: str,
-    signal_builder: Callable[[LoadedTrainData, int], dict[str, np.ndarray]],
     *,
-    reverse_for_basis: bool,
-    require_price_only_gate: bool,
     code_sha: str,
     static_approved: bool,
     code_approved: bool,
@@ -1177,13 +1210,14 @@ def execute_approved_family(
 ) -> tuple[dict[str, object], Path]:
     """Run one independently approved CR- family once under ledger lock and exclusive markers.
 
-    Denominator is locked to frozen N_EFF_DEFAULT (6,200) and inputs are loaded exclusively
-    via canonical 30-symbol load_train_data(SYMBOLS_30) with fail-closed QA and path guards.
+    Family specs (signal builder, ranking direction, price_only gate), denominator (6,200),
+    and 30-symbol canonical TRAIN input loading are all internally locked against caller override.
     """
     if static_approved is not True or code_approved is not True:
         raise RunInvalid("independent static pre-review and code review approval required")
     if code_sha != code_bundle_sha256():
         raise RunInvalid("code bundle SHA-256 mismatch")
+    signal_builder, reverse_for_basis, require_price_only_gate = _resolve_approved_family_spec(family)
     _, prereg_sha = verify_prereg_document(family)
     root = require_trading_data_dir(os.environ.get("TRADING_DATA_DIR"))
     runs_dir = require_within_trading_data(root / "cache/orderblock/runs")
@@ -1201,6 +1235,7 @@ def execute_approved_family(
             mf.write(f"{code_sha}\n{prereg_sha}\n")
             mf.flush()
             os.fsync(mf.fileno())
+        loaded: LoadedTrainData | None = None
         try:
             loaded = load_train_data(SYMBOLS_30, max_workers=max_workers)
             result = evaluate_family(
@@ -1210,7 +1245,13 @@ def execute_approved_family(
                 n_eff=N_EFF_DEFAULT,
             )
         except RunInvalid as exc:
-            result = _make_run_invalid_result(family, str(exc), N_EFF_DEFAULT)
+            opened_cnt = loaded.opened_file_count if loaded is not None else exc.opened_file_count
+            fp_sha = loaded.input_fingerprint_sha256 if loaded is not None else exc.input_fingerprint_sha256
+            result = _make_run_invalid_result(
+                family, str(exc), N_EFF_DEFAULT,
+                opened_file_count=opened_cnt,
+                input_fingerprint_sha256=fp_sha,
+            )
         if code_sha != code_bundle_sha256():
             raise RunInvalid("code drift detected during TRAIN execution")
         # Pre-serialize both payloads in memory before touching either output file
@@ -1234,9 +1275,17 @@ def execute_approved_family(
             raise
         os.close(ofd)
 
-        # Commit complete 12-row ledger batch under exclusive flock
-        _write_all(fd, ledger_bytes)
-        os.fsync(fd)
+        # Commit complete 12-row ledger batch under exclusive flock; on write failure,
+        # ftruncate ledger back to initial_size and unlink out_path (marker remains intentionally
+        # because real TRAIN data was already accessed and cannot be silently re-run).
+        try:
+            _append_ledger_atomic(fd, ledger_bytes)
+        except BaseException:
+            try:
+                out_path.unlink()
+            except OSError:
+                pass
+            raise
         return result, out_path
     finally:
         os.close(fd)

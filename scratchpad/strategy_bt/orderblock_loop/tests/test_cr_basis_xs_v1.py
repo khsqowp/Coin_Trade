@@ -132,7 +132,8 @@ class TestCrBasisXsV1(unittest.TestCase):
 
             with mock.patch.object(cc, "require_trading_data_dir", return_value=tmp_dir), \
                  mock.patch.object(cc, "require_within_trading_data", side_effect=lambda p: Path(p)):
-                # 0) Float open_time (1577836800000.5) and float calc_time MUST raise RunInvalid!
+                # 0) Float or string open_time / calc_time MUST raise RunInvalid (not ArrowInvalid)
+                # BEFORE row-filter pushdown, carrying opened_file_count >= 1!
                 bad_kline = pa.table({
                     "open_time": pa.array([float(t0) + 0.5], type=pa.float64()),
                     "open": pa.array([100.0]), "high": pa.array([101.0]),
@@ -141,16 +142,40 @@ class TestCrBasisXsV1(unittest.TestCase):
                 })
                 bad_k_path = sym_dir / "um_klines_1m/BTCUSDT/2020-01.parquet"
                 pq.write_table(bad_kline, bad_k_path)
-                with self.assertRaises(cc.RunInvalid):
+                with self.assertRaises(cc.RunInvalid) as ctx_k:
                     cc._read_1m_klines_checked([(bad_k_path, "external/crypto/binance/um_klines_1m/BTCUSDT/2020-01.parquet")])
+                self.assertEqual(ctx_k.exception.opened_file_count, 1)
+
+                str_kline = pa.table({
+                    "open_time": pa.array([str(t0)], type=pa.string()),
+                    "open": pa.array([100.0]), "high": pa.array([101.0]),
+                    "low": pa.array([99.0]), "close": pa.array([100.0]),
+                    "quote_volume": pa.array([1000.0]), "taker_buy_quote_volume": pa.array([500.0]),
+                })
+                pq.write_table(str_kline, bad_k_path)
+                with self.assertRaises(cc.RunInvalid) as ctx_sk:
+                    cc._read_1m_klines_checked([(bad_k_path, "external/crypto/binance/um_klines_1m/BTCUSDT/2020-01.parquet")])
+                self.assertEqual(ctx_sk.exception.opened_file_count, 1)
+
                 bad_f_tbl = pa.table({
                     "calc_time": pa.array([float(t0 + 8 * 3_600_000) + 0.5], type=pa.float64()),
                     "last_funding_rate": pa.array([0.0001]),
                     "funding_interval_hours": pa.array([8], type=pa.int64()),
                 })
                 pq.write_table(bad_f_tbl, sym_dir / "um_fundingRate/BTCUSDT/2020-01.parquet")
-                with self.assertRaises(cc.RunInvalid):
+                with self.assertRaises(cc.RunInvalid) as ctx_f:
                     cc._load_funding_checked(tmp_dir, "BTCUSDT", t0, um_ot, um_c)
+                self.assertEqual(ctx_f.exception.opened_file_count, 1)
+
+                str_f_tbl = pa.table({
+                    "calc_time": pa.array([str(t0 + 8 * 3_600_000)], type=pa.string()),
+                    "last_funding_rate": pa.array([0.0001]),
+                    "funding_interval_hours": pa.array([8], type=pa.int64()),
+                })
+                pq.write_table(str_f_tbl, sym_dir / "um_fundingRate/BTCUSDT/2020-01.parquet")
+                with self.assertRaises(cc.RunInvalid) as ctx_sf:
+                    cc._load_funding_checked(tmp_dir, "BTCUSDT", t0, um_ot, um_c)
+                self.assertEqual(ctx_sf.exception.opened_file_count, 1)
 
                 # 1) Normalized key collision -> RunInvalid
                 _write_funding([t0 + 8 * 3_600_000, t0 + 8 * 3_600_000 + 200], [8, 8])

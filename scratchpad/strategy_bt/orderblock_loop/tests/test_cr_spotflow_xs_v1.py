@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import os
 from pathlib import Path
+import pickle
 import shutil
 import sys
 import unittest
@@ -287,13 +289,78 @@ class TestCrSpotflowXsV1(unittest.TestCase):
         sig = sf.build_spotflow_signals(data, 6)
         self.assertAlmostEqual(float(sig["SYM00USDT"][179]), 0.5, places=12)
 
-        # _make_run_invalid_result encodes exact 12 rows x 11 columns with discard=X5
-        inv = ce._make_run_invalid_result(sf.FAMILY, "synthetic qa error", cc.N_EFF_DEFAULT)
+        # _make_run_invalid_result encodes exact 12 rows x 11 columns with discard=X5 and opened_file_count
+        inv = ce._make_run_invalid_result(
+            sf.FAMILY, "synthetic qa error", cc.N_EFF_DEFAULT,
+            opened_file_count=7, input_fingerprint_sha256="a" * 64,
+        )
         self.assertEqual(inv["discard"], "X5")
+        self.assertEqual(inv["opened_file_count"], 7)
+        self.assertEqual(inv["input_fingerprint_sha256"], "a" * 64)
         raw = ce.encode_ledger_rows(inv, code_sha=ce.code_bundle_sha256(), prereg_sha=cc.PREREG_DOCS[sf.FAMILY][1])
         rows = list(csv.reader(io.StringIO(raw.decode("utf-8"))))
         self.assertEqual(len(rows), 12)
         self.assertTrue(all(len(r) == 11 for r in rows))
+        m0 = json.loads(rows[0][8])
+        self.assertEqual(m0["opened_file_count"], 7)
+        self.assertEqual(m0["input_fingerprint_sha256"], "a" * 64)
+
+    def test_locked_family_dispatch_and_atomic_ledger_rollback(self) -> None:
+        # Family specs are internally bound; callers cannot override gates or pass unknown families
+        fn_sf, rev_sf, po_sf = ce._resolve_approved_family_spec("CR-SPOTFLOW-XS-V1")
+        self.assertIs(fn_sf, sf.build_spotflow_signals)
+        self.assertEqual((rev_sf, po_sf), (False, False))
+        fn_bs, rev_bs, po_bs = ce._resolve_approved_family_spec("CR-BASIS-XS-V1")
+        self.assertEqual((rev_bs, po_bs), (True, True))
+        self.assertTrue(callable(fn_bs))
+        with self.assertRaises(cc.RunInvalid):
+            ce._resolve_approved_family_spec("CR-UNKNOWN-V1")
+        with self.assertRaises(TypeError):
+            ce.execute_approved_family(  # type: ignore[call-arg]
+                "CR-BASIS-XS-V1",
+                require_price_only_gate=False,
+                code_sha="0" * 64,
+                static_approved=True,
+                code_approved=True,
+            )
+
+        # Partial ledger write failure MUST ftruncate fixture ledger back to exact pre-write bytes
+        root = require_trading_data_dir(os.environ.get("TRADING_DATA_DIR"))
+        tmp_dir = require_within_trading_data(root / "cache/orderblock/test-tmp/cr_ledger_rollback")
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir)
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            fixture_ledger = require_within_trading_data(tmp_dir / "fixture_trials.csv")
+            initial = b"header_row_1\nexisting_row_2\n"
+            fixture_ledger.write_bytes(initial)
+            fd = os.open(fixture_ledger, os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW)
+            try:
+                real_write = os.write
+                calls = {"n": 0}
+
+                def _fail_second_write(f: int, buf: memoryview | bytes) -> int:
+                    calls["n"] += 1
+                    if calls["n"] == 1:
+                        return real_write(f, bytes(buf[:10]))
+                    raise OSError("simulated ENOSPC mid-batch")
+
+                with mock.patch.object(os, "write", side_effect=_fail_second_write):
+                    with self.assertRaises(OSError):
+                        ce._append_ledger_atomic(fd, b"0123456789abcdefghijklmnopqrstuvwxyz\n")
+            finally:
+                os.close(fd)
+            self.assertEqual(fixture_ledger.read_bytes(), initial)
+        finally:
+            if tmp_dir.exists():
+                shutil.rmtree(tmp_dir)
+
+        # RunInvalid preserves opened_file_count across ProcessPoolExecutor pickling
+        err = cc.RunInvalid("bad schema", opened_file_count=5, input_fingerprint_sha256="b" * 64)
+        err2 = pickle.loads(pickle.dumps(err))
+        self.assertEqual(str(err2), "bad schema")
+        self.assertEqual(err2.opened_file_count, 5)
+        self.assertEqual(err2.input_fingerprint_sha256, "b" * 64)
 
     def test_ledger_11_columns_and_post_cutoff_and_intrabar_isolation(self) -> None:
         root = require_trading_data_dir(os.environ.get("TRADING_DATA_DIR"))
@@ -362,13 +429,14 @@ class TestCrSpotflowXsV1(unittest.TestCase):
             if tmp_dir.exists():
                 shutil.rmtree(tmp_dir)
 
-        # Ledger 11-column encoding check
+        # Ledger 11-column encoding check (including opened_file_count)
         data = _make_dataset(10)
         res = sf.run_family(data, run_nulls_on_x3_pass=False)
         raw = ce.encode_ledger_rows(res, code_sha=ce.code_bundle_sha256(), prereg_sha=cc.PREREG_DOCS[sf.FAMILY][1])
         rows = list(csv.reader(io.StringIO(raw.decode("utf-8"))))
         self.assertEqual(len(rows), 12)
         self.assertTrue(all(len(r) == 11 for r in rows))
+        self.assertIn("opened_file_count", json.loads(rows[0][8]))
 
 
 if __name__ == "__main__":

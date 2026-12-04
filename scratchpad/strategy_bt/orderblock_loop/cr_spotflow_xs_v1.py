@@ -69,9 +69,6 @@ def execute_approved(
 ) -> tuple[dict[str, object], Path]:
     return execute_approved_family(
         FAMILY,
-        build_spotflow_signals,
-        reverse_for_basis=False,
-        require_price_only_gate=False,
         code_sha=code_sha,
         static_approved=static_approved,
         code_approved=code_approved,

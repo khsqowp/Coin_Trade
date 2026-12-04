@@ -76,6 +76,19 @@ HERE = Path(__file__).resolve().parent
 class RunInvalid(ValueError):
     """Raised when path, cutoff, or runtime QA invariants fail (triggers X5)."""
 
+    def __init__(
+        self,
+        message: str,
+        opened_file_count: int = 0,
+        input_fingerprint_sha256: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.opened_file_count = int(opened_file_count)
+        self.input_fingerprint_sha256 = input_fingerprint_sha256
+
+    def __reduce__(self) -> tuple[object, tuple[object, ...]]:
+        return (RunInvalid, (str(self), self.opened_file_count, self.input_fingerprint_sha256))
+
 
 @dataclass(frozen=True)
 class FundingEventRec:
@@ -154,6 +167,35 @@ def _list_train_month_files(root: Path, rel_dir: Path) -> list[tuple[Path, str]]
     return out
 
 
+def _read_parquet_checked(
+    raw: bytes,
+    rel: str,
+    required_cols: Sequence[str],
+    int_cols: Sequence[str],
+    num_cols: Sequence[str],
+    filters: list[tuple[object, ...]],
+) -> pa.Table:
+    """Validate Parquet schema and column types BEFORE applying row filters."""
+    try:
+        schema = pq.ParquetFile(pa.BufferReader(raw)).schema_arrow
+    except Exception as exc:
+        raise RunInvalid(f"invalid parquet file {rel}: {exc}") from exc
+    for col in required_cols:
+        if schema.get_field_index(col) < 0:
+            raise RunInvalid(f"missing required column {col} in {rel}")
+    for col in int_cols:
+        if not pa.types.is_integer(schema.field(col).type):
+            raise RunInvalid(f"non-integer {col} column in {rel}")
+    for col in num_cols:
+        col_type = schema.field(col).type
+        if not (pa.types.is_floating(col_type) or pa.types.is_integer(col_type)):
+            raise RunInvalid(f"non-numeric {col} column in {rel}")
+    try:
+        return pq.read_table(pa.BufferReader(raw), columns=list(required_cols), filters=filters)
+    except Exception as exc:
+        raise RunInvalid(f"parquet read failed for {rel}: {exc}") from exc
+
+
 def _read_1m_klines_checked(
     files: Sequence[tuple[Path, str]],
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[list[object]]]:
@@ -162,40 +204,44 @@ def _read_1m_klines_checked(
     fp_entries: list[list[object]] = []
     prev_max = -1
     cols = ["open_time", "open", "high", "low", "close", "quote_volume", "taker_buy_quote_volume"]
-    for path, rel in files:
-        raw, size, digest = _read_bytes_and_sha256(path)
-        fp_entries.append([rel, size, digest])
-        tbl = pq.read_table(pa.BufferReader(raw), columns=cols, filters=[("open_time", "<", TRAIN_CLOSE_MS)])
-        if not pa.types.is_integer(tbl.schema.field("open_time").type):
-            raise RunInvalid(f"non-integer open_time column in {rel}")
-        if tbl.num_rows == 0:
-            continue
-        ot = tbl["open_time"].to_numpy(zero_copy_only=False).astype(np.int64, copy=False)
-        o = tbl["open"].to_numpy(zero_copy_only=False).astype(np.float64, copy=False)
-        h = tbl["high"].to_numpy(zero_copy_only=False).astype(np.float64, copy=False)
-        l = tbl["low"].to_numpy(zero_copy_only=False).astype(np.float64, copy=False)
-        c = tbl["close"].to_numpy(zero_copy_only=False).astype(np.float64, copy=False)
-        qv = tbl["quote_volume"].to_numpy(zero_copy_only=False).astype(np.float64, copy=False)
-        tbq = tbl["taker_buy_quote_volume"].to_numpy(zero_copy_only=False).astype(np.float64, copy=False)
-        if np.any((ot < 10**12) | (ot >= 10**14) | (ot >= TRAIN_CLOSE_MS) | ((ot % MINUTE_MS) != 0)):
-            raise RunInvalid(f"invalid 1m open_time in {rel}")
-        if int(ot[0]) <= prev_max or (len(ot) > 1 and np.any(ot[1:] <= ot[:-1])):
-            raise RunInvalid(f"non-monotonic or duplicate open_time in {rel}")
-        prev_max = int(ot[-1])
-        if not (np.all(np.isfinite(o)) and np.all(np.isfinite(h)) and np.all(np.isfinite(l))
-                and np.all(np.isfinite(c)) and np.all(np.isfinite(qv)) and np.all(np.isfinite(tbq))):
-            raise RunInvalid(f"non-finite OHLC/volume in {rel}")
-        if np.any((o <= 0) | (h <= 0) | (l <= 0) | (c <= 0)):
-            raise RunInvalid(f"non-positive OHLC in {rel}")
-        if np.any((l > o) | (l > c) | (h < o) | (h < c)):
-            raise RunInvalid(f"OHLC invariant violation in {rel}")
-        if np.any((qv < 0) | (tbq < 0) | (tbq > qv * (1.0 + 1e-6))):
-            raise RunInvalid(f"volume invariant violation in {rel}")
-        ot_parts.append(ot)
-        o_parts.append(o)
-        c_parts.append(c)
-        qv_parts.append(qv)
-        tbq_parts.append(tbq)
+    num_cols = ("open", "high", "low", "close", "quote_volume", "taker_buy_quote_volume")
+    try:
+        for path, rel in files:
+            raw, size, digest = _read_bytes_and_sha256(path)
+            fp_entries.append([rel, size, digest])
+            tbl = _read_parquet_checked(
+                raw, rel, cols, ("open_time",), num_cols, [("open_time", "<", TRAIN_CLOSE_MS)]
+            )
+            if tbl.num_rows == 0:
+                continue
+            ot = tbl["open_time"].to_numpy(zero_copy_only=False).astype(np.int64, copy=False)
+            o = tbl["open"].to_numpy(zero_copy_only=False).astype(np.float64, copy=False)
+            h = tbl["high"].to_numpy(zero_copy_only=False).astype(np.float64, copy=False)
+            l = tbl["low"].to_numpy(zero_copy_only=False).astype(np.float64, copy=False)
+            c = tbl["close"].to_numpy(zero_copy_only=False).astype(np.float64, copy=False)
+            qv = tbl["quote_volume"].to_numpy(zero_copy_only=False).astype(np.float64, copy=False)
+            tbq = tbl["taker_buy_quote_volume"].to_numpy(zero_copy_only=False).astype(np.float64, copy=False)
+            if np.any((ot < 10**12) | (ot >= 10**14) | (ot >= TRAIN_CLOSE_MS) | ((ot % MINUTE_MS) != 0)):
+                raise RunInvalid(f"invalid 1m open_time in {rel}")
+            if int(ot[0]) <= prev_max or (len(ot) > 1 and np.any(ot[1:] <= ot[:-1])):
+                raise RunInvalid(f"non-monotonic or duplicate open_time in {rel}")
+            prev_max = int(ot[-1])
+            if not (np.all(np.isfinite(o)) and np.all(np.isfinite(h)) and np.all(np.isfinite(l))
+                    and np.all(np.isfinite(c)) and np.all(np.isfinite(qv)) and np.all(np.isfinite(tbq))):
+                raise RunInvalid(f"non-finite OHLC/volume in {rel}")
+            if np.any((o <= 0) | (h <= 0) | (l <= 0) | (c <= 0)):
+                raise RunInvalid(f"non-positive OHLC in {rel}")
+            if np.any((l > o) | (l > c) | (h < o) | (h < c)):
+                raise RunInvalid(f"OHLC invariant violation in {rel}")
+            if np.any((qv < 0) | (tbq < 0) | (tbq > qv * (1.0 + 1e-6))):
+                raise RunInvalid(f"volume invariant violation in {rel}")
+            ot_parts.append(ot)
+            o_parts.append(o)
+            c_parts.append(c)
+            qv_parts.append(qv)
+            tbq_parts.append(tbq)
+    except RunInvalid as exc:
+        raise RunInvalid(str(exc), opened_file_count=len(fp_entries)) from exc
     if not ot_parts:
         empty_i = np.empty(0, dtype=np.int64)
         empty_f = np.empty(0, dtype=np.float64)
@@ -276,115 +322,118 @@ def _load_funding_checked(
     fund_files = _list_train_month_files(root, Path("external/crypto/binance/um_fundingRate") / symbol)
     fp_entries: list[list[object]] = []
     obs_rows: list[tuple[int, int, float, int]] = []  # (calc_time, t_f, rate, hours)
-    for path, rel in fund_files:
-        raw, size, digest = _read_bytes_and_sha256(path)
-        fp_entries.append([rel, size, digest])
-        tbl = pq.read_table(
-            pa.BufferReader(raw),
-            columns=["calc_time", "last_funding_rate", "funding_interval_hours"],
-            filters=[("calc_time", "<=", TRAIN_CLOSE_MS + 1000)],
-        )
-        if not pa.types.is_integer(tbl.schema.field("calc_time").type):
-            raise RunInvalid(f"non-integer calc_time column in {rel}")
-        if not pa.types.is_integer(tbl.schema.field("funding_interval_hours").type):
-            raise RunInvalid(f"non-integer funding_interval_hours column in {rel}")
-        if tbl.num_rows == 0:
-            continue
-        cts = tbl["calc_time"].to_pylist()
-        rates = tbl["last_funding_rate"].to_pylist()
-        hours = tbl["funding_interval_hours"].to_pylist()
-        for ct, r, h in zip(cts, rates, hours):
-            if ct is None or r is None or h is None or isinstance(ct, bool) or isinstance(h, bool):
-                raise RunInvalid(f"null/invalid funding field for {symbol}")
-            ct_i = int(ct)
-            t_f = ct_i - (ct_i % MINUTE_MS)
-            if t_f > TRAIN_CLOSE_MS:
+    try:
+        for path, rel in fund_files:
+            raw, size, digest = _read_bytes_and_sha256(path)
+            fp_entries.append([rel, size, digest])
+            tbl = _read_parquet_checked(
+                raw,
+                rel,
+                ("calc_time", "last_funding_rate", "funding_interval_hours"),
+                ("calc_time", "funding_interval_hours"),
+                ("last_funding_rate",),
+                [("calc_time", "<=", TRAIN_CLOSE_MS + 1000)],
+            )
+            if tbl.num_rows == 0:
                 continue
-            if abs(ct_i - t_f) > 1000:
-                raise RunInvalid(f"funding jitter > 1000ms for {symbol} at {ct_i}")
-            h_i = int(h)
-            if h_i not in VALID_FUNDING_HOURS:
-                raise RunInvalid(f"invalid funding interval {h_i} for {symbol} at {ct_i}")
-            if t_f % (h_i * 3_600_000) != 0:
-                raise RunInvalid(f"off-grid funding timestamp {t_f} (h={h_i}) for {symbol}")
-            r_f = float(r)
-            if not isfinite(r_f) or not (-1.0 < r_f < 1.0):
-                raise RunInvalid(f"invalid funding rate {r_f} for {symbol} at {ct_i}")
-            obs_rows.append((ct_i, t_f, r_f, h_i))
-    if not obs_rows:
-        raise RunInvalid(f"no funding rows for {symbol}")
-    # Check raw calc_time and normalized t_f strict monotonicity (0 duplicates)
-    for a, b in zip(obs_rows, obs_rows[1:]):
-        if b[0] <= a[0]:
-            raise RunInvalid(f"non-monotonic/duplicate raw calc_time for {symbol}: {a[0]} vs {b[0]}")
-        if b[1] <= a[1]:
-            raise RunInvalid(f"normalized funding timestamp collision for {symbol}: {a[1]} vs {b[1]}")
+            cts = tbl["calc_time"].to_pylist()
+            rates = tbl["last_funding_rate"].to_pylist()
+            hours = tbl["funding_interval_hours"].to_pylist()
+            for ct, r, h in zip(cts, rates, hours):
+                if ct is None or r is None or h is None or isinstance(ct, bool) or isinstance(h, bool):
+                    raise RunInvalid(f"null/invalid funding field for {symbol}")
+                ct_i = int(ct)
+                t_f = ct_i - (ct_i % MINUTE_MS)
+                if t_f > TRAIN_CLOSE_MS:
+                    continue
+                if abs(ct_i - t_f) > 1000:
+                    raise RunInvalid(f"funding jitter > 1000ms for {symbol} at {ct_i}")
+                h_i = int(h)
+                if h_i not in VALID_FUNDING_HOURS:
+                    raise RunInvalid(f"invalid funding interval {h_i} for {symbol} at {ct_i}")
+                if t_f % (h_i * 3_600_000) != 0:
+                    raise RunInvalid(f"off-grid funding timestamp {t_f} (h={h_i}) for {symbol}")
+                r_f = float(r)
+                if not isfinite(r_f) or not (-1.0 < r_f < 1.0):
+                    raise RunInvalid(f"invalid funding rate {r_f} for {symbol} at {ct_i}")
+                obs_rows.append((ct_i, t_f, r_f, h_i))
+        if not obs_rows:
+            raise RunInvalid(f"no funding rows for {symbol}")
+        # Check raw calc_time and normalized t_f strict monotonicity (0 duplicates)
+        for a, b in zip(obs_rows, obs_rows[1:]):
+            if b[0] <= a[0]:
+                raise RunInvalid(f"non-monotonic/duplicate raw calc_time for {symbol}: {a[0]} vs {b[0]}")
+            if b[1] <= a[1]:
+                raise RunInvalid(f"normalized funding timestamp collision for {symbol}: {a[1]} vs {b[1]}")
 
-    # Generate leading, interior, trailing coverage gaps and count all cadence transitions
-    gap_ts: set[int] = set()
-    transitions = 0
-    t0, h0 = obs_rows[0][1], obs_rows[0][3]
-    g = t0 - h0 * 3_600_000
-    while g >= first_um_ms:
-        gap_ts.add(g)
-        g -= h0 * 3_600_000
-    for (_, t_prev, _, h_prev), (_, t_curr, _, h_curr) in zip(obs_rows, obs_rows[1:]):
-        if h_prev != h_curr:
-            transitions += 1
-        delta = t_curr - t_prev
-        min_step = min(h_prev, h_curr) * 3_600_000
-        if delta < min_step:
-            raise RunInvalid(f"sub-cadence funding step {delta} for {symbol} at {t_curr}")
-        if delta != h_prev * 3_600_000 and delta != h_curr * 3_600_000:
-            cur = t_prev + min_step
-            while cur < t_curr:
-                gap_ts.add(cur)
-                cur += min_step
-    t_last, h_last = obs_rows[-1][1], obs_rows[-1][3]
-    g = t_last + h_last * 3_600_000
-    while g <= TRAIN_CLOSE_MS:
-        gap_ts.add(g)
-        g += h_last * 3_600_000
+        # Generate leading, interior, trailing coverage gaps and count all cadence transitions
+        gap_ts: set[int] = set()
+        transitions = 0
+        t0, h0 = obs_rows[0][1], obs_rows[0][3]
+        g = t0 - h0 * 3_600_000
+        while g >= first_um_ms:
+            gap_ts.add(g)
+            g -= h0 * 3_600_000
+        for (_, t_prev, _, h_prev), (_, t_curr, _, h_curr) in zip(obs_rows, obs_rows[1:]):
+            if h_prev != h_curr:
+                transitions += 1
+            delta = t_curr - t_prev
+            min_step = min(h_prev, h_curr) * 3_600_000
+            if delta < min_step:
+                raise RunInvalid(f"sub-cadence funding step {delta} for {symbol} at {t_curr}")
+            if delta != h_prev * 3_600_000 and delta != h_curr * 3_600_000:
+                cur = t_prev + min_step
+                while cur < t_curr:
+                    gap_ts.add(cur)
+                    cur += min_step
+        t_last, h_last = obs_rows[-1][1], obs_rows[-1][3]
+        g = t_last + h_last * 3_600_000
+        while g <= TRAIN_CLOSE_MS:
+            gap_ts.add(g)
+            g += h_last * 3_600_000
 
-    # Read required mark prices strictly < TRAIN_CLOSE_MS with full QA on returned rows
-    required_by_month: dict[str, set[int]] = {}
-    for _, t_f, _, _ in obs_rows:
-        mts = t_f - MINUTE_MS
-        if mts >= TRAIN_CLOSE_MS:
-            raise RunInvalid(f"mark timestamp >= cutoff for {symbol}: {mts}")
-        # UTC YYYY-MM from epoch ms
-        month = _month_from_ms(mts)
-        if month > TRAIN_MAX_MONTH:
-            raise RunInvalid(f"mark month > TRAIN_MAX_MONTH for {symbol}: {month}")
-        required_by_month.setdefault(month, set()).add(mts)
+        # Read required mark prices strictly < TRAIN_CLOSE_MS with full QA on returned rows
+        required_by_month: dict[str, set[int]] = {}
+        for _, t_f, _, _ in obs_rows:
+            mts = t_f - MINUTE_MS
+            if mts >= TRAIN_CLOSE_MS:
+                raise RunInvalid(f"mark timestamp >= cutoff for {symbol}: {mts}")
+            month = _month_from_ms(mts)
+            if month > TRAIN_MAX_MONTH:
+                raise RunInvalid(f"mark month > TRAIN_MAX_MONTH for {symbol}: {month}")
+            required_by_month.setdefault(month, set()).add(mts)
 
-    marks: dict[int, float] = {}
-    mark_dir = require_within_trading_data(root / "external/crypto/binance/um_markPriceKlines_1m" / symbol)
-    for month, wanted in sorted(required_by_month.items()):
-        mpath = require_within_trading_data(mark_dir / f"{month}.parquet")
-        if not mpath.exists():
-            continue
-        raw, size, digest = _read_bytes_and_sha256(mpath)
-        fp_entries.append([mpath.relative_to(root).as_posix(), size, digest])
-        tbl = pq.read_table(
-            pa.BufferReader(raw),
-            columns=["open_time", "close"],
-            filters=[("open_time", "in", sorted(wanted)), ("open_time", "<", TRAIN_CLOSE_MS)],
-        )
-        if not pa.types.is_integer(tbl.schema.field("open_time").type):
-            raise RunInvalid(f"non-integer mark open_time for {symbol} {month}")
-        if tbl.num_rows == 0:
-            continue
-        m_ot = tbl["open_time"].to_numpy(zero_copy_only=False).astype(np.int64, copy=False)
-        m_c = tbl["close"].to_numpy(zero_copy_only=False).astype(np.float64, copy=False)
-        if len(m_ot) > 1 and np.any(m_ot[1:] <= m_ot[:-1]):
-            raise RunInvalid(f"non-monotonic/duplicate mark open_time for {symbol} {month}")
-        if not np.all(np.isfinite(m_c)) or np.any(m_c <= 0):
-            raise RunInvalid(f"invalid mark close for {symbol} {month}")
-        for ts_i, c_f in zip(m_ot.tolist(), m_c.tolist()):
-            if ts_i in marks:
-                raise RunInvalid(f"duplicate mark across files for {symbol}: {ts_i}")
-            marks[ts_i] = float(c_f)
+        marks: dict[int, float] = {}
+        mark_dir = require_within_trading_data(root / "external/crypto/binance/um_markPriceKlines_1m" / symbol)
+        for month, wanted in sorted(required_by_month.items()):
+            mpath = require_within_trading_data(mark_dir / f"{month}.parquet")
+            if not mpath.exists():
+                continue
+            raw, size, digest = _read_bytes_and_sha256(mpath)
+            mrel = mpath.relative_to(root).as_posix()
+            fp_entries.append([mrel, size, digest])
+            tbl = _read_parquet_checked(
+                raw,
+                mrel,
+                ("open_time", "close"),
+                ("open_time",),
+                ("close",),
+                [("open_time", "in", sorted(wanted)), ("open_time", "<", TRAIN_CLOSE_MS)],
+            )
+            if tbl.num_rows == 0:
+                continue
+            m_ot = tbl["open_time"].to_numpy(zero_copy_only=False).astype(np.int64, copy=False)
+            m_c = tbl["close"].to_numpy(zero_copy_only=False).astype(np.float64, copy=False)
+            if len(m_ot) > 1 and np.any(m_ot[1:] <= m_ot[:-1]):
+                raise RunInvalid(f"non-monotonic/duplicate mark open_time for {symbol} {month}")
+            if not np.all(np.isfinite(m_c)) or np.any(m_c <= 0):
+                raise RunInvalid(f"invalid mark close for {symbol} {month}")
+            for ts_i, c_f in zip(m_ot.tolist(), m_c.tolist()):
+                if ts_i in marks:
+                    raise RunInvalid(f"duplicate mark across files for {symbol}: {ts_i}")
+                marks[ts_i] = float(c_f)
+    except RunInvalid as exc:
+        raise RunInvalid(str(exc), opened_file_count=len(fp_entries)) from exc
 
     # Assemble funding records with fallback to um_klines_1m close ONLY when mark row absent
     events_by_ts: dict[int, FundingEventRec] = {}
@@ -422,20 +471,26 @@ def _load_one_symbol(args: tuple[str, str]) -> tuple[SymbolPanel, list[list[obje
     sp_files = _list_train_month_files(root, Path("external/crypto/binance/spot_klines_1m") / symbol)
     if not um_files or not sp_files:
         raise RunInvalid(f"missing spot or um files for {symbol}")
-    um_ot, um_o, um_c, um_qv, um_tbq, fp_um = _read_1m_klines_checked(um_files)
-    sp_ot, sp_o, sp_c, sp_qv, sp_tbq, fp_sp = _read_1m_klines_checked(sp_files)
-    if len(um_ot) == 0:
-        raise RunInvalid(f"empty UM TRAIN data for {symbol}")
-    um_comp, um_eo, um_cl, um_qv4, um_tbq4, um_l1t, um_l1c, um_dlc = _aggregate_4h_from_1m(
-        um_ot, um_o, um_c, um_qv, um_tbq
-    )
-    sp_comp, sp_eo, _, sp_qv4, sp_tbq4, _, _, sp_dlc = _aggregate_4h_from_1m(
-        sp_ot, sp_o, sp_c, sp_qv, sp_tbq
-    )
-    basis_4h = _compute_basis_4h(um_ot, um_c, um_comp, sp_ot, sp_c, sp_comp)
-    f_ts, f_evs, trans, fb_cnt, gap_cnt, fp_fn = _load_funding_checked(
-        root, symbol, int(um_ot[0]), um_ot, um_c
-    )
+    opened_so_far = 0
+    try:
+        um_ot, um_o, um_c, um_qv, um_tbq, fp_um = _read_1m_klines_checked(um_files)
+        opened_so_far += len(fp_um)
+        sp_ot, sp_o, sp_c, sp_qv, sp_tbq, fp_sp = _read_1m_klines_checked(sp_files)
+        opened_so_far += len(fp_sp)
+        if len(um_ot) == 0:
+            raise RunInvalid(f"empty UM TRAIN data for {symbol}")
+        um_comp, um_eo, um_cl, um_qv4, um_tbq4, um_l1t, um_l1c, um_dlc = _aggregate_4h_from_1m(
+            um_ot, um_o, um_c, um_qv, um_tbq
+        )
+        sp_comp, sp_eo, _, sp_qv4, sp_tbq4, _, _, sp_dlc = _aggregate_4h_from_1m(
+            sp_ot, sp_o, sp_c, sp_qv, sp_tbq
+        )
+        basis_4h = _compute_basis_4h(um_ot, um_c, um_comp, sp_ot, sp_c, sp_comp)
+        f_ts, f_evs, trans, fb_cnt, gap_cnt, fp_fn = _load_funding_checked(
+            root, symbol, int(um_ot[0]), um_ot, um_c
+        )
+    except RunInvalid as exc:
+        raise RunInvalid(str(exc), opened_file_count=opened_so_far + exc.opened_file_count) from exc
     panel = SymbolPanel(
         symbol=symbol,
         um_complete=um_comp,
@@ -470,17 +525,35 @@ def load_train_data(
     root = require_trading_data_dir(env_val)
     ordered_syms = tuple(sorted(symbols))
     tasks = [(str(root), s) for s in ordered_syms]
+    results: list[tuple[SymbolPanel, list[list[object]]]] = []
+    first_err: RunInvalid | None = None
+    err_opened = 0
     if max_workers <= 1 or len(tasks) == 1:
-        results = [_load_one_symbol(t) for t in tasks]
+        for t in tasks:
+            try:
+                results.append(_load_one_symbol(t))
+            except RunInvalid as exc:
+                first_err = exc
+                err_opened += exc.opened_file_count
+                break
     else:
         with ProcessPoolExecutor(max_workers=max_workers) as pool:
-            results = list(pool.map(_load_one_symbol, tasks))
+            futs = [pool.submit(_load_one_symbol, t) for t in tasks]
+            for fut in futs:
+                try:
+                    results.append(fut.result())
+                except RunInvalid as exc:
+                    if first_err is None:
+                        first_err = exc
+                    err_opened += exc.opened_file_count
     panels: dict[str, SymbolPanel] = {}
     all_fp: dict[str, list[object]] = {}
     for panel, fp_list in results:
         panels[panel.symbol] = panel
         for entry in fp_list:
             all_fp[str(entry[0])] = entry
+    if first_err is not None:
+        raise RunInvalid(str(first_err), opened_file_count=len(all_fp) + err_opened) from first_err
     sorted_entries = [all_fp[k] for k in sorted(all_fp)]
     fp_bytes = json.dumps(sorted_entries, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
     fp_sha = hashlib.sha256(fp_bytes).hexdigest()
