@@ -15,7 +15,7 @@ POLICIES = {
         "accounting_only": True, "delay_fill": "open_t+2",
     },
     "SIG_SKIP": {
-        "missing": "invalidate_cell", "pending": "discard_path",
+        "missing": "invalidate_all", "pending": "discard_path",
         "mandatory_exit": "discard_path", "warmup": "exclude",
     },
     "NULL_VALID": {
@@ -135,12 +135,45 @@ def prose_checks(document, legacy):
     return errors
 
 
+def cross_checks(document, contract):
+    errors = []
+    skip = contract.get("SIG_SKIP")
+    if isinstance(skip, dict) and skip.get("missing") == "invalidate_all":
+        if re.search(r"SIG_SKIP[^\n]*(?:해당 셀만|나머지 셀 유지)", document):
+            errors.append("SIG_SKIP.scope: prose and contract disagree")
+    declaration = contract.get("integer_score_grid")
+    if declaration is None:
+        return errors
+    if not isinstance(declaration, list):
+        return errors + ["COUNT.integer_score_grid: expected [id, scale, divisor, threshold] rows"]
+    keys = set()
+    ids = []
+    for row in declaration:
+        if (not isinstance(row, list) or len(row) != 4
+                or not isinstance(row[0], str)
+                or any(type(value) is not int for value in row[1:])
+                or min(row[1:3]) <= 0):
+            return errors + ["COUNT.integer_score_grid: invalid integer score row"]
+        setting, scale, divisor, threshold = row
+        effective = (scale, divisor, threshold * divisor // scale + 1)
+        if effective in keys:
+            errors.append(f"COUNT.integer_score_grid: duplicate effective rule for {setting}")
+        keys.add(effective)
+        ids.append(setting)
+    if ids != contract.get("grid"):
+        errors.append("COUNT.integer_score_grid: rows must match grid IDs in order")
+    return errors
+
+
 def lint(document):
     try:
         contract = read_contract(document)
     except ValueError as exc:
         return [f"SCHEMA: {exc}", *prose_checks(document, legacy=True)]
-    return validate_contract(contract) + prose_checks(document, legacy=False)
+    errors = validate_contract(contract) + prose_checks(document, legacy=False)
+    if isinstance(contract, dict):
+        errors.extend(cross_checks(document, contract))
+    return errors
 
 
 def main():

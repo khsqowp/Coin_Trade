@@ -31,7 +31,7 @@
     "delay_fill": "open_t+2"
   },
   "SIG_SKIP": {
-    "missing": "invalidate_cell",
+    "missing": "invalidate_all",
     "pending": "discard_path",
     "mandatory_exit": "discard_path",
     "warmup": "exclude"
@@ -102,3 +102,5 @@
   "min_exposure": 0.8
 }
 ```
+
+정수 점수에 엄격 부등호 `scale × score > threshold × divisor`를 쓰면, 같은 점수 산식 내에서 `integer_score_grid`에 설정별 `[ID, scale, divisor, threshold]`를 적는다. 이 검사는 같은 scale·divisor 조합에서 실제 최소 통과 정수가 중복되는지 비교한다. 산식의 실제 도달 가능 범위 및 비정수 점수의 구조적 동등성은 독립 검토에서 확인한다. SIG_SKIP은 가족 전체 미판정이고, 각 경로의 산술 실패는 별도 규칙으로 구분한다.

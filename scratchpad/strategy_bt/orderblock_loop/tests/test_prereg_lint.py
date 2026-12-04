@@ -57,6 +57,16 @@ class PreregLintTest(unittest.TestCase):
         self.assertTrue(any(e.startswith("COUNT.settings:") for e in errors))
         self.assertTrue(any(e.startswith("NULL_VALID.circular_valid:") for e in errors))
 
+    def test_integer_threshold_aliases_and_skip_conflict(self):
+        self.contract.update(
+            settings=2, grid=["02", "03"],
+            integer_score_grid=[["02", 100, 25, 4], ["03", 100, 25, 6]],
+        )
+        document = contract_document(self.contract) + "SIG_SKIP은 해당 셀만 미판정\n"
+        diagnostics = lint(document)
+        self.assertTrue(any(e.startswith("COUNT.integer_score_grid:") for e in diagnostics))
+        self.assertTrue(any(e.startswith("SIG_SKIP.scope:") for e in diagnostics))
+
     def test_duplicate_json_field(self):
         document = contract_document(self.contract).replace(
             '"settings": 1', '"settings": 1, "settings": 2'
