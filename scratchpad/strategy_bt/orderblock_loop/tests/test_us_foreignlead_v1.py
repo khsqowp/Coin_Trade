@@ -25,6 +25,25 @@ class TestForeignLead(unittest.TestCase):
         double = strategy.simulate(("SPY", "IEF"), self.opens, self.closes, fee=.002)
         self.assertAlmostEqual(double.net, 1.096 ** 2 - 1)
 
+    def test_unusable_total_return_execution_is_not_an_exception_to_null(self):
+        target = ("SPY", "SPY", "IEF")
+        observed = strategy.simulate(target, self.opens, self.closes)
+        self.opens["IEF"][28] = 0.
+        rotated = ("IEF", "SPY", "SPY")
+        self.assertIsNone(strategy.safe_net(rotated, self.opens, self.closes, fee=.001))
+        report = strategy.null_result([rotated], target, observed, self.opens, self.closes, required=1)
+        self.assertEqual(report["reasons"], {"invalid": 1})
+        self.assertEqual(report["valid"], 0)
+
+    def test_arithmetic_metric_failure_preserves_base_return(self):
+        days = (date(2008, 12, 31), date(2009, 1, 2), date(2009, 1, 5))
+        run = strategy.Run([1., 1e-310, 1e308, 2.], [], {})
+        result = strategy.performance(run, days)
+        self.assertEqual(result["net"], 1.)
+        self.assertIsNone(result["sharpe"])
+        self.assertIsNone(result["annual"]["2009"]["net"])
+        self.assertFalse(strategy.compare_to_spy({"base": result}, result)["spy_2018"])
+
     def test_order_decision_uses_prior_close_through_delay(self):
         pairs = {26: (.5, 0), 27: (0, 0), 28: (.6, 0)}
         self.assertEqual(strategy.target_plan(pairs, .1, 31), ("SPY", "IEF"))

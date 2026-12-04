@@ -178,16 +178,23 @@ class Run:
         return self.held, completed, completed, completed, peak
 
 
+def execution_price(level, symbol, index):
+    price = level[symbol][index]
+    if price is None or not isfinite(price) or price <= 0:
+        raise InvalidRun(f"invalid total-return execution or mark price for {symbol} at {index}")
+    return price
+
+
 def simulate(targets, opens, closes, *, fee=FEE, first=FIRST):
     if not targets:
         raise InvalidRun("empty evaluation")
     nav, trades = [1.0], []
     capital = 1.0
     symbol = targets[0]
-    entry = opens[symbol][first]
+    entry = execution_price(opens, symbol, first)
     for index, next_symbol in enumerate((*targets, None), first):
         if next_symbol != symbol:
-            net_trade = opens[symbol][index] / entry - 1 - 2 * fee
+            net_trade = execution_price(opens, symbol, index) / entry - 1 - 2 * fee
             capital *= 1 + net_trade
             if not isfinite(capital) or capital <= 0:
                 raise InvalidRun("nonpositive or nonfinite closing NAV")
@@ -196,8 +203,8 @@ def simulate(targets, opens, closes, *, fee=FEE, first=FIRST):
                 nav.append(capital)
                 break
             symbol = next_symbol
-            entry = opens[symbol][index]
-        mark = capital * (closes[symbol][index] / entry - fee)
+            entry = execution_price(opens, symbol, index)
+        mark = capital * (execution_price(closes, symbol, index) / entry - fee)
         if not isfinite(mark) or mark <= 0:
             raise InvalidRun("nonpositive or nonfinite marked NAV")
         nav.append(mark)
@@ -260,27 +267,37 @@ def null_result(plans, actual_targets, observed, opens, closes, *, required):
                 tail_rank=rank, passes=threshold is not None and observed.net > threshold)
 
 
+def finite_or_none(value):
+    return value if value is not None and isfinite(value) else None
+
+
 def performance(run, days):
     nav = run.nav
     returns = [b / a - 1 for a, b in zip(nav, nav[1:])]
-    result = dict(net=run.net, cagr=nav[-1] ** (252 / len(days)) - 1)
+    try:
+        annualized = nav[-1] ** (252 / len(days)) - 1
+    except OverflowError:
+        annualized = None
+    result = dict(net=run.net, cagr=finite_or_none(annualized))
     peak = 1.0
     max_loss = 0.0
     for value in nav:
         peak = max(peak, value)
         max_loss = max(max_loss, 1 - value / peak)
-    sigma = stdev(returns) if len(returns) > 1 else 0
-    result.update(mdd=max_loss, sharpe=(mean(returns) / sigma * sqrt(252) if sigma else None))
+    sigma = stdev(returns) if len(returns) > 1 and all(map(isfinite, returns)) else 0
+    sharpe = mean(returns) / sigma * sqrt(252) if sigma and isfinite(sigma) else None
+    result.update(mdd=max_loss, sharpe=finite_or_none(sharpe))
     for name, key in (("annual", lambda d: str(d.year)),
                       ("half", lambda d: f"{d.year}-H{1 + (d.month > 6)}")):
         periods = {}
         for period, indexed_days in groupby(enumerate(days), lambda item: key(item[1])):
             indices = [i for i, _ in indexed_days]
             initial, final = nav[indices[0]], nav[indices[-1] + 1]
-            periods[period] = dict(net=final / initial - 1, change=final - initial)
+            periods[period] = dict(net=finite_or_none(final / initial - 1), change=final - initial)
         result[name] = periods
         result[f"{name}_peak_share"] = (
-            max(p["change"] for p in periods.values()) / run.net if run.net > 0 else None
+            finite_or_none(max(p["change"] for p in periods.values()) / run.net)
+            if run.net > 0 else None
         )
     return result
 
@@ -300,7 +317,8 @@ def make_row(setting, days, pairs, opens, closes):
         run = simulate(targets, opens, closes)
     except InvalidRun as error:
         return row | {"reason": str(error)}
-    sample = asdict(trade_metrics([net for _, net in run.trades]))
+    sample = {name: finite_or_none(value) for name, value in
+              asdict(trade_metrics([net for _, net in run.trades])).items()}
     if sample["average_win"] is None or sample["average_loss"] is None:
         sample.update(profit_factor=None, breakeven_win_rate=None)
     indices = range(FIRST - 1, length - 2)
@@ -328,6 +346,7 @@ def compare_to_spy(row, spy):
         "spy_return": base["net"] >= spy["net"],
         "spy_mdd": base["mdd"] < spy["mdd"],
         **{f"spy_{year}": year in base["annual"] and year in spy["annual"]
+           and base["annual"][year]["net"] is not None and spy["annual"][year]["net"] is not None
            and base["annual"][year]["net"] >= spy["annual"][year]["net"]
            for year in ("2008", "2018")},
     }
