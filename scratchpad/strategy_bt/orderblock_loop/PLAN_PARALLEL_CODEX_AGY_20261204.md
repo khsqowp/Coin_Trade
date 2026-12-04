@@ -42,3 +42,9 @@
 
 ## 5. 보고
 - 레인마다 종료 시 board_note 한 줄과 `REPORT_<레인>_20261204.md` 하나를 남긴다. 최종 취합은 모체 에이전트가 한다.
+
+## 6. 기록과 정리 (2026-12-04 추가, 모든 레인 공통)
+1. 가족이 끝날 때마다(폐기·반려·TRAIN 완료 모두) `scripts/research/registry.py` 의 `log_experiment()` 로 `docs/research/registry.jsonl` 에 한 행을 추가한다. track 은 coin/stock 만, verdict 는 PASS/REJECT/VALIDATION_REQUIRED/BLOCKED/NOT_EVALUABLE. 사전검토에서 반려돼 성과를 못 본 가족은 NOT_EVALUABLE. INDEX.md 는 직접 고치지 않는다. 커밋은 `git commit -- docs/research/registry.jsonl docs/research/INDEX.md`.
+2. 새 가족을 초안하기 전에 `python3 scripts/research/registry.py list` 로 같은 메커니즘이 이미 REJECT 인지 확인하고 초안 맨 위에 적는다.
+3. 라운드 종료 때 정리 표를 REPORT 에 넣는다: 가족별 버림(REJECT·반복 결함) / 보류(VALIDATION_REQUIRED) / 업그레이드(재등록 후보와 새 ID, 새 분모, 바꾸는 점은 데이터 결함·설계 결함 수정에 한정하고 결과를 보고 설정을 바꾸지 않는다) 중 하나로 분류한다.
+4. 폐기 가족의 이름·설정을 바꿔 되살리지 않는다. 업그레이드는 반려·무효 사유가 데이터·코드 결함이었고 경제 가설이 미평가인 경우에만 허용한다.
