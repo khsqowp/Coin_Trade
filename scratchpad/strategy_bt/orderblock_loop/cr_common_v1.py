@@ -227,13 +227,15 @@ def _read_bytes_and_sha256(path: Path, rel: str, fp_entries: list[list[object]])
     return raw
 
 
-def _list_train_month_files(root: Path, rel_dir: Path) -> list[tuple[Path, str]]:
+def _list_train_month_files(
+    root: Path, rel_dir: Path, *, min_month: str | None = None
+) -> list[tuple[Path, str]]:
     directory = require_within_trading_data(root / rel_dir)
     if not directory.is_dir():
         raise RunInvalid(f"missing required directory: {rel_dir}")
     out: list[tuple[Path, str]] = []
     for path in sorted(directory.glob("????-??.parquet")):
-        if path.stem < TRAIN_MIN_MONTH or path.stem > TRAIN_MAX_MONTH:
+        if (min_month is not None and path.stem < min_month) or path.stem > TRAIN_MAX_MONTH:
             continue
         safe = require_within_trading_data(path)
         out.append((safe, safe.relative_to(root).as_posix()))
@@ -570,7 +572,9 @@ def _load_one_symbol(args: tuple[str, str]) -> tuple[SymbolPanel, list[list[obje
     acc_fp: list[list[object]] = []
     try:
         um_files = _list_train_month_files(root, Path("external/crypto/binance/um_klines_1m") / symbol)
-        sp_files = _list_train_month_files(root, Path("external/crypto/binance/spot_klines_1m") / symbol)
+        sp_files = _list_train_month_files(
+            root, Path("external/crypto/binance/spot_klines_1m") / symbol, min_month=TRAIN_MIN_MONTH
+        )
         if not um_files or not sp_files:
             raise RunInvalid(f"missing spot or um files for {symbol}")
         um_ot, um_o, um_h, um_l, um_c, um_qv, um_tbq, fp_um = _read_1m_klines_checked(um_files)
