@@ -95,7 +95,14 @@ def _make_panel(
         um_cum_complete=np.cumsum(um_comp, dtype=np.int32),
         um_exec_open=um_eo,
         spot_exec_open=sp_eo,
+        um_open=um_cl.copy(),
+        um_high=um_cl.copy(),
+        um_low=um_cl.copy(),
         um_close=um_cl,
+        spot_open=um_cl.copy(),
+        spot_high=um_cl.copy(),
+        spot_low=um_cl.copy(),
+        spot_close=um_cl.copy(),
         um_qv=um_qv,
         um_tbq=um_tbq,
         spot_qv=sp_qv,
@@ -358,21 +365,70 @@ class TestCrSpotflowXsV1(unittest.TestCase):
                     with self.assertRaises(RuntimeError) as ctx_rb:
                         ce._append_ledger_atomic(fd, b"0123456789abcdefghijklmnopqrstuvwxyz\n")
                 self.assertIn("LEDGER_ROLLBACK_FAILED", str(ctx_rb.exception))
+
+                # If rollback fsync fails after ftruncate, MUST ALSO raise loud RuntimeError!
+                calls["n"] = 0
+                with mock.patch.object(os, "write", side_effect=_fail_second_write), \
+                     mock.patch.object(os, "fsync", side_effect=OSError("fsync failed")):
+                    with self.assertRaises(RuntimeError) as ctx_fs:
+                        ce._append_ledger_atomic(fd, b"0123456789abcdefghijklmnopqrstuvwxyz\n")
+                self.assertIn("LEDGER_ROLLBACK_FAILED", str(ctx_fs.exception))
             finally:
                 os.close(fd)
+
+            # Verify BOTH out_path.unlink() failure paths in execute_approved_family raise RESULT_CLEANUP_FAILED
+            runs_dir = require_within_trading_data(tmp_dir / "cache/orderblock/runs")
+            runs_dir.mkdir(parents=True, exist_ok=True)
+            sha_now = ce.code_bundle_sha256()
+            fake_res = ce._make_run_invalid_result(sf.FAMILY, "synth", cc.N_EFF_DEFAULT)
+            for scenario in ("json_write_fail", "ledger_commit_fail"):
+                marker_p = runs_dir / f".{sf.FAMILY}.attempted"
+                out_p = runs_dir / f"{sf.FAMILY}-{sha_now[:8]}-result.json"
+                for p in (marker_p, out_p):
+                    if p.exists():
+                        p.unlink()
+                lpath = require_within_trading_data(tmp_dir / f"l_{scenario}.csv")
+                lpath.write_bytes(b"hdr\n")
+                lfd = os.open(lpath, os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW)
+                real_unlink = Path.unlink
+
+                def _fail_out_unlink(self_p: Path, *a: object, **kw: object) -> None:
+                    if self_p == out_p:
+                        raise OSError("unlink blocked")
+                    return real_unlink(self_p, *a, **kw)
+
+                patches = [
+                    mock.patch.object(ce, "require_trading_data_dir", return_value=tmp_dir),
+                    mock.patch.object(ce, "require_within_trading_data", side_effect=lambda p: Path(p)),
+                    mock.patch("ledger_writer_lock.open_locked_append_fd", return_value=lfd),
+                    mock.patch.object(ce, "load_train_data", side_effect=cc.RunInvalid("synth")),
+                    mock.patch.object(ce, "_make_run_invalid_result", return_value=fake_res),
+                    mock.patch.object(Path, "unlink", _fail_out_unlink),
+                ]
+                if scenario == "json_write_fail":
+                    patches.append(mock.patch.object(ce, "_write_all", side_effect=OSError("json write fail")))
+                else:
+                    patches.append(mock.patch.object(ce, "_append_ledger_atomic", side_effect=OSError("ledger fail")))
+                with patches[0], patches[1], patches[2], patches[3], patches[4], patches[5], patches[6]:
+                    with self.assertRaises(RuntimeError) as ctx_cl:
+                        ce.execute_approved_family(
+                            sf.FAMILY, code_sha=sha_now, static_approved=True, code_approved=True, max_workers=1
+                        )
+                self.assertIn("RESULT_CLEANUP_FAILED", str(ctx_cl.exception))
         finally:
             if tmp_dir.exists():
                 shutil.rmtree(tmp_dir)
 
-        # RunInvalid preserves fp_entries, opened_file_count, and fingerprint across pickle
+        # RunInvalid preserves fp_entries, opened_file_count, status, and fingerprint across pickle
         err = cc.RunInvalid("bad schema", fp_entries=[("a/2020-01.parquet", 123, "c" * 64)])
         err2 = pickle.loads(pickle.dumps(err))
         self.assertEqual(str(err2), "bad schema")
         self.assertEqual(err2.opened_file_count, 1)
+        self.assertEqual(err2.input_fingerprint_status, "partial_qa_failed")
         self.assertIsNotNone(err2.input_fingerprint_sha256)
         self.assertEqual(err2.input_fingerprint_sha256, err.input_fingerprint_sha256)
 
-        # Post-open stream.read() OSError records the opened file and raises RunInvalid with fingerprint
+        # Post-open stream.read() OSError records opened file with incomplete_read_error status (not complete hash!)
         tmp_io = require_within_trading_data(root / "cache/orderblock/test-tmp/cr_post_open_err")
         if tmp_io.exists():
             shutil.rmtree(tmp_io)
@@ -390,8 +446,6 @@ class TestCrSpotflowXsV1(unittest.TestCase):
                 def read(self) -> bytes:
                     raise OSError("EIO after open")
 
-            real_fdopen = os.fdopen
-
             def _fake_fdopen(fd_num: int, mode: str = "r") -> _FailingStream:
                 os.close(fd_num)
                 return _FailingStream()
@@ -400,8 +454,8 @@ class TestCrSpotflowXsV1(unittest.TestCase):
                 with self.assertRaises(cc.RunInvalid) as ctx_io:
                     cc._read_bytes_and_sha256(dummy, "rel/2020-01.parquet", fp_acc)
             self.assertEqual(ctx_io.exception.opened_file_count, 1)
-            self.assertIsNotNone(ctx_io.exception.input_fingerprint_sha256)
-            _ = real_fdopen
+            self.assertEqual(ctx_io.exception.input_fingerprint_status, "incomplete_read_error")
+            self.assertIsNone(ctx_io.exception.input_fingerprint_sha256)
         finally:
             if tmp_io.exists():
                 shutil.rmtree(tmp_io)
@@ -451,12 +505,28 @@ class TestCrSpotflowXsV1(unittest.TestCase):
                 with self.assertRaises(cc.RunInvalid) as ctx_seq:
                     cc.load_train_data(["AAAUSDT", "BBBUSDT"], max_workers=1)
                 self.assertEqual(ctx_seq.exception.opened_file_count, 5)
+                self.assertEqual(ctx_seq.exception.input_fingerprint_status, "partial_qa_failed")
                 self.assertIsNotNone(ctx_seq.exception.input_fingerprint_sha256)
                 self.assertEqual(len(ctx_seq.exception.input_fingerprint_sha256), 64)
                 with self.assertRaises(cc.RunInvalid) as ctx_mp:
                     cc.load_train_data(["AAAUSDT", "BBBUSDT"], max_workers=2)
                 self.assertEqual(ctx_mp.exception.opened_file_count, 5)
                 self.assertEqual(ctx_mp.exception.input_fingerprint_sha256, ctx_seq.exception.input_fingerprint_sha256)
+
+            # Mark path guard RuntimeError AFTER opening um/spot/funding MUST convert to RunInvalid
+            # preserving all 3 already-opened files and their fingerprint!
+            def _reject_mark(p: Path) -> Path:
+                if "um_markPriceKlines_1m" in str(p):
+                    raise RuntimeError("symlink escape in mark dir")
+                return Path(p)
+
+            with mock.patch.object(cc, "require_trading_data_dir", return_value=tmp_dir), \
+                 mock.patch.object(cc, "require_within_trading_data", side_effect=_reject_mark):
+                with self.assertRaises(cc.RunInvalid) as ctx_pg:
+                    cc.load_train_data(["AAAUSDT"], max_workers=1)
+                self.assertEqual(ctx_pg.exception.opened_file_count, 3)
+                self.assertEqual(ctx_pg.exception.input_fingerprint_status, "partial_qa_failed")
+                self.assertIsNotNone(ctx_pg.exception.input_fingerprint_sha256)
         finally:
             if tmp_dir.exists():
                 shutil.rmtree(tmp_dir)
@@ -551,27 +621,50 @@ class TestCrSpotflowXsV1(unittest.TestCase):
                 d2 = cc.load_train_data(syms, max_workers=1)
                 # 1) Raw file fingerprint MUST change when post-cutoff rows are mutated
                 self.assertNotEqual(d1.input_fingerprint_sha256, d2.input_fingerprint_sha256)
-                # 2) ALL aggregated TRAIN bars, volumes, basis, and funding events MUST be bit-identical
+                # 2) ALL aggregated TRAIN 4h OHLC, volumes, basis, and funding events MUST be bit-identical
                 for sym in syms:
                     p1, p2 = d1.panels[sym], d2.panels[sym]
                     np.testing.assert_array_equal(p1.um_exec_open, p2.um_exec_open)
                     np.testing.assert_array_equal(p1.spot_exec_open, p2.spot_exec_open)
                     np.testing.assert_array_equal(p1.um_complete, p2.um_complete)
                     np.testing.assert_array_equal(p1.spot_complete, p2.spot_complete)
+                    np.testing.assert_array_equal(p1.um_open, p2.um_open)
+                    np.testing.assert_array_equal(p1.um_high, p2.um_high)
+                    np.testing.assert_array_equal(p1.um_low, p2.um_low)
                     np.testing.assert_array_equal(p1.um_close, p2.um_close)
+                    np.testing.assert_array_equal(p1.spot_open, p2.spot_open)
+                    np.testing.assert_array_equal(p1.spot_high, p2.spot_high)
+                    np.testing.assert_array_equal(p1.spot_low, p2.spot_low)
+                    np.testing.assert_array_equal(p1.spot_close, p2.spot_close)
                     np.testing.assert_array_equal(p1.um_qv, p2.um_qv)
                     np.testing.assert_array_equal(p1.um_tbq, p2.um_tbq)
                     np.testing.assert_array_equal(p1.spot_qv, p2.spot_qv)
                     np.testing.assert_array_equal(p1.spot_tbq, p2.spot_tbq)
                     np.testing.assert_array_equal(p1.basis_4h, p2.basis_4h)
                     self.assertEqual(p1.funding_events, p2.funding_events)
+                    # Verify complete 4h bar OHLC values (high=max, low=min)
+                    self.assertAlmostEqual(float(p1.um_high[-1]), float(p1.um_open[-1]) + 1.0)
+                    self.assertAlmostEqual(float(p1.um_low[-1]), float(p1.um_open[-1]) - 1.0)
                 # 3) BOTH families' signals MUST be bit-identical
                 sf_sig1, sf_sig2 = sf.build_spotflow_signals(d1, 6), sf.build_spotflow_signals(d2, 6)
                 bs_sig1, bs_sig2 = bs.build_basis_signals(d1, 6), bs.build_basis_signals(d2, 6)
                 for sym in syms:
                     np.testing.assert_array_equal(sf_sig1[sym], sf_sig2[sym])
                     np.testing.assert_array_equal(bs_sig1[sym], bs_sig2[sym])
-                # 4) End-to-end fills & performance metrics for BOTH families MUST be identical (non-vacuous >=1 cycle)
+                # 4) Exact leg-level simulated fills (entry/exit timestamps, prices, symbols) MUST be identical!
+                sf_sels1 = ce.build_selections_from_matrix(sf_sig1, syms, horizon=12, delay=0, reverse_for_basis=False)
+                sf_sels2 = ce.build_selections_from_matrix(sf_sig2, syms, horizon=12, delay=0, reverse_for_basis=False)
+                bs_sels1 = ce.build_selections_from_matrix(bs_sig1, syms, horizon=12, delay=0, reverse_for_basis=True)
+                bs_sels2 = ce.build_selections_from_matrix(bs_sig2, syms, horizon=12, delay=0, reverse_for_basis=True)
+                sf_sim1 = ce._simulate_legs(d1, sf_sels1, horizon=12, delay=0)
+                sf_sim2 = ce._simulate_legs(d2, sf_sels2, horizon=12, delay=0)
+                bs_sim1 = ce._simulate_legs(d1, bs_sels1, horizon=12, delay=0)
+                bs_sim2 = ce._simulate_legs(d2, bs_sels2, horizon=12, delay=0)
+                self.assertGreaterEqual(len(sf_sim1["closed"]), 6)
+                self.assertGreaterEqual(len(bs_sim1["closed"]), 6)
+                self.assertEqual(sf_sim1["closed"], sf_sim2["closed"])
+                self.assertEqual(bs_sim1["closed"], bs_sim2["closed"])
+                # 5) End-to-end performance metrics for BOTH families MUST be identical
                 sf_res1 = sf.run_family(d1, run_nulls_on_x3_pass=False)
                 sf_res2 = sf.run_family(d2, run_nulls_on_x3_pass=False)
                 bs_res1 = bs.run_family(d1, run_nulls_on_x3_pass=False)
@@ -582,12 +675,18 @@ class TestCrSpotflowXsV1(unittest.TestCase):
                 self.assertEqual(sf_res1["discard"], sf_res2["discard"])
                 self.assertEqual(bs_res1["rows"], bs_res2["rows"])
                 self.assertEqual(bs_res1["discard"], bs_res2["discard"])
-                # 5) Intrabar m=1..239 deletion keeps m=0 exec_open invariant while turning um_complete False!
+                # 6) Intrabar m=1..239 deletion keeps m=0 exec_open & fill price invariant while clearing 4h OHLC!
                 _write_fixture(100.0, 0.0003, True)
-                d3 = cc.load_train_data(syms[:1], max_workers=1)
+                d3 = cc.load_train_data(syms, max_workers=1)
                 last_slot = cc.N_BARS - 1
                 self.assertEqual(d1.panels[syms[0]].um_exec_open[last_slot], d3.panels[syms[0]].um_exec_open[last_slot])
                 self.assertFalse(bool(d3.panels[syms[0]].um_complete[last_slot]))
+                self.assertTrue(np.isnan(d3.panels[syms[0]].um_high[last_slot]))
+                self.assertTrue(np.isnan(d3.panels[syms[0]].um_low[last_slot]))
+                self.assertTrue(np.isnan(d3.panels[syms[0]].um_close[last_slot]))
+                # Completed H=12 legs exiting before last_slot AND synthetic fill at last_slot stay exact
+                sf_sim3 = ce._simulate_legs(d3, sf_sels1, horizon=12, delay=0)
+                self.assertEqual(sf_sim1["closed"], sf_sim3["closed"])
         finally:
             if tmp_dir.exists():
                 shutil.rmtree(tmp_dir)

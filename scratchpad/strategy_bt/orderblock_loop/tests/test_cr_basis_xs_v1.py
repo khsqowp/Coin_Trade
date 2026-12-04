@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
+import json
 import os
 from pathlib import Path
 import shutil
@@ -269,6 +272,57 @@ class TestCrBasisXsV1(unittest.TestCase):
         self.assertEqual(agg_c["cluster_mode"], "correlated_cluster_1")
         self.assertEqual(agg_c["representatives"][0]["family"], "CR-BASIS-XS-V1")
         self.assertAlmostEqual(agg_c["representatives"][0]["min_cum_net"], 0.55)
+
+        # 5) Both pass with undetermined correlation (zero variance on one) -> correlated_cluster_1
+        r_und_bs = _fake_res("CR-BASIS-XS-V1", selected=[12, 24], discard=None, cum_adv=0.25, cum_sig=0.20, daily_adv=z, daily_sig=z)
+        agg_u = ce.aggregate_lane_b_candidates(r1_sf, r_und_bs)
+        self.assertEqual(agg_u["correlation"]["status_adv"], "undetermined")
+        self.assertEqual(agg_u["independent_candidate_count"], 1)
+        self.assertEqual(agg_u["cluster_mode"], "correlated_cluster_1")
+        self.assertEqual(agg_u["representatives"][0]["family"], "CR-SPOTFLOW-XS-V1")
+
+        # 6) End-to-end CLI validation: valid pair succeeds; duplicate/mismatched family or SHA raises RunInvalid
+        root = require_trading_data_dir(os.environ.get("TRADING_DATA_DIR"))
+        tmp_dir = require_within_trading_data(root / "cache/orderblock/test-tmp/cr_agg_cli")
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir)
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            sha_now = ce.code_bundle_sha256()
+            sf_payload = {
+                **r1_sf,
+                "prereg_sha256": cc.PREREG_DOCS["CR-SPOTFLOW-XS-V1"][1],
+                "code_sha256": sha_now,
+            }
+            bs_payload = {
+                **r2_bs,
+                "prereg_sha256": cc.PREREG_DOCS["CR-BASIS-XS-V1"][1],
+                "code_sha256": sha_now,
+            }
+            p_sf = require_within_trading_data(tmp_dir / "sf.json")
+            p_bs = require_within_trading_data(tmp_dir / "bs.json")
+            p_bad = require_within_trading_data(tmp_dir / "bad.json")
+            p_sf.write_text(json.dumps(sf_payload), encoding="utf-8")
+            p_bs.write_text(json.dumps(bs_payload), encoding="utf-8")
+            p_bad.write_text(json.dumps({**bs_payload, "code_sha256": "0" * 64}), encoding="utf-8")
+
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = ce._aggregate_cli(["--spotflow-json", str(p_sf), "--basis-json", str(p_bs)])
+            self.assertEqual(rc, 0)
+            cli_out = json.loads(buf.getvalue())
+            self.assertEqual(cli_out["independent_candidate_count"], 2)
+            self.assertEqual(cli_out["cluster_mode"], "independent_2")
+
+            # Passing SPOTFLOW twice MUST be rejected!
+            with self.assertRaises(cc.RunInvalid):
+                ce._aggregate_cli(["--spotflow-json", str(p_sf), "--basis-json", str(p_sf)])
+            # Mismatched code_sha256 MUST be rejected!
+            with self.assertRaises(cc.RunInvalid):
+                ce._aggregate_cli(["--spotflow-json", str(p_sf), "--basis-json", str(p_bad)])
+        finally:
+            if tmp_dir.exists():
+                shutil.rmtree(tmp_dir)
 
 
 if __name__ == "__main__":

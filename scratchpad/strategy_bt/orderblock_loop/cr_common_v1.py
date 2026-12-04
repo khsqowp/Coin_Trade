@@ -73,20 +73,28 @@ PREREG_DOCS: dict[str, tuple[str, str]] = {
 HERE = Path(__file__).resolve().parent
 
 
-def _compute_input_fingerprint(entries: Sequence[Sequence[object]]) -> tuple[int, str | None]:
-    """Deterministically hash sorted unique [rel_path, size, sha256] entries."""
+def _compute_input_fingerprint(entries: Sequence[Sequence[object]]) -> tuple[int, str | None, str]:
+    """Deterministically hash sorted unique [rel_path, size, sha256] entries and return status."""
     by_path: dict[str, list[object]] = {}
+    has_incomplete = False
     for entry in entries:
-        by_path[str(entry[0])] = [
-            str(entry[0]),
-            int(entry[1]),
-            None if entry[2] is None else str(entry[2]),
-        ]
+        rel = str(entry[0])
+        size = int(entry[1])
+        digest = None if entry[2] is None else str(entry[2])
+        if size < 0 or digest is None or len(digest) != 64:
+            has_incomplete = True
+            by_path[rel] = [rel, -1, None]
+        else:
+            by_path[rel] = [rel, size, digest]
     if not by_path:
-        return 0, None
-    sorted_entries = [by_path[k] for k in sorted(by_path)]
-    fp_bytes = json.dumps(sorted_entries, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
-    return len(sorted_entries), hashlib.sha256(fp_bytes).hexdigest()
+        return 0, None, "empty"
+    valid_entries = [by_path[k] for k in sorted(by_path) if by_path[k][2] is not None]
+    if not valid_entries:
+        return len(by_path), None, "incomplete_read_error"
+    fp_bytes = json.dumps(valid_entries, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    digest_all = hashlib.sha256(fp_bytes).hexdigest()
+    status = "incomplete_read_error" if has_incomplete else "complete"
+    return len(by_path), digest_all, status
 
 
 class RunInvalid(ValueError):
@@ -98,21 +106,34 @@ class RunInvalid(ValueError):
         fp_entries: Sequence[Sequence[object]] = (),
         opened_file_count: int | None = None,
         input_fingerprint_sha256: str | None = None,
+        input_fingerprint_status: str | None = None,
     ) -> None:
         super().__init__(message)
         self.fp_entries: tuple[tuple[str, int, str | None], ...] = tuple(
             (str(e[0]), int(e[1]), None if e[2] is None else str(e[2])) for e in fp_entries
         )
-        computed_cnt, computed_sha = _compute_input_fingerprint(self.fp_entries)
+        computed_cnt, computed_sha, computed_status = _compute_input_fingerprint(self.fp_entries)
         self.opened_file_count = computed_cnt if opened_file_count is None else int(opened_file_count)
         self.input_fingerprint_sha256 = (
             computed_sha if input_fingerprint_sha256 is None else input_fingerprint_sha256
         )
+        if input_fingerprint_status is not None:
+            self.input_fingerprint_status = input_fingerprint_status
+        elif computed_status == "complete":
+            self.input_fingerprint_status = "partial_qa_failed"
+        else:
+            self.input_fingerprint_status = computed_status
 
     def __reduce__(self) -> tuple[object, tuple[object, ...]]:
         return (
             RunInvalid,
-            (str(self), self.fp_entries, self.opened_file_count, self.input_fingerprint_sha256),
+            (
+                str(self),
+                self.fp_entries,
+                self.opened_file_count,
+                self.input_fingerprint_sha256,
+                self.input_fingerprint_status,
+            ),
         )
 
 
@@ -133,7 +154,14 @@ class SymbolPanel:
     um_cum_complete: np.ndarray  # int32[N_BARS]
     um_exec_open: np.ndarray  # float64[N_BARS], NaN if missing
     spot_exec_open: np.ndarray  # float64[N_BARS], NaN if missing
+    um_open: np.ndarray  # float64[N_BARS], complete 4h open else NaN
+    um_high: np.ndarray  # float64[N_BARS], complete 4h high (max 1m high) else NaN
+    um_low: np.ndarray  # float64[N_BARS], complete 4h low (min 1m low) else NaN
     um_close: np.ndarray  # float64[N_BARS], complete 4h close else NaN
+    spot_open: np.ndarray  # float64[N_BARS], complete 4h open else NaN
+    spot_high: np.ndarray  # float64[N_BARS], complete 4h high (max 1m high) else NaN
+    spot_low: np.ndarray  # float64[N_BARS], complete 4h low (min 1m low) else NaN
+    spot_close: np.ndarray  # float64[N_BARS], complete 4h close else NaN
     um_qv: np.ndarray  # float64[N_BARS]
     um_tbq: np.ndarray  # float64[N_BARS]
     spot_qv: np.ndarray  # float64[N_BARS]
@@ -159,6 +187,7 @@ class LoadedTrainData:
     total_cadence_transitions: int
     total_mark_fallbacks: int
     total_coverage_gaps: int
+    input_fingerprint_status: str = "complete"
 
 
 def verify_prereg_document(family: str) -> tuple[Path, str]:
@@ -234,9 +263,9 @@ def _read_parquet_checked(
 
 def _read_1m_klines_checked(
     files: Sequence[tuple[Path, str]],
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[list[object]]]:
-    """Read and QA-validate 1m klines strictly below TRAIN_CLOSE_MS."""
-    ot_parts, o_parts, c_parts, qv_parts, tbq_parts = [], [], [], [], []
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, list[list[object]]]:
+    """Read and QA-validate 1m klines strictly below TRAIN_CLOSE_MS (full OHLC + volume)."""
+    ot_parts, o_parts, h_parts, l_parts, c_parts, qv_parts, tbq_parts = [], [], [], [], [], [], []
     fp_entries: list[list[object]] = []
     prev_max = -1
     cols = ["open_time", "open", "high", "low", "close", "quote_volume", "taker_buy_quote_volume"]
@@ -272,6 +301,8 @@ def _read_1m_klines_checked(
                 raise RunInvalid(f"volume invariant violation in {rel}")
             ot_parts.append(ot)
             o_parts.append(o)
+            h_parts.append(h)
+            l_parts.append(l)
             c_parts.append(c)
             qv_parts.append(qv)
             tbq_parts.append(tbq)
@@ -280,10 +311,12 @@ def _read_1m_klines_checked(
     if not ot_parts:
         empty_i = np.empty(0, dtype=np.int64)
         empty_f = np.empty(0, dtype=np.float64)
-        return empty_i, empty_f, empty_f, empty_f, empty_f, fp_entries
+        return empty_i, empty_f, empty_f, empty_f, empty_f, empty_f, empty_f, fp_entries
     return (
         np.concatenate(ot_parts),
         np.concatenate(o_parts),
+        np.concatenate(h_parts),
+        np.concatenate(l_parts),
         np.concatenate(c_parts),
         np.concatenate(qv_parts),
         np.concatenate(tbq_parts),
@@ -292,11 +325,23 @@ def _read_1m_klines_checked(
 
 
 def _aggregate_4h_from_1m(
-    ot: np.ndarray, o: np.ndarray, c: np.ndarray, qv: np.ndarray, tbq: np.ndarray
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict[int, float]]:
-    """Aggregate QA-checked 1m arrays onto fixed 4h UTC grid [GRID_START_MS, TRAIN_CLOSE_MS)."""
+    ot: np.ndarray,
+    o: np.ndarray,
+    h: np.ndarray,
+    l: np.ndarray,
+    c: np.ndarray,
+    qv: np.ndarray,
+    tbq: np.ndarray,
+) -> tuple[
+    np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray,
+    np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict[int, float],
+]:
+    """Aggregate QA-checked 1m arrays onto fixed 4h UTC grid [GRID_START_MS, TRAIN_CLOSE_MS) with full OHLC."""
     complete = np.zeros(N_BARS, dtype=bool)
     exec_open = np.full(N_BARS, np.nan, dtype=np.float64)
+    open_4h = np.full(N_BARS, np.nan, dtype=np.float64)
+    high_4h = np.full(N_BARS, np.nan, dtype=np.float64)
+    low_4h = np.full(N_BARS, np.nan, dtype=np.float64)
     close_4h = np.full(N_BARS, np.nan, dtype=np.float64)
     qv_4h = np.zeros(N_BARS, dtype=np.float64)
     tbq_4h = np.zeros(N_BARS, dtype=np.float64)
@@ -304,11 +349,19 @@ def _aggregate_4h_from_1m(
     last_1m_close = np.full(N_BARS, np.nan, dtype=np.float64)
     day_last_close: dict[int, float] = {}
     if len(ot) == 0:
-        return complete, exec_open, close_4h, qv_4h, tbq_4h, last_1m_ts, last_1m_close, day_last_close
+        return (
+            complete, exec_open, open_4h, high_4h, low_4h, close_4h,
+            qv_4h, tbq_4h, last_1m_ts, last_1m_close, day_last_close,
+        )
     mask = (ot >= GRID_START_MS) & (ot < TRAIN_CLOSE_MS)
-    ot_g, o_g, c_g, qv_g, tbq_g = ot[mask], o[mask], c[mask], qv[mask], tbq[mask]
+    ot_g, o_g, h_g, l_g, c_g, qv_g, tbq_g = (
+        ot[mask], o[mask], h[mask], l[mask], c[mask], qv[mask], tbq[mask]
+    )
     if len(ot_g) == 0:
-        return complete, exec_open, close_4h, qv_4h, tbq_4h, last_1m_ts, last_1m_close, day_last_close
+        return (
+            complete, exec_open, open_4h, high_4h, low_4h, close_4h,
+            qv_4h, tbq_4h, last_1m_ts, last_1m_close, day_last_close,
+        )
     # Last 1m close per UTC day (ot_g is strictly ascending)
     days = ot_g // DAY_MS
     day_ends = np.flatnonzero(np.concatenate([days[1:] != days[:-1], [True]]))
@@ -327,10 +380,16 @@ def _aggregate_4h_from_1m(
         last_1m_close[s_idx] = float(c_g[en - 1])
         if en - st == 240 and int(ot_g[st]) == slot_open_ms and int(ot_g[en - 1]) == slot_open_ms + 239 * MINUTE_MS:
             complete[s_idx] = True
+            open_4h[s_idx] = float(o_g[st])
+            high_4h[s_idx] = float(np.max(h_g[st:en]))
+            low_4h[s_idx] = float(np.min(l_g[st:en]))
             close_4h[s_idx] = float(c_g[en - 1])
             qv_4h[s_idx] = float(np.sum(qv_g[st:en]))
             tbq_4h[s_idx] = float(np.sum(tbq_g[st:en]))
-    return complete, exec_open, close_4h, qv_4h, tbq_4h, last_1m_ts, last_1m_close, day_last_close
+    return (
+        complete, exec_open, open_4h, high_4h, low_4h, close_4h,
+        qv_4h, tbq_4h, last_1m_ts, last_1m_close, day_last_close,
+    )
 
 
 def _compute_basis_4h(
@@ -465,7 +524,7 @@ def _load_funding_checked(
                 if ts_i in marks:
                     raise RunInvalid(f"duplicate mark across files for {symbol}: {ts_i}")
                 marks[ts_i] = float(c_f)
-    except RunInvalid as exc:
+    except (RunInvalid, RuntimeError) as exc:
         raise RunInvalid(str(exc), fp_entries=fp_entries) from exc
 
     # Assemble funding records with fallback to um_klines_1m close ONLY when mark row absent
@@ -500,23 +559,23 @@ def _month_from_ms(ts_ms: int) -> str:
 def _load_one_symbol(args: tuple[str, str]) -> tuple[SymbolPanel, list[list[object]]]:
     data_root_str, symbol = args
     root = require_trading_data_dir(data_root_str)
-    um_files = _list_train_month_files(root, Path("external/crypto/binance/um_klines_1m") / symbol)
-    sp_files = _list_train_month_files(root, Path("external/crypto/binance/spot_klines_1m") / symbol)
-    if not um_files or not sp_files:
-        raise RunInvalid(f"missing spot or um files for {symbol}")
     acc_fp: list[list[object]] = []
     try:
-        um_ot, um_o, um_c, um_qv, um_tbq, fp_um = _read_1m_klines_checked(um_files)
+        um_files = _list_train_month_files(root, Path("external/crypto/binance/um_klines_1m") / symbol)
+        sp_files = _list_train_month_files(root, Path("external/crypto/binance/spot_klines_1m") / symbol)
+        if not um_files or not sp_files:
+            raise RunInvalid(f"missing spot or um files for {symbol}")
+        um_ot, um_o, um_h, um_l, um_c, um_qv, um_tbq, fp_um = _read_1m_klines_checked(um_files)
         acc_fp.extend(fp_um)
-        sp_ot, sp_o, sp_c, sp_qv, sp_tbq, fp_sp = _read_1m_klines_checked(sp_files)
+        sp_ot, sp_o, sp_h, sp_l, sp_c, sp_qv, sp_tbq, fp_sp = _read_1m_klines_checked(sp_files)
         acc_fp.extend(fp_sp)
         if len(um_ot) == 0:
             raise RunInvalid(f"empty UM TRAIN data for {symbol}")
-        um_comp, um_eo, um_cl, um_qv4, um_tbq4, um_l1t, um_l1c, um_dlc = _aggregate_4h_from_1m(
-            um_ot, um_o, um_c, um_qv, um_tbq
+        um_comp, um_eo, um_op, um_hi, um_lo, um_cl, um_qv4, um_tbq4, um_l1t, um_l1c, um_dlc = _aggregate_4h_from_1m(
+            um_ot, um_o, um_h, um_l, um_c, um_qv, um_tbq
         )
-        sp_comp, sp_eo, _, sp_qv4, sp_tbq4, _, _, sp_dlc = _aggregate_4h_from_1m(
-            sp_ot, sp_o, sp_c, sp_qv, sp_tbq
+        sp_comp, sp_eo, sp_op, sp_hi, sp_lo, sp_cl, sp_qv4, sp_tbq4, _, _, sp_dlc = _aggregate_4h_from_1m(
+            sp_ot, sp_o, sp_h, sp_l, sp_c, sp_qv, sp_tbq
         )
         basis_4h = _compute_basis_4h(um_ot, um_c, um_comp, sp_ot, sp_c, sp_comp)
         f_ts, f_evs, trans, fb_cnt, gap_cnt, fp_fn = _load_funding_checked(
@@ -526,6 +585,8 @@ def _load_one_symbol(args: tuple[str, str]) -> tuple[SymbolPanel, list[list[obje
     except RunInvalid as exc:
         combined = acc_fp + [list(e) for e in exc.fp_entries]
         raise RunInvalid(str(exc), fp_entries=combined) from exc
+    except RuntimeError as exc:
+        raise RunInvalid(f"path guard violation for {symbol}: {exc}", fp_entries=acc_fp) from exc
     panel = SymbolPanel(
         symbol=symbol,
         um_complete=um_comp,
@@ -533,7 +594,14 @@ def _load_one_symbol(args: tuple[str, str]) -> tuple[SymbolPanel, list[list[obje
         um_cum_complete=np.cumsum(um_comp, dtype=np.int32),
         um_exec_open=um_eo,
         spot_exec_open=sp_eo,
+        um_open=um_op,
+        um_high=um_hi,
+        um_low=um_lo,
         um_close=um_cl,
+        spot_open=sp_op,
+        spot_high=sp_hi,
+        spot_low=sp_lo,
+        spot_close=sp_cl,
         um_qv=um_qv4,
         um_tbq=um_tbq4,
         spot_qv=sp_qv4,
@@ -588,14 +656,16 @@ def load_train_data(
         all_entries.extend(fp_list)
     if first_err is not None:
         all_entries.extend(failed_fp)
-        cnt, fp_sha = _compute_input_fingerprint(all_entries)
+        cnt, fp_sha, fp_status = _compute_input_fingerprint(all_entries)
+        status = "partial_qa_failed" if fp_status == "complete" else fp_status
         raise RunInvalid(
             str(first_err),
             fp_entries=all_entries,
             opened_file_count=cnt,
             input_fingerprint_sha256=fp_sha,
+            input_fingerprint_status=status,
         ) from first_err
-    cnt, fp_sha = _compute_input_fingerprint(all_entries)
+    cnt, fp_sha, fp_status = _compute_input_fingerprint(all_entries)
     return LoadedTrainData(
         symbols=ordered_syms,
         panels=panels,
@@ -604,6 +674,7 @@ def load_train_data(
         total_cadence_transitions=sum(p.cadence_transitions for p in panels.values()),
         total_mark_fallbacks=sum(p.mark_fallback_count for p in panels.values()),
         total_coverage_gaps=sum(p.coverage_gap_count for p in panels.values()),
+        input_fingerprint_status=fp_status,
     )
 
 

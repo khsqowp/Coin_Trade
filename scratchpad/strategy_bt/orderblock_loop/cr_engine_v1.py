@@ -993,6 +993,7 @@ def _finish_result(
         "candidates": [r["setting"] for r in candidates],
         "selected_candidate": selected,
         "input_fingerprint_sha256": data.input_fingerprint_sha256,
+        "input_fingerprint_status": data.input_fingerprint_status,
         "opened_file_count": data.opened_file_count,
         "funding_cadence_transitions": data.total_cadence_transitions,
         "mark_fallback_count": data.total_mark_fallbacks,
@@ -1151,6 +1152,7 @@ def encode_ledger_rows(result: Mapping[str, object], *, code_sha: str, prereg_sh
             "n_eff": result["n_eff"],
             "prereg_sha256": prereg_sha,
             "input_fingerprint_sha256": result["input_fingerprint_sha256"],
+            "input_fingerprint_status": result.get("input_fingerprint_status", "complete"),
             "opened_file_count": result["opened_file_count"],
             "interior": row["interior"],
             "expectancy_net_bps": row["base"]["adverse_only"]["cycle_ev_bps"],
@@ -1225,6 +1227,7 @@ def _make_run_invalid_result(
     *,
     opened_file_count: int = 0,
     input_fingerprint_sha256: str | None = None,
+    input_fingerprint_status: str = "empty",
 ) -> dict[str, object]:
     """Build a deterministic 12-row X5/RUN_INVALID result when runtime QA rejects data."""
     rows = []
@@ -1256,6 +1259,7 @@ def _make_run_invalid_result(
         "candidates": [],
         "selected_candidate": None,
         "input_fingerprint_sha256": input_fingerprint_sha256,
+        "input_fingerprint_status": input_fingerprint_status,
         "opened_file_count": int(opened_file_count),
         "funding_cadence_transitions": 0,
         "mark_fallback_count": 0,
@@ -1310,10 +1314,12 @@ def execute_approved_family(
         except RunInvalid as exc:
             opened_cnt = loaded.opened_file_count if loaded is not None else exc.opened_file_count
             fp_sha = loaded.input_fingerprint_sha256 if loaded is not None else exc.input_fingerprint_sha256
+            fp_status = loaded.input_fingerprint_status if loaded is not None else exc.input_fingerprint_status
             result = _make_run_invalid_result(
                 family, str(exc), N_EFF_DEFAULT,
                 opened_file_count=opened_cnt,
                 input_fingerprint_sha256=fp_sha,
+                input_fingerprint_status=fp_status,
             )
         if code_sha != code_bundle_sha256():
             raise RunInvalid("code drift detected during TRAIN execution")
@@ -1360,17 +1366,41 @@ def execute_approved_family(
         os.close(fd)
 
 
-def _aggregate_cli() -> int:
+def validate_lane_b_result_pair(
+    res_spotflow: Mapping[str, object],
+    res_basis: Mapping[str, object],
+    *,
+    expected_code_sha: str | None = None,
+) -> None:
+    """Validate family IDs, frozen PREREG digests, and code bundle SHA-256 on §6-5 inputs."""
+    from cr_common_v1 import PREREG_DOCS
+    if res_spotflow.get("family") != "CR-SPOTFLOW-XS-V1":
+        raise RunInvalid(f"expected CR-SPOTFLOW-XS-V1 result, got {res_spotflow.get('family')!r}")
+    if res_basis.get("family") != "CR-BASIS-XS-V1":
+        raise RunInvalid(f"expected CR-BASIS-XS-V1 result, got {res_basis.get('family')!r}")
+    if res_spotflow.get("prereg_sha256") != PREREG_DOCS["CR-SPOTFLOW-XS-V1"][1]:
+        raise RunInvalid("CR-SPOTFLOW-XS-V1 prereg_sha256 mismatch")
+    if res_basis.get("prereg_sha256") != PREREG_DOCS["CR-BASIS-XS-V1"][1]:
+        raise RunInvalid("CR-BASIS-XS-V1 prereg_sha256 mismatch")
+    target_sha = code_bundle_sha256() if expected_code_sha is None else expected_code_sha
+    if res_spotflow.get("code_sha256") != target_sha:
+        raise RunInvalid("CR-SPOTFLOW-XS-V1 code_sha256 mismatch")
+    if res_basis.get("code_sha256") != target_sha:
+        raise RunInvalid("CR-BASIS-XS-V1 code_sha256 mismatch")
+
+
+def _aggregate_cli(argv: Sequence[str] | None = None) -> int:
     import argparse
     parser = argparse.ArgumentParser(description="Aggregate Lane B §6-5 cross-family candidates")
     parser.add_argument("--spotflow-json", required=True, help="Path to CR-SPOTFLOW-XS-V1 result JSON")
     parser.add_argument("--basis-json", required=True, help="Path to CR-BASIS-XS-V1 result JSON")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     require_trading_data_dir(os.environ.get("TRADING_DATA_DIR"))
     sf_path = require_within_trading_data(Path(args.spotflow_json))
     bs_path = require_within_trading_data(Path(args.basis_json))
     res_sf = json.loads(sf_path.read_text(encoding="utf-8"))
     res_bs = json.loads(bs_path.read_text(encoding="utf-8"))
+    validate_lane_b_result_pair(res_sf, res_bs)
     summary = aggregate_lane_b_candidates(res_sf, res_bs)
     print(json.dumps(_json_clean(summary), indent=2, ensure_ascii=False, allow_nan=False))
     return 0
