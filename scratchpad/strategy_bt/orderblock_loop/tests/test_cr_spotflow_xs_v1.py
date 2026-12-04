@@ -257,15 +257,43 @@ class TestCrSpotflowXsV1(unittest.TestCase):
         self.assertEqual(res1["random_entry"]["valid"], 200)
         self.assertEqual(res1["circular_shift"]["valid"], 1000)
         self.assertEqual(res1, res2)
-        # Degenerate bootstrap
+        # Degenerate bootstrap (including floating-point [0.1, 0.1, 0.1]!)
         self.assertEqual(ce.moving_block_bootstrap_p([0.01]), (1.0, 1.0))
         self.assertEqual(ce.moving_block_bootstrap_p([0.01, 0.01, 0.01]), (1.0, 1.0))
+        self.assertEqual(ce.moving_block_bootstrap_p([0.1, 0.1, 0.1]), (1.0, 1.0))
+        # Unsorted data.symbols must yield identical nulls to sorted symbols
+        unsorted_data = cc.LoadedTrainData(
+            tuple(reversed(data.symbols)), data.panels, data.input_fingerprint_sha256, 0, 0, 0, 0
+        )
+        res_unsorted = ce.run_null_tests(unsorted_data, sig, horizon=48, reverse_for_basis=False, seed=cc.SEED)
+        self.assertEqual(res1, res_unsorted)
         # Strong positive signal beats 250k min p < 8.06e-6
         rng = np.random.default_rng(7)
         strong = (0.05 + 0.005 * rng.standard_normal(200)).tolist()
         pn, pb = ce.moving_block_bootstrap_p(strong, reps=250_000, seed=cc.SEED)
         self.assertLess(pn, 8.06e-6)
         self.assertLess(pb, 8.06e-6)
+
+    def test_no_out_of_window_volume_cancellation_and_run_invalid_ledger(self) -> None:
+        # Huge bar-0 volume must NOT erase small positive window volume at bar 179
+        data = _make_dataset(10)
+        p = data.panels["SYM00USDT"]
+        p.spot_qv[:] = 1.0
+        p.spot_tbq[:] = 0.75  # I_spot = +0.5
+        p.um_qv[:] = 1.0
+        p.um_tbq[:] = 0.50    # I_um = 0.0 -> D = +0.5
+        p.spot_qv[0] = 1e20
+        p.spot_tbq[0] = 0.5e20
+        sig = sf.build_spotflow_signals(data, 6)
+        self.assertAlmostEqual(float(sig["SYM00USDT"][179]), 0.5, places=12)
+
+        # _make_run_invalid_result encodes exact 12 rows x 11 columns with discard=X5
+        inv = ce._make_run_invalid_result(sf.FAMILY, "synthetic qa error", cc.N_EFF_DEFAULT)
+        self.assertEqual(inv["discard"], "X5")
+        raw = ce.encode_ledger_rows(inv, code_sha=ce.code_bundle_sha256(), prereg_sha=cc.PREREG_DOCS[sf.FAMILY][1])
+        rows = list(csv.reader(io.StringIO(raw.decode("utf-8"))))
+        self.assertEqual(len(rows), 12)
+        self.assertTrue(all(len(r) == 11 for r in rows))
 
     def test_ledger_11_columns_and_post_cutoff_and_intrabar_isolation(self) -> None:
         root = require_trading_data_dir(os.environ.get("TRADING_DATA_DIR"))

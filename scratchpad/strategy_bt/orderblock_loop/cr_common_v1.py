@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Sequence
 
 import numpy as np
+import pyarrow as pa
 import pyarrow.parquet as pq
 
 from research_paths import (
@@ -133,14 +134,11 @@ def verify_prereg_document(family: str) -> tuple[Path, str]:
     return doc_path, actual_sha
 
 
-def _file_sha256_and_size(path: Path) -> tuple[int, str]:
-    hasher = hashlib.sha256()
-    size = 0
+def _read_bytes_and_sha256(path: Path) -> tuple[bytes, int, str]:
+    """Open file once (O_NOFOLLOW), read raw bytes, and hash those exact bytes."""
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
-        while chunk := stream.read(1 << 20):
-            hasher.update(chunk)
-            size += len(chunk)
-    return size, hasher.hexdigest()
+        raw = stream.read()
+    return raw, len(raw), hashlib.sha256(raw).hexdigest()
 
 
 def _list_train_month_files(root: Path, rel_dir: Path) -> list[tuple[Path, str]]:
@@ -165,9 +163,11 @@ def _read_1m_klines_checked(
     prev_max = -1
     cols = ["open_time", "open", "high", "low", "close", "quote_volume", "taker_buy_quote_volume"]
     for path, rel in files:
-        size, digest = _file_sha256_and_size(path)
+        raw, size, digest = _read_bytes_and_sha256(path)
         fp_entries.append([rel, size, digest])
-        tbl = pq.read_table(path, columns=cols, filters=[("open_time", "<", TRAIN_CLOSE_MS)])
+        tbl = pq.read_table(pa.BufferReader(raw), columns=cols, filters=[("open_time", "<", TRAIN_CLOSE_MS)])
+        if not pa.types.is_integer(tbl.schema.field("open_time").type):
+            raise RunInvalid(f"non-integer open_time column in {rel}")
         if tbl.num_rows == 0:
             continue
         ot = tbl["open_time"].to_numpy(zero_copy_only=False).astype(np.int64, copy=False)
@@ -277,20 +277,24 @@ def _load_funding_checked(
     fp_entries: list[list[object]] = []
     obs_rows: list[tuple[int, int, float, int]] = []  # (calc_time, t_f, rate, hours)
     for path, rel in fund_files:
-        size, digest = _file_sha256_and_size(path)
+        raw, size, digest = _read_bytes_and_sha256(path)
         fp_entries.append([rel, size, digest])
         tbl = pq.read_table(
-            path,
+            pa.BufferReader(raw),
             columns=["calc_time", "last_funding_rate", "funding_interval_hours"],
             filters=[("calc_time", "<=", TRAIN_CLOSE_MS + 1000)],
         )
+        if not pa.types.is_integer(tbl.schema.field("calc_time").type):
+            raise RunInvalid(f"non-integer calc_time column in {rel}")
+        if not pa.types.is_integer(tbl.schema.field("funding_interval_hours").type):
+            raise RunInvalid(f"non-integer funding_interval_hours column in {rel}")
         if tbl.num_rows == 0:
             continue
         cts = tbl["calc_time"].to_pylist()
         rates = tbl["last_funding_rate"].to_pylist()
         hours = tbl["funding_interval_hours"].to_pylist()
         for ct, r, h in zip(cts, rates, hours):
-            if ct is None or r is None or h is None or isinstance(h, bool):
+            if ct is None or r is None or h is None or isinstance(ct, bool) or isinstance(h, bool):
                 raise RunInvalid(f"null/invalid funding field for {symbol}")
             ct_i = int(ct)
             t_f = ct_i - (ct_i % MINUTE_MS)
@@ -298,10 +302,7 @@ def _load_funding_checked(
                 continue
             if abs(ct_i - t_f) > 1000:
                 raise RunInvalid(f"funding jitter > 1000ms for {symbol} at {ct_i}")
-            h_f = float(h)
-            if not isfinite(h_f) or h_f != int(h_f):
-                raise RunInvalid(f"non-integer funding interval {h} for {symbol} at {ct_i}")
-            h_i = int(h_f)
+            h_i = int(h)
             if h_i not in VALID_FUNDING_HOURS:
                 raise RunInvalid(f"invalid funding interval {h_i} for {symbol} at {ct_i}")
             if t_f % (h_i * 3_600_000) != 0:
@@ -363,13 +364,15 @@ def _load_funding_checked(
         mpath = require_within_trading_data(mark_dir / f"{month}.parquet")
         if not mpath.exists():
             continue
-        size, digest = _file_sha256_and_size(mpath)
+        raw, size, digest = _read_bytes_and_sha256(mpath)
         fp_entries.append([mpath.relative_to(root).as_posix(), size, digest])
         tbl = pq.read_table(
-            mpath,
+            pa.BufferReader(raw),
             columns=["open_time", "close"],
             filters=[("open_time", "in", sorted(wanted)), ("open_time", "<", TRAIN_CLOSE_MS)],
         )
+        if not pa.types.is_integer(tbl.schema.field("open_time").type):
+            raise RunInvalid(f"non-integer mark open_time for {symbol} {month}")
         if tbl.num_rows == 0:
             continue
         m_ot = tbl["open_time"].to_numpy(zero_copy_only=False).astype(np.int64, copy=False)

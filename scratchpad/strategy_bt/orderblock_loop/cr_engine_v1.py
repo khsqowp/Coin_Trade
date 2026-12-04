@@ -40,6 +40,7 @@ from cr_common_v1 import (
     SEED,
     SLOT_WEIGHT,
     STRESS_SIDE_COST,
+    SYMBOLS_30,
     SymbolPanel,
     LoadedTrainData,
     W_GRID,
@@ -444,7 +445,7 @@ def moving_block_bootstrap_p(
     """Compute one-sided normal p and null-centered circular moving-block bootstrap p."""
     arr = np.asarray(returns, dtype=np.float64)
     n = len(arr)
-    if n < 2:
+    if n < 2 or not np.all(np.isfinite(arr)) or float(np.ptp(arr)) == 0.0:
         return 1.0, 1.0
     obs_mean = float(np.mean(arr))
     sd = float(np.std(arr, ddof=1))
@@ -687,6 +688,7 @@ def run_null_tests(
     seed: int = SEED,
 ) -> dict[str, object]:
     """Run paired Random Entry (200/400) and Circular Shift (1000/2000) nulls."""
+    ordered_syms = tuple(sorted(data.symbols))
     # Pre-identify non-censored eligible cycles (identical eligible sets for random entry)
     eligible_pools: list[tuple[int, tuple[str, ...]]] = []
     m = 0
@@ -694,7 +696,7 @@ def run_null_tests(
         sig_idx = WARMUP_BARS - 1 + m * horizon
         if sig_idx >= N_BARS or sig_idx + 1 + horizon >= N_BARS:
             break
-        pool = tuple(s for s in data.symbols if isfinite(float(signal_matrix[s][sig_idx])))
+        pool = tuple(s for s in ordered_syms if isfinite(float(signal_matrix[s][sig_idx])))
         if len(pool) >= MIN_UNIVERSE:
             eligible_pools.append((m, pool))
         m += 1
@@ -721,15 +723,15 @@ def run_null_tests(
 
     # 2. Circular Shift (alphabetical symbol order, shared shifts across both policies)
     rng_circ = Random(seed)
-    finite_idx = {s: np.flatnonzero(np.isfinite(signal_matrix[s])) for s in data.symbols}
-    unshifted_short = [s for s in data.symbols if len(finite_idx[s]) < 4]
+    finite_idx = {s: np.flatnonzero(np.isfinite(signal_matrix[s])) for s in ordered_syms}
+    unshifted_short = [s for s in ordered_syms if len(finite_idx[s]) < 4]
     circ_nets: dict[str, list[float]] = {p: [] for p in POLICIES}
     circ_attempts = 0
     circ_invalid = 0
     while len(circ_nets["adverse_only"]) < CIRCULAR_VALID_TARGET and circ_attempts < CIRCULAR_MAX_ATTEMPTS:
         circ_attempts += 1
         shifted: dict[str, np.ndarray] = {}
-        for s in data.symbols:  # strict ascending alphabetical order
+        for s in ordered_syms:  # strict ascending alphabetical order
             orig = signal_matrix[s]
             idx = finite_idx[s]
             ls = len(idx)
@@ -746,7 +748,7 @@ def run_null_tests(
             arr[idx] = np.roll(orig[idx], ks)
             shifted[s] = arr
         sels = build_selections_from_matrix(
-            shifted, data.symbols, horizon=horizon, delay=0, reverse_for_basis=reverse_for_basis
+            shifted, ordered_syms, horizon=horizon, delay=0, reverse_for_basis=reverse_for_basis
         )
         sim = _simulate_legs(data, sels, horizon=horizon, delay=0)
         scored = score_simulation(data, sim, side_cost=BASE_SIDE_COST, include_daily=False, funding_cache=f_cache)
@@ -1114,6 +1116,54 @@ def encode_ledger_rows(result: Mapping[str, object], *, code_sha: str, prereg_sh
     return buf.getvalue().encode("utf-8")
 
 
+def _write_all(fd: int, payload: bytes) -> None:
+    view = memoryview(payload)
+    written = 0
+    while written < len(view):
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise OSError("short write returned 0 bytes")
+        written += n
+
+
+def _make_run_invalid_result(family: str, reason: str, n_eff: int) -> dict[str, object]:
+    """Build a deterministic 12-row X5/RUN_INVALID result when runtime QA rejects data."""
+    rows = []
+    for idx, (w, h) in enumerate(GRID_12, 1):
+        empty_pol = {
+            "x5_fail": True, "n_completed_cycles": 0, "n_ce_cycles": 0,
+            "cum_net": None, "cycle_pf": None, "cycle_ev_bps": None,
+        }
+        rows.append({
+            "trial_id": f"{family}-{idx:02d}",
+            "setting": [w, h],
+            "interior": (w, h) in INTERIOR_SETTINGS,
+            "x5_fail": True,
+            "base": {p: dict(empty_pol) for p in POLICIES},
+            "stress_s1_2x": {p: {"cum_net": None, "x5_fail": True} for p in POLICIES},
+            "stress_s2_delay": {p: {"cum_net": None, "x5_fail": True} for p in POLICIES},
+            "plateau": {p: None for p in POLICIES},
+        })
+    return {
+        "family": family,
+        "label": "TRAIN_ONLY_NOT_G",
+        "review_note": "codex3 미승인 (독립 codex exec 검토)",
+        "discard": "X5",
+        "discard_detail": f"RUN_INVALID: {reason}",
+        "n_eff": n_eff,
+        "bonferroni_alpha": 0.05 / n_eff,
+        "btc_2022_benchmark": {"um_2022": None, "spot_2022": None},
+        "rows": rows,
+        "candidates": [],
+        "selected_candidate": None,
+        "input_fingerprint_sha256": None,
+        "opened_file_count": 0,
+        "funding_cadence_transitions": 0,
+        "mark_fallback_count": 0,
+        "coverage_gap_count": 0,
+    }
+
+
 def execute_approved_family(
     family: str,
     signal_builder: Callable[[LoadedTrainData, int], dict[str, np.ndarray]],
@@ -1123,11 +1173,13 @@ def execute_approved_family(
     code_sha: str,
     static_approved: bool,
     code_approved: bool,
-    data: LoadedTrainData | None = None,
-    n_eff: int = N_EFF_DEFAULT,
     max_workers: int = 4,
 ) -> tuple[dict[str, object], Path]:
-    """Run one independently approved CR- family once under ledger lock and exclusive markers."""
+    """Run one independently approved CR- family once under ledger lock and exclusive markers.
+
+    Denominator is locked to frozen N_EFF_DEFAULT (6,200) and inputs are loaded exclusively
+    via canonical 30-symbol load_train_data(SYMBOLS_30) with fail-closed QA and path guards.
+    """
     if static_approved is not True or code_approved is not True:
         raise RunInvalid("independent static pre-review and code review approval required")
     if code_sha != code_bundle_sha256():
@@ -1138,6 +1190,8 @@ def execute_approved_family(
     runs_dir.mkdir(parents=True, exist_ok=True)
     marker = require_within_trading_data(runs_dir / f".{family}.attempted")
     out_path = require_within_trading_data(runs_dir / f"{family}-{code_sha[:8]}-result.json")
+    if out_path.exists():
+        raise RunInvalid(f"result artifact already exists: {out_path}")
 
     from ledger_writer_lock import open_locked_append_fd
     fd = open_locked_append_fd(nonblocking=True)
@@ -1147,26 +1201,42 @@ def execute_approved_family(
             mf.write(f"{code_sha}\n{prereg_sha}\n")
             mf.flush()
             os.fsync(mf.fileno())
-        loaded = data if data is not None else load_train_data(max_workers=max_workers)
-        result = evaluate_family(
-            family, loaded, signal_builder,
-            reverse_for_basis=reverse_for_basis,
-            require_price_only_gate=require_price_only_gate,
-            n_eff=n_eff,
-        )
+        try:
+            loaded = load_train_data(SYMBOLS_30, max_workers=max_workers)
+            result = evaluate_family(
+                family, loaded, signal_builder,
+                reverse_for_basis=reverse_for_basis,
+                require_price_only_gate=require_price_only_gate,
+                n_eff=N_EFF_DEFAULT,
+            )
+        except RunInvalid as exc:
+            result = _make_run_invalid_result(family, str(exc), N_EFF_DEFAULT)
         if code_sha != code_bundle_sha256():
             raise RunInvalid("code drift detected during TRAIN execution")
-        payload = encode_ledger_rows(result, code_sha=code_sha, prereg_sha=prereg_sha)
-        if os.write(fd, payload) != len(payload):
-            raise OSError("UNCERTAIN_LEDGER_APPEND")
-        os.fsync(fd)
+        # Pre-serialize both payloads in memory before touching either output file
+        json_bytes = (json.dumps(
+            _json_clean({**result, "code_sha256": code_sha, "prereg_sha256": prereg_sha}),
+            indent=2, allow_nan=False,
+        ) + "\n").encode("utf-8")
+        ledger_bytes = encode_ledger_rows(result, code_sha=code_sha, prereg_sha=prereg_sha)
+
+        # Write & fsync result JSON first (exclusive); unlink on failure before touching ledger
         ofd = create_exclusive_data_file(out_path)
-        with os.fdopen(ofd, "w", encoding="utf-8") as of:
-            json.dump(_json_clean({**result, "code_sha256": code_sha, "prereg_sha256": prereg_sha}),
-                      of, indent=2, allow_nan=False)
-            of.write("\n")
-            of.flush()
-            os.fsync(of.fileno())
+        try:
+            _write_all(ofd, json_bytes)
+            os.fsync(ofd)
+        except BaseException:
+            os.close(ofd)
+            try:
+                out_path.unlink()
+            except OSError:
+                pass
+            raise
+        os.close(ofd)
+
+        # Commit complete 12-row ledger batch under exclusive flock
+        _write_all(fd, ledger_bytes)
+        os.fsync(fd)
         return result, out_path
     finally:
         os.close(fd)

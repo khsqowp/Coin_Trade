@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view
 
 from cr_common_v1 import (
     LoadedTrainData,
@@ -24,23 +25,21 @@ FAMILY = "CR-BASIS-XS-V1"
 
 
 def build_basis_signals(data: LoadedTrainData, window: int) -> dict[str, np.ndarray]:
-    """Compute strictly causal trailing W-bar mean of 4h TWAP log basis."""
+    """Compute strictly causal trailing W-bar mean of 4h TWAP log basis directly per slice."""
     if window < 1:
         raise ValueError("window must be positive")
     out: dict[str, np.ndarray] = {}
+    idx = np.arange(window - 1, N_BARS)
     for sym in data.symbols:
         p = data.panels[sym]
         scores = np.full(N_BARS, np.nan, dtype=np.float64)
-        b_ok = np.isfinite(p.basis_4h).astype(np.int32)
-        cs_ok = np.concatenate([[0], np.cumsum(b_ok, dtype=np.int32)])
-        cs_b = np.concatenate([[0.0], np.cumsum(np.where(b_ok, p.basis_4h, 0.0))])
-        idx = np.arange(window - 1, N_BARS)
-        win_ok = (cs_ok[idx + 1] - cs_ok[idx + 1 - window]) == window
+        b_win = sliding_window_view(p.basis_4h, window)
+        win_ok = np.all(np.isfinite(b_win), axis=1)
         warm_ok = p.um_cum_complete[idx] >= WARMUP_BARS
         valid = win_ok & warm_ok
         if np.any(valid):
-            v_idx = idx[valid]
-            scores[v_idx] = (cs_b[v_idx + 1] - cs_b[v_idx + 1 - window]) / float(window)
+            v_pos = np.flatnonzero(valid)
+            scores[idx[v_pos]] = np.mean(b_win[v_pos], axis=1)
         out[sym] = scores
     return out
 
@@ -60,8 +59,7 @@ def run_family(
 
 
 def execute_approved(
-    *, code_sha: str, static_approved: bool, code_approved: bool,
-    data: LoadedTrainData | None = None, n_eff: int = N_EFF_DEFAULT, max_workers: int = 4,
+    *, code_sha: str, static_approved: bool, code_approved: bool, max_workers: int = 4,
 ) -> tuple[dict[str, object], Path]:
     return execute_approved_family(
         FAMILY,
@@ -71,8 +69,6 @@ def execute_approved(
         code_sha=code_sha,
         static_approved=static_approved,
         code_approved=code_approved,
-        data=data,
-        n_eff=n_eff,
         max_workers=max_workers,
     )
 
@@ -83,7 +79,6 @@ def main() -> int:
     parser.add_argument("--code-sha", type=str, default="", help="Approved code bundle SHA-256")
     parser.add_argument("--static-approved", action="store_true")
     parser.add_argument("--code-approved", action="store_true")
-    parser.add_argument("--n-eff", type=int, default=N_EFF_DEFAULT)
     parser.add_argument("--max-workers", type=int, default=4)
     args = parser.parse_args()
     if args.print_sha:
@@ -93,7 +88,6 @@ def main() -> int:
         code_sha=args.code_sha,
         static_approved=args.static_approved,
         code_approved=args.code_approved,
-        n_eff=args.n_eff,
         max_workers=args.max_workers,
     )
     print(json.dumps({"family": FAMILY, "discard": result["discard"],
