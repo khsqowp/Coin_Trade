@@ -1370,10 +1370,11 @@ def validate_lane_b_result_pair(
     res_spotflow: Mapping[str, object],
     res_basis: Mapping[str, object],
     *,
-    expected_code_sha: str | None = None,
+    expected_spotflow_code_sha: str | None = None,
+    expected_basis_code_sha: str | None = None,
 ) -> None:
-    """Validate family IDs, frozen PREREG digests, and code bundle SHA-256 on §6-5 inputs."""
-    from cr_common_v1 import PREREG_DOCS
+    """Validate family IDs, frozen PREREG digests, and approved code bundle SHA-256 on §6-5 inputs."""
+    from cr_common_v1 import PREREG_DOCS, _is_sha256_hex
     if res_spotflow.get("family") != "CR-SPOTFLOW-XS-V1":
         raise RunInvalid(f"expected CR-SPOTFLOW-XS-V1 result, got {res_spotflow.get('family')!r}")
     if res_basis.get("family") != "CR-BASIS-XS-V1":
@@ -1382,10 +1383,12 @@ def validate_lane_b_result_pair(
         raise RunInvalid("CR-SPOTFLOW-XS-V1 prereg_sha256 mismatch")
     if res_basis.get("prereg_sha256") != PREREG_DOCS["CR-BASIS-XS-V1"][1]:
         raise RunInvalid("CR-BASIS-XS-V1 prereg_sha256 mismatch")
-    target_sha = code_bundle_sha256() if expected_code_sha is None else expected_code_sha
-    if res_spotflow.get("code_sha256") != target_sha:
+    default_sha = code_bundle_sha256()
+    target_sf = default_sha if expected_spotflow_code_sha is None else expected_spotflow_code_sha
+    target_bs = default_sha if expected_basis_code_sha is None else expected_basis_code_sha
+    if not _is_sha256_hex(target_sf) or res_spotflow.get("code_sha256") != target_sf:
         raise RunInvalid("CR-SPOTFLOW-XS-V1 code_sha256 mismatch")
-    if res_basis.get("code_sha256") != target_sha:
+    if not _is_sha256_hex(target_bs) or res_basis.get("code_sha256") != target_bs:
         raise RunInvalid("CR-BASIS-XS-V1 code_sha256 mismatch")
 
 
@@ -1394,13 +1397,20 @@ def _aggregate_cli(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Aggregate Lane B §6-5 cross-family candidates")
     parser.add_argument("--spotflow-json", required=True, help="Path to CR-SPOTFLOW-XS-V1 result JSON")
     parser.add_argument("--basis-json", required=True, help="Path to CR-BASIS-XS-V1 result JSON")
+    parser.add_argument("--spotflow-code-sha", default=None, help="Approved SPOTFLOW code SHA-256 (default: current)")
+    parser.add_argument("--basis-code-sha", default=None, help="Approved BASIS code SHA-256 (default: current)")
     args = parser.parse_args(argv)
     require_trading_data_dir(os.environ.get("TRADING_DATA_DIR"))
     sf_path = require_within_trading_data(Path(args.spotflow_json))
     bs_path = require_within_trading_data(Path(args.basis_json))
     res_sf = json.loads(sf_path.read_text(encoding="utf-8"))
     res_bs = json.loads(bs_path.read_text(encoding="utf-8"))
-    validate_lane_b_result_pair(res_sf, res_bs)
+    validate_lane_b_result_pair(
+        res_sf,
+        res_bs,
+        expected_spotflow_code_sha=args.spotflow_code_sha,
+        expected_basis_code_sha=args.basis_code_sha,
+    )
     summary = aggregate_lane_b_candidates(res_sf, res_bs)
     print(json.dumps(_json_clean(summary), indent=2, ensure_ascii=False, allow_nan=False))
     return 0

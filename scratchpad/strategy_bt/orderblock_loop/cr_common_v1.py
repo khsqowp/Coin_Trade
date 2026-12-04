@@ -32,6 +32,7 @@ SYMBOLS_30: tuple[str, ...] = (
 )
 
 TRAIN_CLOSE_MS = 1699286400000  # 2023-11-06T16:00:00Z
+TRAIN_MIN_MONTH = "2020-01"     # matches GRID_START_MS = 2020-01-01T00:00:00Z (§3-1)
 TRAIN_MAX_MONTH = "2023-11"
 GRID_START_MS = 1577836800000  # 2020-01-01T00:00:00Z
 BAR_MS = 14_400_000  # 4h
@@ -232,7 +233,7 @@ def _list_train_month_files(root: Path, rel_dir: Path) -> list[tuple[Path, str]]
         raise RunInvalid(f"missing required directory: {rel_dir}")
     out: list[tuple[Path, str]] = []
     for path in sorted(directory.glob("????-??.parquet")):
-        if path.stem > TRAIN_MAX_MONTH:
+        if path.stem < TRAIN_MIN_MONTH or path.stem > TRAIN_MAX_MONTH:
             continue
         safe = require_within_trading_data(path)
         out.append((safe, safe.relative_to(root).as_posix()))

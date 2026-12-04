@@ -505,8 +505,19 @@ class TestCrSpotflowXsV1(unittest.TestCase):
 
             # Use real ProcessPoolExecutor(max_workers=2) by calling load_train_data with root patched via env
             # Wait: require_trading_data_dir enforces canonical TRADING_DATA_DIR, so pass relative dir via _load_one_symbol
+            # Also verify pre-grid month file (< 2020-01) with off-minute ms open_time is NOT opened
+            pre_grid_tbl = pa.table({
+                "open_time": pa.array([1512367221820], type=pa.int64()),
+                "open": pa.array([100.0]), "high": pa.array([101.0]),
+                "low": pa.array([99.0]), "close": pa.array([100.0]),
+                "quote_volume": pa.array([1000.0]), "taker_buy_quote_volume": pa.array([500.0]),
+            })
+            pq.write_table(pre_grid_tbl, sym_dir / "spot_klines_1m/AAAUSDT/2017-12.parquet")
+
             with mock.patch.object(cc, "require_trading_data_dir", return_value=tmp_dir), \
                  mock.patch.object(cc, "require_within_trading_data", side_effect=lambda p: Path(p)):
+                d_aaa = cc.load_train_data(["AAAUSDT"], max_workers=1)
+                self.assertEqual(d_aaa.opened_file_count, 4)  # 2017-12.parquet NOT opened!
                 with self.assertRaises(cc.RunInvalid) as ctx_seq:
                     cc.load_train_data(["AAAUSDT", "BBBUSDT"], max_workers=1)
                 self.assertEqual(ctx_seq.exception.opened_file_count, 5)
