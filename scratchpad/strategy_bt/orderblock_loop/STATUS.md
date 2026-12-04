@@ -358,3 +358,4 @@
 2026-12-04T06:02:10+09:00 | CODEX 레인 A | [확인] 한 것 — US-HEDGECONVEX-V1 초안 9설정·분모 +0 등록 / 못 한 것 — 독립 사전검토·고정·TRAIN 미실행 / 위험 — 독립 검토기 외부 쓰기 차단 검증 중
 2026-12-04T06:03:04+09:00 | CODEX 레인 A | [확인] 막힘: 독립 codex exec가 외부 쓰기 차단 하에서 SQLite·installation_id 쓰기 권한 오류로 시작 실패 / 한 것 — 가설 초안·종료 보고 / 못 한 것 — 독립검토·고정·합성·TRAIN, 분모 +0 / 위험 — 외부 쓰기 차단 해제 시 저장 위치 규칙 위반, 이어받기: 경로 고정 후 초안 독립 사전검토
 2026-12-04T08:55:58+09:00 | AGY 레인 B | [확인] 한 것 — 독립 codex exec 사전검토 PASS(01a23e54) 후 CR-SPOTFLOW-XS-V1(sha 3cbd886c2e241736)·CR-BASIS-XS-V1(sha 10b186ec61cbd3c7) 동시 고정(결과 열람 전, 공통 분모 N_eff=6,200=+24, codex3 미승인) / 못 한 것 — 러너·합성 테스트·독립 코드검토·TRAIN 1회 미실행 / 위험 — 30종목 생존편향·2018 결측으로 TRAIN_ONLY_NOT_G 한계 유지
+2026-12-04T09:40:34+09:00 | AGY 레인 B | [확인] 한 것 — d8cd222 17/17 합성 테스트 및 독립 codex exec 코드검토 PASS(01a23e7e, CODE_BUNDLE_SHA256=98f6eade, codex3 미승인) / 못 한 것 — TRAIN 1회 실행·보고서 미완료 / 위험 — 지금 CR-SPOTFLOW-XS-V1·CR-BASIS-XS-V1 TRAIN 각 1회 실행 착수(결과 1회 고정)
