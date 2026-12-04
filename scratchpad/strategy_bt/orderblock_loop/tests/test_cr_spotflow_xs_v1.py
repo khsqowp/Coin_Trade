@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import os
@@ -419,6 +420,10 @@ class TestCrSpotflowXsV1(unittest.TestCase):
             if tmp_dir.exists():
                 shutil.rmtree(tmp_dir)
 
+        # Reject non-hex 64-char digests (e.g. "z"*64) in _compute_input_fingerprint
+        cnt_bad, sha_bad, st_bad = cc._compute_input_fingerprint([("x/2020-01.parquet", 10, "z" * 64)])
+        self.assertEqual((cnt_bad, sha_bad, st_bad), (1, None, "incomplete_read_error"))
+
         # RunInvalid preserves fp_entries, opened_file_count, status, and fingerprint across pickle
         err = cc.RunInvalid("bad schema", fp_entries=[("a/2020-01.parquet", 123, "c" * 64)])
         err2 = pickle.loads(pickle.dumps(err))
@@ -514,7 +519,7 @@ class TestCrSpotflowXsV1(unittest.TestCase):
                 self.assertEqual(ctx_mp.exception.input_fingerprint_sha256, ctx_seq.exception.input_fingerprint_sha256)
 
             # Mark path guard RuntimeError AFTER opening um/spot/funding MUST convert to RunInvalid
-            # preserving all 3 already-opened files and their fingerprint!
+            # preserving all 3 already-opened files, exact PREREG-serialized SHA-256, and JSON/ledger status!
             def _reject_mark(p: Path) -> Path:
                 if "um_markPriceKlines_1m" in str(p):
                     raise RuntimeError("symlink escape in mark dir")
@@ -524,9 +529,41 @@ class TestCrSpotflowXsV1(unittest.TestCase):
                  mock.patch.object(cc, "require_within_trading_data", side_effect=_reject_mark):
                 with self.assertRaises(cc.RunInvalid) as ctx_pg:
                     cc.load_train_data(["AAAUSDT"], max_workers=1)
+                expected_rels = sorted([
+                    "external/crypto/binance/spot_klines_1m/AAAUSDT/2023-11.parquet",
+                    "external/crypto/binance/um_fundingRate/AAAUSDT/2023-11.parquet",
+                    "external/crypto/binance/um_klines_1m/AAAUSDT/2023-11.parquet",
+                ])
+                actual_rels = sorted(e[0] for e in ctx_pg.exception.fp_entries)
+                self.assertEqual(actual_rels, expected_rels)
+                indep_entries = []
+                for rel in expected_rels:
+                    b = (tmp_dir / rel).read_bytes()
+                    indep_entries.append([rel, len(b), hashlib.sha256(b).hexdigest()])
+                indep_sha = hashlib.sha256(
+                    json.dumps(indep_entries, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+                ).hexdigest()
                 self.assertEqual(ctx_pg.exception.opened_file_count, 3)
                 self.assertEqual(ctx_pg.exception.input_fingerprint_status, "partial_qa_failed")
-                self.assertIsNotNone(ctx_pg.exception.input_fingerprint_sha256)
+                self.assertEqual(ctx_pg.exception.input_fingerprint_sha256, indep_sha)
+                inv_res = ce._make_run_invalid_result(
+                    sf.FAMILY,
+                    str(ctx_pg.exception),
+                    cc.N_EFF_DEFAULT,
+                    opened_file_count=ctx_pg.exception.opened_file_count,
+                    input_fingerprint_sha256=ctx_pg.exception.input_fingerprint_sha256,
+                    input_fingerprint_status=ctx_pg.exception.input_fingerprint_status,
+                )
+                self.assertEqual(inv_res["input_fingerprint_status"], "partial_qa_failed")
+                self.assertEqual(inv_res["input_fingerprint_sha256"], indep_sha)
+                l_raw = ce.encode_ledger_rows(
+                    inv_res, code_sha=ce.code_bundle_sha256(), prereg_sha=cc.PREREG_DOCS[sf.FAMILY][1]
+                )
+                l_rows = list(csv.reader(io.StringIO(l_raw.decode("utf-8"))))
+                m_row = json.loads(l_rows[0][8])
+                self.assertEqual(m_row["opened_file_count"], 3)
+                self.assertEqual(m_row["input_fingerprint_status"], "partial_qa_failed")
+                self.assertEqual(m_row["input_fingerprint_sha256"], indep_sha)
         finally:
             if tmp_dir.exists():
                 shutil.rmtree(tmp_dir)
@@ -580,8 +617,9 @@ class TestCrSpotflowXsV1(unittest.TestCase):
 
                     ot_nov = nov_all_ot
                     if mutate_intrabar_m1 and sym == syms[0]:
-                        last_bar_start = cc.TRAIN_CLOSE_MS - cc.BAR_MS
-                        ot_nov = ot_nov[~((ot_nov > last_bar_start) & (ot_nov < cc.TRAIN_CLOSE_MS))]
+                        # Mutate m=1..239 of slot 8424 (actual H=12 cycle exit slot for SYM00USDT!)
+                        exit_bar_start = cc.GRID_MS[8424]
+                        ot_nov = ot_nov[~((ot_nov > exit_bar_start) & (ot_nov < exit_bar_start + cc.BAR_MS))]
                     um_px_nov = np.where(ot_nov < cc.TRAIN_CLOSE_MS, 100.0 + 0.2 * i, post_price)
                     sp_px_nov = np.where(ot_nov < cc.TRAIN_CLOSE_MS, 100.0, post_price)
                     _write_klines(sym_dir / "um_klines_1m" / sym / "2023-11.parquet", ot_nov, um_px_nov, 0.5)
@@ -675,17 +713,27 @@ class TestCrSpotflowXsV1(unittest.TestCase):
                 self.assertEqual(sf_res1["discard"], sf_res2["discard"])
                 self.assertEqual(bs_res1["rows"], bs_res2["rows"])
                 self.assertEqual(bs_res1["discard"], bs_res2["discard"])
-                # 6) Intrabar m=1..239 deletion keeps m=0 exec_open & fill price invariant while clearing 4h OHLC!
+                # 6) Intrabar m=1..239 deletion on ACTUAL exit slot 8424 keeps m=0 exec_open & fill invariant
+                # while clearing ALL 4h UM & Spot OHLC fields at slot 8424!
                 _write_fixture(100.0, 0.0003, True)
                 d3 = cc.load_train_data(syms, max_workers=1)
-                last_slot = cc.N_BARS - 1
-                self.assertEqual(d1.panels[syms[0]].um_exec_open[last_slot], d3.panels[syms[0]].um_exec_open[last_slot])
-                self.assertFalse(bool(d3.panels[syms[0]].um_complete[last_slot]))
-                self.assertTrue(np.isnan(d3.panels[syms[0]].um_high[last_slot]))
-                self.assertTrue(np.isnan(d3.panels[syms[0]].um_low[last_slot]))
-                self.assertTrue(np.isnan(d3.panels[syms[0]].um_close[last_slot]))
-                # Completed H=12 legs exiting before last_slot AND synthetic fill at last_slot stay exact
+                mut_slot = 8424
+                p0_d1, p0_d3 = d1.panels[syms[0]], d3.panels[syms[0]]
+                self.assertEqual(p0_d1.um_exec_open[mut_slot], p0_d3.um_exec_open[mut_slot])
+                self.assertEqual(p0_d1.spot_exec_open[mut_slot], p0_d3.spot_exec_open[mut_slot])
+                self.assertFalse(bool(p0_d3.um_complete[mut_slot]))
+                self.assertFalse(bool(p0_d3.spot_complete[mut_slot]))
+                for arr in (
+                    p0_d3.um_open, p0_d3.um_high, p0_d3.um_low, p0_d3.um_close,
+                    p0_d3.spot_open, p0_d3.spot_high, p0_d3.spot_low, p0_d3.spot_close,
+                ):
+                    self.assertTrue(np.isnan(arr[mut_slot]))
+                # Verify SYM00USDT actually exited at mut_slot=8424 in BOTH d1 and d3 with identical leg details!
                 sf_sim3 = ce._simulate_legs(d3, sf_sels1, horizon=12, delay=0)
+                sym0_legs_1 = [lg for lg in sf_sim1["closed"] if lg.symbol == syms[0] and lg.actual_exit_idx == mut_slot]
+                sym0_legs_3 = [lg for lg in sf_sim3["closed"] if lg.symbol == syms[0] and lg.actual_exit_idx == mut_slot]
+                self.assertEqual(len(sym0_legs_1), 1)
+                self.assertEqual(sym0_legs_1, sym0_legs_3)
                 self.assertEqual(sf_sim1["closed"], sf_sim3["closed"])
         finally:
             if tmp_dir.exists():

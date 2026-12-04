@@ -302,9 +302,11 @@ class TestCrBasisXsV1(unittest.TestCase):
             p_sf = require_within_trading_data(tmp_dir / "sf.json")
             p_bs = require_within_trading_data(tmp_dir / "bs.json")
             p_bad = require_within_trading_data(tmp_dir / "bad.json")
+            p_bad_prereg = require_within_trading_data(tmp_dir / "bad_prereg.json")
             p_sf.write_text(json.dumps(sf_payload), encoding="utf-8")
             p_bs.write_text(json.dumps(bs_payload), encoding="utf-8")
             p_bad.write_text(json.dumps({**bs_payload, "code_sha256": "0" * 64}), encoding="utf-8")
+            p_bad_prereg.write_text(json.dumps({**bs_payload, "prereg_sha256": "0" * 64}), encoding="utf-8")
 
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
@@ -320,6 +322,9 @@ class TestCrBasisXsV1(unittest.TestCase):
             # Mismatched code_sha256 MUST be rejected!
             with self.assertRaises(cc.RunInvalid):
                 ce._aggregate_cli(["--spotflow-json", str(p_sf), "--basis-json", str(p_bad)])
+            # Valid code_sha256 with mismatched prereg_sha256 MUST be rejected!
+            with self.assertRaises(cc.RunInvalid):
+                ce._aggregate_cli(["--spotflow-json", str(p_sf), "--basis-json", str(p_bad_prereg)])
         finally:
             if tmp_dir.exists():
                 shutil.rmtree(tmp_dir)

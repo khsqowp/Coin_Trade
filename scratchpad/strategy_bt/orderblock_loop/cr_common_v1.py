@@ -73,6 +73,13 @@ PREREG_DOCS: dict[str, tuple[str, str]] = {
 HERE = Path(__file__).resolve().parent
 
 
+_HEX_CHARS = frozenset("0123456789abcdef")
+
+
+def _is_sha256_hex(value: str | None) -> bool:
+    return value is not None and len(value) == 64 and all(ch in _HEX_CHARS for ch in value)
+
+
 def _compute_input_fingerprint(entries: Sequence[Sequence[object]]) -> tuple[int, str | None, str]:
     """Deterministically hash sorted unique [rel_path, size, sha256] entries and return status."""
     by_path: dict[str, list[object]] = {}
@@ -81,7 +88,7 @@ def _compute_input_fingerprint(entries: Sequence[Sequence[object]]) -> tuple[int
         rel = str(entry[0])
         size = int(entry[1])
         digest = None if entry[2] is None else str(entry[2])
-        if size < 0 or digest is None or len(digest) != 64:
+        if size < 0 or not _is_sha256_hex(digest):
             has_incomplete = True
             by_path[rel] = [rel, -1, None]
         else:
