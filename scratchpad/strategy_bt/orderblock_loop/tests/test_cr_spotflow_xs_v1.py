@@ -554,6 +554,7 @@ class TestCrSpotflowXsV1(unittest.TestCase):
                     input_fingerprint_sha256=ctx_pg.exception.input_fingerprint_sha256,
                     input_fingerprint_status=ctx_pg.exception.input_fingerprint_status,
                 )
+                self.assertEqual(inv_res["opened_file_count"], 3)
                 self.assertEqual(inv_res["input_fingerprint_status"], "partial_qa_failed")
                 self.assertEqual(inv_res["input_fingerprint_sha256"], indep_sha)
                 l_raw = ce.encode_ledger_rows(
