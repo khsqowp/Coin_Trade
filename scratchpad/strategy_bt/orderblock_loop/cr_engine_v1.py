@@ -1006,8 +1006,9 @@ def cross_family_correlation(res_a: Mapping[str, object], res_b: Mapping[str, ob
         sel = res.get("selected_candidate")
         rows = res["rows"]
         if sel is not None:
+            sel_t = tuple(sel)
             for r in rows:
-                if r["setting"] == sel:
+                if tuple(r["setting"]) == sel_t:
                     return r
         interiors = [r for r in rows if r["interior"] and not r["x5_fail"]]
         if not interiors:
@@ -1020,7 +1021,12 @@ def cross_family_correlation(res_a: Mapping[str, object], res_b: Mapping[str, ob
 
     ra, rb = _rep(res_a), _rep(res_b)
     if ra is None or rb is None:
-        return {"rep_a": None, "rep_b": None, "adverse_only": None, "signed_strict": None, "independent_lt_0_5": False}
+        return {
+            "rep_a": None, "rep_b": None,
+            "adverse_only": None, "signed_strict": None,
+            "status_adv": "undetermined", "status_sig": "undetermined",
+            "independent_lt_0_5": False,
+        }
     out: dict[str, object] = {"rep_a": ra["setting"], "rep_b": rb["setting"]}
     for p in POLICIES:
         da = ra["base"][p].get("daily_pnl")
@@ -1033,11 +1039,65 @@ def cross_family_correlation(res_a: Mapping[str, object], res_b: Mapping[str, ob
             out[p] = float(c) if isfinite(c) else None
         except (ValueError, ZeroDivisionError):
             out[p] = None
+    out["status_adv"] = "ok" if out["adverse_only"] is not None else "undetermined"
+    out["status_sig"] = "ok" if out["signed_strict"] is not None else "undetermined"
     out["independent_lt_0_5"] = bool(
         out["adverse_only"] is not None and out["signed_strict"] is not None
         and out["adverse_only"] < 0.5 and out["signed_strict"] < 0.5
     )
     return out
+
+
+def aggregate_lane_b_candidates(
+    res_spotflow: Mapping[str, object], res_basis: Mapping[str, object]
+) -> dict[str, object]:
+    """Aggregate §6-5 independent candidate count (0/1/2) and representative across Lane B families."""
+    corr = cross_family_correlation(res_spotflow, res_basis)
+
+    def _selected_entry(res: Mapping[str, object]) -> dict[str, object] | None:
+        sel = res.get("selected_candidate")
+        if sel is None or res.get("discard") is not None:
+            return None
+        sel_t = tuple(sel)
+        for row in res["rows"]:
+            if tuple(row["setting"]) == sel_t:
+                adv = row["base"]["adverse_only"]["cum_net"]
+                sig = row["base"]["signed_strict"]["cum_net"]
+                return {
+                    "family": str(res["family"]),
+                    "trial_id": str(row["trial_id"]),
+                    "setting": list(sel_t),
+                    "cum_net_adv": adv,
+                    "cum_net_sig": sig,
+                    "min_cum_net": min(adv, sig),
+                }
+        return None
+
+    c_sf = _selected_entry(res_spotflow)
+    c_bs = _selected_entry(res_basis)
+    present = [c for c in (c_sf, c_bs) if c is not None]
+    if not present:
+        mode = "none"
+        reps: list[dict[str, object]] = []
+    elif len(present) == 1:
+        mode = "single_family"
+        reps = present
+    elif corr["independent_lt_0_5"]:
+        mode = "independent_2"
+        reps = [c_sf, c_bs]  # type: ignore[list-item]
+    else:
+        mode = "correlated_cluster_1"
+        present.sort(key=lambda c: (-float(c["min_cum_net"]), str(c["family"])))
+        reps = [present[0]]
+
+    return {
+        "label": "TRAIN_ONLY_NOT_G",
+        "review_note": "codex3 미승인",
+        "independent_candidate_count": len(reps),
+        "cluster_mode": mode,
+        "representatives": reps,
+        "correlation": corr,
+    }
 
 
 def code_bundle_sha256() -> str:
@@ -1128,17 +1188,20 @@ def _write_all(fd: int, payload: bytes) -> None:
 
 
 def _append_ledger_atomic(fd: int, payload: bytes) -> None:
-    """Append complete 12-row payload under exclusive flock, truncating back on any failure."""
+    """Append complete 12-row payload under exclusive flock; fail loudly if rollback fails."""
     initial_size = os.fstat(fd).st_size
     try:
         _write_all(fd, payload)
         os.fsync(fd)
-    except BaseException:
+    except BaseException as write_exc:
         try:
             os.ftruncate(fd, initial_size)
             os.fsync(fd)
-        except OSError:
-            pass
+        except OSError as rb_exc:
+            raise RuntimeError(
+                f"LEDGER_ROLLBACK_FAILED (initial_size={initial_size}): "
+                f"write_error={write_exc!r}; rollback_error={rb_exc!r}"
+            ) from write_exc
         raise
 
 
@@ -1266,12 +1329,15 @@ def execute_approved_family(
         try:
             _write_all(ofd, json_bytes)
             os.fsync(ofd)
-        except BaseException:
+        except BaseException as json_exc:
             os.close(ofd)
             try:
                 out_path.unlink()
-            except OSError:
-                pass
+            except OSError as unlink_exc:
+                raise RuntimeError(
+                    f"RESULT_CLEANUP_FAILED ({out_path}): "
+                    f"write_error={json_exc!r}; unlink_error={unlink_exc!r}"
+                ) from json_exc
             raise
         os.close(ofd)
 
@@ -1280,12 +1346,35 @@ def execute_approved_family(
         # because real TRAIN data was already accessed and cannot be silently re-run).
         try:
             _append_ledger_atomic(fd, ledger_bytes)
-        except BaseException:
+        except BaseException as commit_exc:
             try:
                 out_path.unlink()
-            except OSError:
-                pass
+            except OSError as unlink_exc:
+                raise RuntimeError(
+                    f"RESULT_CLEANUP_FAILED ({out_path}): "
+                    f"commit_error={commit_exc!r}; unlink_error={unlink_exc!r}"
+                ) from commit_exc
             raise
         return result, out_path
     finally:
         os.close(fd)
+
+
+def _aggregate_cli() -> int:
+    import argparse
+    parser = argparse.ArgumentParser(description="Aggregate Lane B §6-5 cross-family candidates")
+    parser.add_argument("--spotflow-json", required=True, help="Path to CR-SPOTFLOW-XS-V1 result JSON")
+    parser.add_argument("--basis-json", required=True, help="Path to CR-BASIS-XS-V1 result JSON")
+    args = parser.parse_args()
+    require_trading_data_dir(os.environ.get("TRADING_DATA_DIR"))
+    sf_path = require_within_trading_data(Path(args.spotflow_json))
+    bs_path = require_within_trading_data(Path(args.basis_json))
+    res_sf = json.loads(sf_path.read_text(encoding="utf-8"))
+    res_bs = json.loads(bs_path.read_text(encoding="utf-8"))
+    summary = aggregate_lane_b_candidates(res_sf, res_bs)
+    print(json.dumps(_json_clean(summary), indent=2, ensure_ascii=False, allow_nan=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_aggregate_cli())

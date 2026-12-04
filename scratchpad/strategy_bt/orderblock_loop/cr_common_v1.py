@@ -73,21 +73,47 @@ PREREG_DOCS: dict[str, tuple[str, str]] = {
 HERE = Path(__file__).resolve().parent
 
 
+def _compute_input_fingerprint(entries: Sequence[Sequence[object]]) -> tuple[int, str | None]:
+    """Deterministically hash sorted unique [rel_path, size, sha256] entries."""
+    by_path: dict[str, list[object]] = {}
+    for entry in entries:
+        by_path[str(entry[0])] = [
+            str(entry[0]),
+            int(entry[1]),
+            None if entry[2] is None else str(entry[2]),
+        ]
+    if not by_path:
+        return 0, None
+    sorted_entries = [by_path[k] for k in sorted(by_path)]
+    fp_bytes = json.dumps(sorted_entries, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return len(sorted_entries), hashlib.sha256(fp_bytes).hexdigest()
+
+
 class RunInvalid(ValueError):
     """Raised when path, cutoff, or runtime QA invariants fail (triggers X5)."""
 
     def __init__(
         self,
         message: str,
-        opened_file_count: int = 0,
+        fp_entries: Sequence[Sequence[object]] = (),
+        opened_file_count: int | None = None,
         input_fingerprint_sha256: str | None = None,
     ) -> None:
         super().__init__(message)
-        self.opened_file_count = int(opened_file_count)
-        self.input_fingerprint_sha256 = input_fingerprint_sha256
+        self.fp_entries: tuple[tuple[str, int, str | None], ...] = tuple(
+            (str(e[0]), int(e[1]), None if e[2] is None else str(e[2])) for e in fp_entries
+        )
+        computed_cnt, computed_sha = _compute_input_fingerprint(self.fp_entries)
+        self.opened_file_count = computed_cnt if opened_file_count is None else int(opened_file_count)
+        self.input_fingerprint_sha256 = (
+            computed_sha if input_fingerprint_sha256 is None else input_fingerprint_sha256
+        )
 
     def __reduce__(self) -> tuple[object, tuple[object, ...]]:
-        return (RunInvalid, (str(self), self.opened_file_count, self.input_fingerprint_sha256))
+        return (
+            RunInvalid,
+            (str(self), self.fp_entries, self.opened_file_count, self.input_fingerprint_sha256),
+        )
 
 
 @dataclass(frozen=True)
@@ -147,11 +173,21 @@ def verify_prereg_document(family: str) -> tuple[Path, str]:
     return doc_path, actual_sha
 
 
-def _read_bytes_and_sha256(path: Path) -> tuple[bytes, int, str]:
-    """Open file once (O_NOFOLLOW), read raw bytes, and hash those exact bytes."""
-    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as stream:
-        raw = stream.read()
-    return raw, len(raw), hashlib.sha256(raw).hexdigest()
+def _read_bytes_and_sha256(path: Path, rel: str, fp_entries: list[list[object]]) -> bytes:
+    """Open file once (O_NOFOLLOW), audit-record it upon open, read bytes, and hash."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise RunInvalid(f"failed to open {rel}: {exc}", fp_entries=fp_entries) from exc
+    entry_idx = len(fp_entries)
+    fp_entries.append([rel, -1, None])
+    try:
+        with os.fdopen(fd, "rb") as stream:
+            raw = stream.read()
+    except OSError as exc:
+        raise RunInvalid(f"failed to read after open for {rel}: {exc}", fp_entries=fp_entries) from exc
+    fp_entries[entry_idx] = [rel, len(raw), hashlib.sha256(raw).hexdigest()]
+    return raw
 
 
 def _list_train_month_files(root: Path, rel_dir: Path) -> list[tuple[Path, str]]:
@@ -207,8 +243,7 @@ def _read_1m_klines_checked(
     num_cols = ("open", "high", "low", "close", "quote_volume", "taker_buy_quote_volume")
     try:
         for path, rel in files:
-            raw, size, digest = _read_bytes_and_sha256(path)
-            fp_entries.append([rel, size, digest])
+            raw = _read_bytes_and_sha256(path, rel, fp_entries)
             tbl = _read_parquet_checked(
                 raw, rel, cols, ("open_time",), num_cols, [("open_time", "<", TRAIN_CLOSE_MS)]
             )
@@ -241,7 +276,7 @@ def _read_1m_klines_checked(
             qv_parts.append(qv)
             tbq_parts.append(tbq)
     except RunInvalid as exc:
-        raise RunInvalid(str(exc), opened_file_count=len(fp_entries)) from exc
+        raise RunInvalid(str(exc), fp_entries=fp_entries) from exc
     if not ot_parts:
         empty_i = np.empty(0, dtype=np.int64)
         empty_f = np.empty(0, dtype=np.float64)
@@ -324,8 +359,7 @@ def _load_funding_checked(
     obs_rows: list[tuple[int, int, float, int]] = []  # (calc_time, t_f, rate, hours)
     try:
         for path, rel in fund_files:
-            raw, size, digest = _read_bytes_and_sha256(path)
-            fp_entries.append([rel, size, digest])
+            raw = _read_bytes_and_sha256(path, rel, fp_entries)
             tbl = _read_parquet_checked(
                 raw,
                 rel,
@@ -409,9 +443,8 @@ def _load_funding_checked(
             mpath = require_within_trading_data(mark_dir / f"{month}.parquet")
             if not mpath.exists():
                 continue
-            raw, size, digest = _read_bytes_and_sha256(mpath)
             mrel = mpath.relative_to(root).as_posix()
-            fp_entries.append([mrel, size, digest])
+            raw = _read_bytes_and_sha256(mpath, mrel, fp_entries)
             tbl = _read_parquet_checked(
                 raw,
                 mrel,
@@ -433,7 +466,7 @@ def _load_funding_checked(
                     raise RunInvalid(f"duplicate mark across files for {symbol}: {ts_i}")
                 marks[ts_i] = float(c_f)
     except RunInvalid as exc:
-        raise RunInvalid(str(exc), opened_file_count=len(fp_entries)) from exc
+        raise RunInvalid(str(exc), fp_entries=fp_entries) from exc
 
     # Assemble funding records with fallback to um_klines_1m close ONLY when mark row absent
     events_by_ts: dict[int, FundingEventRec] = {}
@@ -471,12 +504,12 @@ def _load_one_symbol(args: tuple[str, str]) -> tuple[SymbolPanel, list[list[obje
     sp_files = _list_train_month_files(root, Path("external/crypto/binance/spot_klines_1m") / symbol)
     if not um_files or not sp_files:
         raise RunInvalid(f"missing spot or um files for {symbol}")
-    opened_so_far = 0
+    acc_fp: list[list[object]] = []
     try:
         um_ot, um_o, um_c, um_qv, um_tbq, fp_um = _read_1m_klines_checked(um_files)
-        opened_so_far += len(fp_um)
+        acc_fp.extend(fp_um)
         sp_ot, sp_o, sp_c, sp_qv, sp_tbq, fp_sp = _read_1m_klines_checked(sp_files)
-        opened_so_far += len(fp_sp)
+        acc_fp.extend(fp_sp)
         if len(um_ot) == 0:
             raise RunInvalid(f"empty UM TRAIN data for {symbol}")
         um_comp, um_eo, um_cl, um_qv4, um_tbq4, um_l1t, um_l1c, um_dlc = _aggregate_4h_from_1m(
@@ -489,8 +522,10 @@ def _load_one_symbol(args: tuple[str, str]) -> tuple[SymbolPanel, list[list[obje
         f_ts, f_evs, trans, fb_cnt, gap_cnt, fp_fn = _load_funding_checked(
             root, symbol, int(um_ot[0]), um_ot, um_c
         )
+        acc_fp.extend(fp_fn)
     except RunInvalid as exc:
-        raise RunInvalid(str(exc), opened_file_count=opened_so_far + exc.opened_file_count) from exc
+        combined = acc_fp + [list(e) for e in exc.fp_entries]
+        raise RunInvalid(str(exc), fp_entries=combined) from exc
     panel = SymbolPanel(
         symbol=symbol,
         um_complete=um_comp,
@@ -514,7 +549,7 @@ def _load_one_symbol(args: tuple[str, str]) -> tuple[SymbolPanel, list[list[obje
         mark_fallback_count=fb_cnt,
         coverage_gap_count=gap_cnt,
     )
-    return panel, fp_um + fp_sp + fp_fn
+    return panel, acc_fp
 
 
 def load_train_data(
@@ -526,15 +561,15 @@ def load_train_data(
     ordered_syms = tuple(sorted(symbols))
     tasks = [(str(root), s) for s in ordered_syms]
     results: list[tuple[SymbolPanel, list[list[object]]]] = []
+    failed_fp: list[Sequence[object]] = []
     first_err: RunInvalid | None = None
-    err_opened = 0
     if max_workers <= 1 or len(tasks) == 1:
         for t in tasks:
             try:
                 results.append(_load_one_symbol(t))
             except RunInvalid as exc:
                 first_err = exc
-                err_opened += exc.opened_file_count
+                failed_fp.extend(exc.fp_entries)
                 break
     else:
         with ProcessPoolExecutor(max_workers=max_workers) as pool:
@@ -545,23 +580,27 @@ def load_train_data(
                 except RunInvalid as exc:
                     if first_err is None:
                         first_err = exc
-                    err_opened += exc.opened_file_count
+                    failed_fp.extend(exc.fp_entries)
     panels: dict[str, SymbolPanel] = {}
-    all_fp: dict[str, list[object]] = {}
+    all_entries: list[Sequence[object]] = []
     for panel, fp_list in results:
         panels[panel.symbol] = panel
-        for entry in fp_list:
-            all_fp[str(entry[0])] = entry
+        all_entries.extend(fp_list)
     if first_err is not None:
-        raise RunInvalid(str(first_err), opened_file_count=len(all_fp) + err_opened) from first_err
-    sorted_entries = [all_fp[k] for k in sorted(all_fp)]
-    fp_bytes = json.dumps(sorted_entries, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
-    fp_sha = hashlib.sha256(fp_bytes).hexdigest()
+        all_entries.extend(failed_fp)
+        cnt, fp_sha = _compute_input_fingerprint(all_entries)
+        raise RunInvalid(
+            str(first_err),
+            fp_entries=all_entries,
+            opened_file_count=cnt,
+            input_fingerprint_sha256=fp_sha,
+        ) from first_err
+    cnt, fp_sha = _compute_input_fingerprint(all_entries)
     return LoadedTrainData(
         symbols=ordered_syms,
         panels=panels,
-        input_fingerprint_sha256=fp_sha,
-        opened_file_count=len(sorted_entries),
+        input_fingerprint_sha256=fp_sha or hashlib.sha256(b"[]").hexdigest(),
+        opened_file_count=cnt,
         total_cadence_transitions=sum(p.cadence_transitions for p in panels.values()),
         total_mark_fallbacks=sum(p.mark_fallback_count for p in panels.values()),
         total_coverage_gaps=sum(p.coverage_gap_count for p in panels.values()),

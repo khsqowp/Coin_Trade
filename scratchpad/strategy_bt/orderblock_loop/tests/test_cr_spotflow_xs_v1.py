@@ -21,6 +21,7 @@ LOOP_DIR = Path(__file__).resolve().parents[1]
 if str(LOOP_DIR) not in sys.path:
     sys.path.insert(0, str(LOOP_DIR))
 
+import cr_basis_xs_v1 as bs
 import cr_common_v1 as cc
 import cr_engine_v1 as ce
 import cr_spotflow_xs_v1 as sf
@@ -348,19 +349,117 @@ class TestCrSpotflowXsV1(unittest.TestCase):
                 with mock.patch.object(os, "write", side_effect=_fail_second_write):
                     with self.assertRaises(OSError):
                         ce._append_ledger_atomic(fd, b"0123456789abcdefghijklmnopqrstuvwxyz\n")
+                self.assertEqual(fixture_ledger.read_bytes(), initial)
+
+                # If ftruncate ALSO fails during rollback, MUST raise loud RuntimeError (never swallow!)
+                calls["n"] = 0
+                with mock.patch.object(os, "write", side_effect=_fail_second_write), \
+                     mock.patch.object(os, "ftruncate", side_effect=OSError("disk dead")):
+                    with self.assertRaises(RuntimeError) as ctx_rb:
+                        ce._append_ledger_atomic(fd, b"0123456789abcdefghijklmnopqrstuvwxyz\n")
+                self.assertIn("LEDGER_ROLLBACK_FAILED", str(ctx_rb.exception))
             finally:
                 os.close(fd)
-            self.assertEqual(fixture_ledger.read_bytes(), initial)
         finally:
             if tmp_dir.exists():
                 shutil.rmtree(tmp_dir)
 
-        # RunInvalid preserves opened_file_count across ProcessPoolExecutor pickling
-        err = cc.RunInvalid("bad schema", opened_file_count=5, input_fingerprint_sha256="b" * 64)
+        # RunInvalid preserves fp_entries, opened_file_count, and fingerprint across pickle
+        err = cc.RunInvalid("bad schema", fp_entries=[("a/2020-01.parquet", 123, "c" * 64)])
         err2 = pickle.loads(pickle.dumps(err))
         self.assertEqual(str(err2), "bad schema")
-        self.assertEqual(err2.opened_file_count, 5)
-        self.assertEqual(err2.input_fingerprint_sha256, "b" * 64)
+        self.assertEqual(err2.opened_file_count, 1)
+        self.assertIsNotNone(err2.input_fingerprint_sha256)
+        self.assertEqual(err2.input_fingerprint_sha256, err.input_fingerprint_sha256)
+
+        # Post-open stream.read() OSError records the opened file and raises RunInvalid with fingerprint
+        tmp_io = require_within_trading_data(root / "cache/orderblock/test-tmp/cr_post_open_err")
+        if tmp_io.exists():
+            shutil.rmtree(tmp_io)
+        tmp_io.mkdir(parents=True, exist_ok=True)
+        try:
+            dummy = require_within_trading_data(tmp_io / "2020-01.parquet")
+            dummy.write_bytes(b"abc")
+            fp_acc: list[list[object]] = []
+
+            class _FailingStream:
+                def __enter__(self) -> "_FailingStream":
+                    return self
+                def __exit__(self, *a: object) -> None:
+                    pass
+                def read(self) -> bytes:
+                    raise OSError("EIO after open")
+
+            real_fdopen = os.fdopen
+
+            def _fake_fdopen(fd_num: int, mode: str = "r") -> _FailingStream:
+                os.close(fd_num)
+                return _FailingStream()
+
+            with mock.patch.object(os, "fdopen", side_effect=_fake_fdopen):
+                with self.assertRaises(cc.RunInvalid) as ctx_io:
+                    cc._read_bytes_and_sha256(dummy, "rel/2020-01.parquet", fp_acc)
+            self.assertEqual(ctx_io.exception.opened_file_count, 1)
+            self.assertIsNotNone(ctx_io.exception.input_fingerprint_sha256)
+            _ = real_fdopen
+        finally:
+            if tmp_io.exists():
+                shutil.rmtree(tmp_io)
+
+    def test_multiprocess_qa_failure_preserves_opened_files_and_fingerprint(self) -> None:
+        root = require_trading_data_dir(os.environ.get("TRADING_DATA_DIR"))
+        tmp_dir = require_within_trading_data(root / "cache/orderblock/test-tmp/cr_mp_fp")
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir)
+        try:
+            sym_dir = tmp_dir / "external/crypto/binance"
+            for sym in ("AAAUSDT", "BBBUSDT"):
+                for ds in ("um_klines_1m", "spot_klines_1m", "um_fundingRate", "um_markPriceKlines_1m"):
+                    (sym_dir / ds / sym).mkdir(parents=True, exist_ok=True)
+            base_slot = cc.TRAIN_CLOSE_MS - cc.BAR_MS
+            ot = [base_slot + m * cc.MINUTE_MS for m in range(240)]
+            good_tbl = pa.table({
+                "open_time": pa.array(ot, type=pa.int64()),
+                "open": pa.array([100.0] * 240), "high": pa.array([101.0] * 240),
+                "low": pa.array([99.0] * 240), "close": pa.array([100.0] * 240),
+                "quote_volume": pa.array([1000.0] * 240), "taker_buy_quote_volume": pa.array([500.0] * 240),
+            })
+            f_tbl = pa.table({
+                "calc_time": pa.array([cc.TRAIN_CLOSE_MS], type=pa.int64()),
+                "last_funding_rate": pa.array([0.0001], type=pa.float64()),
+                "funding_interval_hours": pa.array([8], type=pa.int64()),
+            })
+            # AAAUSDT is completely valid (4 files opened: um, spot, funding, mark)
+            pq.write_table(good_tbl, sym_dir / "um_klines_1m/AAAUSDT/2023-11.parquet")
+            pq.write_table(good_tbl, sym_dir / "spot_klines_1m/AAAUSDT/2023-11.parquet")
+            pq.write_table(f_tbl, sym_dir / "um_fundingRate/AAAUSDT/2023-11.parquet")
+            pq.write_table(good_tbl.select(["open_time", "close"]), sym_dir / "um_markPriceKlines_1m/AAAUSDT/2023-11.parquet")
+            # BBBUSDT has string open_time in um_klines_1m (1 file opened before failing QA)
+            bad_tbl = pa.table({
+                "open_time": pa.array([str(base_slot)], type=pa.string()),
+                "open": pa.array([100.0]), "high": pa.array([101.0]),
+                "low": pa.array([99.0]), "close": pa.array([100.0]),
+                "quote_volume": pa.array([1000.0]), "taker_buy_quote_volume": pa.array([500.0]),
+            })
+            pq.write_table(bad_tbl, sym_dir / "um_klines_1m/BBBUSDT/2023-11.parquet")
+            pq.write_table(good_tbl, sym_dir / "spot_klines_1m/BBBUSDT/2023-11.parquet")
+
+            # Use real ProcessPoolExecutor(max_workers=2) by calling load_train_data with root patched via env
+            # Wait: require_trading_data_dir enforces canonical TRADING_DATA_DIR, so pass relative dir via _load_one_symbol
+            with mock.patch.object(cc, "require_trading_data_dir", return_value=tmp_dir), \
+                 mock.patch.object(cc, "require_within_trading_data", side_effect=lambda p: Path(p)):
+                with self.assertRaises(cc.RunInvalid) as ctx_seq:
+                    cc.load_train_data(["AAAUSDT", "BBBUSDT"], max_workers=1)
+                self.assertEqual(ctx_seq.exception.opened_file_count, 5)
+                self.assertIsNotNone(ctx_seq.exception.input_fingerprint_sha256)
+                self.assertEqual(len(ctx_seq.exception.input_fingerprint_sha256), 64)
+                with self.assertRaises(cc.RunInvalid) as ctx_mp:
+                    cc.load_train_data(["AAAUSDT", "BBBUSDT"], max_workers=2)
+                self.assertEqual(ctx_mp.exception.opened_file_count, 5)
+                self.assertEqual(ctx_mp.exception.input_fingerprint_sha256, ctx_seq.exception.input_fingerprint_sha256)
+        finally:
+            if tmp_dir.exists():
+                shutil.rmtree(tmp_dir)
 
     def test_ledger_11_columns_and_post_cutoff_and_intrabar_isolation(self) -> None:
         root = require_trading_data_dir(os.environ.get("TRADING_DATA_DIR"))
@@ -368,63 +467,127 @@ class TestCrSpotflowXsV1(unittest.TestCase):
         if tmp_dir.exists():
             shutil.rmtree(tmp_dir)
         try:
-            # Build synthetic 2023-11.parquet with pre-cutoff and post-cutoff 1m bars & funding
+            # Build 10-symbol synthetic 2023-10 + 2023-11 parquet fixture spanning 204 complete 4h bars
+            # ending at TRAIN_CLOSE_MS (enough for WARMUP=180 + >=1 completed H=12 cycle!), plus post-cutoff rows.
+            syms = tuple(f"SYM{i:02d}USDT" for i in range(10))
             sym_dir = tmp_dir / "external/crypto/binance"
-            for ds in ("um_klines_1m", "spot_klines_1m", "um_fundingRate", "um_markPriceKlines_1m"):
-                (sym_dir / ds / "BTCUSDT").mkdir(parents=True, exist_ok=True)
-            base_slot = cc.TRAIN_CLOSE_MS - 2 * cc.BAR_MS  # 2 complete 4h bars ending at TRAIN_CLOSE_MS
+            for sym in syms:
+                for ds in ("um_klines_1m", "spot_klines_1m", "um_fundingRate", "um_markPriceKlines_1m"):
+                    (sym_dir / ds / sym).mkdir(parents=True, exist_ok=True)
+            n_pre_bars = 204
+            start_ms = cc.TRAIN_CLOSE_MS - n_pre_bars * cc.BAR_MS
+            oct_end_ms = 1698796800000  # 2023-11-01T00:00:00Z
+            pre_ot = np.arange(start_ms, cc.TRAIN_CLOSE_MS, cc.MINUTE_MS, dtype=np.int64)
+            oct_ot = pre_ot[pre_ot < oct_end_ms]
+            nov_pre_ot = pre_ot[pre_ot >= oct_end_ms]
+            nov_post_ot = np.arange(cc.TRAIN_CLOSE_MS, cc.TRAIN_CLOSE_MS + 10 * cc.MINUTE_MS, cc.MINUTE_MS, dtype=np.int64)
+            nov_all_ot = np.concatenate([nov_pre_ot, nov_post_ot])
+
+            def _write_klines(path: Path, ot_arr: np.ndarray, price_arr: np.ndarray, tb_ratio: float) -> None:
+                n = len(ot_arr)
+                qv = np.full(n, 1000.0, dtype=np.float64)
+                tbl = pa.table({
+                    "open_time": pa.array(ot_arr, type=pa.int64()),
+                    "open": pa.array(price_arr, type=pa.float64()),
+                    "high": pa.array(price_arr + 1.0, type=pa.float64()),
+                    "low": pa.array(price_arr - 1.0, type=pa.float64()),
+                    "close": pa.array(price_arr, type=pa.float64()),
+                    "quote_volume": pa.array(qv, type=pa.float64()),
+                    "taker_buy_quote_volume": pa.array(qv * tb_ratio, type=pa.float64()),
+                })
+                pq.write_table(tbl, path)
 
             def _write_fixture(post_price: float, post_rate: float, mutate_intrabar_m1: bool) -> None:
-                rows_ot = [base_slot + m * cc.MINUTE_MS for m in range(480)]  # strictly < TRAIN_CLOSE_MS
-                rows_ot_post = [cc.TRAIN_CLOSE_MS + m * cc.MINUTE_MS for m in range(10)]
-                all_ot = rows_ot + rows_ot_post
-                # If mutate_intrabar_m1, drop m=1..239 of second 4h bar while keeping m=0 intact
-                if mutate_intrabar_m1:
-                    keep = [t for t in all_ot if not (base_slot + cc.BAR_MS < t < cc.TRAIN_CLOSE_MS)]
-                else:
-                    keep = all_ot
-                o = [100.0 if t < cc.TRAIN_CLOSE_MS else post_price for t in keep]
-                tbl = pa.table({
-                    "open_time": pa.array(keep, type=pa.int64()),
-                    "open": pa.array(o, type=pa.float64()),
-                    "high": pa.array([x + 1.0 for x in o], type=pa.float64()),
-                    "low": pa.array([x - 1.0 for x in o], type=pa.float64()),
-                    "close": pa.array(o, type=pa.float64()),
-                    "quote_volume": pa.array([1000.0] * len(keep), type=pa.float64()),
-                    "taker_buy_quote_volume": pa.array([600.0] * len(keep), type=pa.float64()),
-                })
-                pq.write_table(tbl, sym_dir / "um_klines_1m/BTCUSDT/2023-11.parquet")
-                pq.write_table(tbl, sym_dir / "spot_klines_1m/BTCUSDT/2023-11.parquet")
-                pq.write_table(tbl.select(["open_time", "close"]), sym_dir / "um_markPriceKlines_1m/BTCUSDT/2023-11.parquet")
-                f_tbl = pa.table({
-                    "calc_time": pa.array([
-                        cc.TRAIN_CLOSE_MS - 8 * 3_600_000,
-                        cc.TRAIN_CLOSE_MS + 500,          # normalizes to TRAIN_CLOSE_MS (TRAIN boundary)
-                        cc.TRAIN_CLOSE_MS + 8 * 3_600_000,  # post-cutoff normalized t_f > TRAIN_CLOSE_MS
-                    ], type=pa.int64()),
-                    "last_funding_rate": pa.array([0.0001, 0.0002, post_rate], type=pa.float64()),
-                    "funding_interval_hours": pa.array([8, 8, 8], type=pa.int64()),
-                })
-                pq.write_table(f_tbl, sym_dir / "um_fundingRate/BTCUSDT/2023-11.parquet")
+                for i, sym in enumerate(syms):
+                    um_px_oct = np.full(len(oct_ot), 100.0 + 0.2 * i, dtype=np.float64)
+                    sp_px_oct = np.full(len(oct_ot), 100.0, dtype=np.float64)
+                    _write_klines(sym_dir / "um_klines_1m" / sym / "2023-10.parquet", oct_ot, um_px_oct, 0.5)
+                    _write_klines(sym_dir / "spot_klines_1m" / sym / "2023-10.parquet", oct_ot, sp_px_oct, 0.5 + 0.02 * i)
+                    pq.write_table(
+                        pa.table({"open_time": pa.array(oct_ot, type=pa.int64()), "close": pa.array(um_px_oct)}),
+                        sym_dir / "um_markPriceKlines_1m" / sym / "2023-10.parquet",
+                    )
+
+                    ot_nov = nov_all_ot
+                    if mutate_intrabar_m1 and sym == syms[0]:
+                        last_bar_start = cc.TRAIN_CLOSE_MS - cc.BAR_MS
+                        ot_nov = ot_nov[~((ot_nov > last_bar_start) & (ot_nov < cc.TRAIN_CLOSE_MS))]
+                    um_px_nov = np.where(ot_nov < cc.TRAIN_CLOSE_MS, 100.0 + 0.2 * i, post_price)
+                    sp_px_nov = np.where(ot_nov < cc.TRAIN_CLOSE_MS, 100.0, post_price)
+                    _write_klines(sym_dir / "um_klines_1m" / sym / "2023-11.parquet", ot_nov, um_px_nov, 0.5)
+                    _write_klines(sym_dir / "spot_klines_1m" / sym / "2023-11.parquet", ot_nov, sp_px_nov, 0.5 + 0.02 * i)
+                    pq.write_table(
+                        pa.table({"open_time": pa.array(ot_nov, type=pa.int64()), "close": pa.array(um_px_nov)}),
+                        sym_dir / "um_markPriceKlines_1m" / sym / "2023-11.parquet",
+                    )
+
+                    # 8h funding events across 2023-10 and 2023-11 (+1 post-cutoff row in 2023-11)
+                    f_all = np.arange(
+                        ((start_ms + 8 * 3_600_000 - 1) // (8 * 3_600_000)) * (8 * 3_600_000),
+                        cc.TRAIN_CLOSE_MS + 1,
+                        8 * 3_600_000,
+                        dtype=np.int64,
+                    )
+                    f_oct = f_all[f_all < oct_end_ms]
+                    f_nov_pre = f_all[f_all >= oct_end_ms]
+                    f_nov = np.concatenate([f_nov_pre, np.array([cc.TRAIN_CLOSE_MS + 8 * 3_600_000], dtype=np.int64)])
+                    r_nov = np.array([0.0001] * len(f_nov_pre) + [post_rate], dtype=np.float64)
+                    pq.write_table(pa.table({
+                        "calc_time": pa.array(f_oct, type=pa.int64()),
+                        "last_funding_rate": pa.array([0.0001] * len(f_oct), type=pa.float64()),
+                        "funding_interval_hours": pa.array([8] * len(f_oct), type=pa.int64()),
+                    }), sym_dir / "um_fundingRate" / sym / "2023-10.parquet")
+                    pq.write_table(pa.table({
+                        "calc_time": pa.array(f_nov, type=pa.int64()),
+                        "last_funding_rate": pa.array(r_nov, type=pa.float64()),
+                        "funding_interval_hours": pa.array([8] * len(f_nov), type=pa.int64()),
+                    }), sym_dir / "um_fundingRate" / sym / "2023-11.parquet")
 
             with mock.patch.object(cc, "require_trading_data_dir", return_value=tmp_dir), \
                  mock.patch.object(cc, "require_within_trading_data", side_effect=lambda p: Path(p)):
                 _write_fixture(100.0, 0.0003, False)
-                d1 = cc.load_train_data(["BTCUSDT"], max_workers=1)
+                d1 = cc.load_train_data(syms, max_workers=1)
                 _write_fixture(999.0, 0.5, False)
-                d2 = cc.load_train_data(["BTCUSDT"], max_workers=1)
-                # Raw file hash MUST change while parsed TRAIN bars & funding stay bit-identical!
+                d2 = cc.load_train_data(syms, max_workers=1)
+                # 1) Raw file fingerprint MUST change when post-cutoff rows are mutated
                 self.assertNotEqual(d1.input_fingerprint_sha256, d2.input_fingerprint_sha256)
-                p1, p2 = d1.panels["BTCUSDT"], d2.panels["BTCUSDT"]
-                np.testing.assert_array_equal(p1.um_exec_open, p2.um_exec_open)
-                np.testing.assert_array_equal(p1.um_complete, p2.um_complete)
-                self.assertEqual(p1.funding_events, p2.funding_events)
-                # Intrabar m=1..239 deletion keeps m=0 exec_open invariant!
+                # 2) ALL aggregated TRAIN bars, volumes, basis, and funding events MUST be bit-identical
+                for sym in syms:
+                    p1, p2 = d1.panels[sym], d2.panels[sym]
+                    np.testing.assert_array_equal(p1.um_exec_open, p2.um_exec_open)
+                    np.testing.assert_array_equal(p1.spot_exec_open, p2.spot_exec_open)
+                    np.testing.assert_array_equal(p1.um_complete, p2.um_complete)
+                    np.testing.assert_array_equal(p1.spot_complete, p2.spot_complete)
+                    np.testing.assert_array_equal(p1.um_close, p2.um_close)
+                    np.testing.assert_array_equal(p1.um_qv, p2.um_qv)
+                    np.testing.assert_array_equal(p1.um_tbq, p2.um_tbq)
+                    np.testing.assert_array_equal(p1.spot_qv, p2.spot_qv)
+                    np.testing.assert_array_equal(p1.spot_tbq, p2.spot_tbq)
+                    np.testing.assert_array_equal(p1.basis_4h, p2.basis_4h)
+                    self.assertEqual(p1.funding_events, p2.funding_events)
+                # 3) BOTH families' signals MUST be bit-identical
+                sf_sig1, sf_sig2 = sf.build_spotflow_signals(d1, 6), sf.build_spotflow_signals(d2, 6)
+                bs_sig1, bs_sig2 = bs.build_basis_signals(d1, 6), bs.build_basis_signals(d2, 6)
+                for sym in syms:
+                    np.testing.assert_array_equal(sf_sig1[sym], sf_sig2[sym])
+                    np.testing.assert_array_equal(bs_sig1[sym], bs_sig2[sym])
+                # 4) End-to-end fills & performance metrics for BOTH families MUST be identical (non-vacuous >=1 cycle)
+                sf_res1 = sf.run_family(d1, run_nulls_on_x3_pass=False)
+                sf_res2 = sf.run_family(d2, run_nulls_on_x3_pass=False)
+                bs_res1 = bs.run_family(d1, run_nulls_on_x3_pass=False)
+                bs_res2 = bs.run_family(d2, run_nulls_on_x3_pass=False)
+                self.assertGreaterEqual(sf_res1["rows"][0]["base"]["adverse_only"]["n_completed_cycles"], 1)
+                self.assertGreaterEqual(bs_res1["rows"][0]["base"]["adverse_only"]["n_completed_cycles"], 1)
+                self.assertEqual(sf_res1["rows"], sf_res2["rows"])
+                self.assertEqual(sf_res1["discard"], sf_res2["discard"])
+                self.assertEqual(bs_res1["rows"], bs_res2["rows"])
+                self.assertEqual(bs_res1["discard"], bs_res2["discard"])
+                # 5) Intrabar m=1..239 deletion keeps m=0 exec_open invariant while turning um_complete False!
                 _write_fixture(100.0, 0.0003, True)
-                d3 = cc.load_train_data(["BTCUSDT"], max_workers=1)
-                slot2 = (base_slot + cc.BAR_MS - cc.GRID_START_MS) // cc.BAR_MS
-                self.assertEqual(d1.panels["BTCUSDT"].um_exec_open[slot2], d3.panels["BTCUSDT"].um_exec_open[slot2])
-                self.assertFalse(bool(d3.panels["BTCUSDT"].um_complete[slot2]))
+                d3 = cc.load_train_data(syms[:1], max_workers=1)
+                last_slot = cc.N_BARS - 1
+                self.assertEqual(d1.panels[syms[0]].um_exec_open[last_slot], d3.panels[syms[0]].um_exec_open[last_slot])
+                self.assertFalse(bool(d3.panels[syms[0]].um_complete[last_slot]))
         finally:
             if tmp_dir.exists():
                 shutil.rmtree(tmp_dir)

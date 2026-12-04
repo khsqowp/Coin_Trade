@@ -214,20 +214,61 @@ class TestCrBasisXsV1(unittest.TestCase):
             if tmp_dir.exists():
                 shutil.rmtree(tmp_dir)
 
-    def test_cross_family_correlation_zero_variance_undetermined(self) -> None:
-        dummy_zero = {
-            "selected_candidate": None,
-            "rows": [{
-                "setting": [12, 24], "interior": True, "x5_fail": False,
-                "base": {
-                    "adverse_only": {"cum_net": 0.0, "daily_pnl": [0.0] * cc.N_DAYS},
-                    "signed_strict": {"cum_net": 0.0, "daily_pnl": [0.0] * cc.N_DAYS},
-                },
-            }],
-        }
-        c = ce.cross_family_correlation(dummy_zero, dummy_zero)
-        self.assertIsNone(c["adverse_only"])
-        self.assertFalse(c["independent_lt_0_5"])
+    def test_cross_family_correlation_and_lane_b_candidate_aggregation(self) -> None:
+        def _fake_res(
+            family: str, *, selected: list[int] | None, discard: str | None,
+            cum_adv: float, cum_sig: float, daily_adv: list[float], daily_sig: list[float],
+        ) -> dict[str, object]:
+            return {
+                "family": family,
+                "discard": discard,
+                "selected_candidate": selected,
+                "rows": [{
+                    "trial_id": f"{family}-05",
+                    "setting": [12, 24], "interior": True, "x5_fail": False,
+                    "base": {
+                        "adverse_only": {"cum_net": cum_adv, "daily_pnl": daily_adv},
+                        "signed_strict": {"cum_net": cum_sig, "daily_pnl": daily_sig},
+                    },
+                }],
+            }
+
+        # 1) Zero-variance -> undetermined -> independent_lt_0_5=False; 0 candidates -> count=0
+        z = [0.0] * cc.N_DAYS
+        r0_sf = _fake_res("CR-SPOTFLOW-XS-V1", selected=None, discard="X2", cum_adv=0.0, cum_sig=0.0, daily_adv=z, daily_sig=z)
+        r0_bs = _fake_res("CR-BASIS-XS-V1", selected=None, discard="X2", cum_adv=0.0, cum_sig=0.0, daily_adv=z, daily_sig=z)
+        agg0 = ce.aggregate_lane_b_candidates(r0_sf, r0_bs)
+        self.assertIsNone(agg0["correlation"]["adverse_only"])
+        self.assertEqual(agg0["correlation"]["status_adv"], "undetermined")
+        self.assertFalse(agg0["correlation"]["independent_lt_0_5"])
+        self.assertEqual(agg0["independent_candidate_count"], 0)
+        self.assertEqual(agg0["cluster_mode"], "none")
+
+        # 2) Single family passes -> count=1, single_family
+        rng = np.random.default_rng(42)
+        d1 = rng.standard_normal(cc.N_DAYS).tolist()
+        d2 = rng.standard_normal(cc.N_DAYS).tolist()  # near-zero corr with d1
+        r1_sf = _fake_res("CR-SPOTFLOW-XS-V1", selected=[12, 24], discard=None, cum_adv=0.40, cum_sig=0.35, daily_adv=d1, daily_sig=d1)
+        agg1 = ce.aggregate_lane_b_candidates(r1_sf, r0_bs)
+        self.assertEqual(agg1["independent_candidate_count"], 1)
+        self.assertEqual(agg1["cluster_mode"], "single_family")
+        self.assertEqual(agg1["representatives"][0]["family"], "CR-SPOTFLOW-XS-V1")
+
+        # 3) Both pass with corr_adv < 0.5 AND corr_sig < 0.5 -> independent_2 (count=2)
+        r2_bs = _fake_res("CR-BASIS-XS-V1", selected=[12, 24], discard=None, cum_adv=0.50, cum_sig=0.45, daily_adv=d2, daily_sig=d2)
+        agg2 = ce.aggregate_lane_b_candidates(r1_sf, r2_bs)
+        self.assertTrue(agg2["correlation"]["independent_lt_0_5"])
+        self.assertEqual(agg2["independent_candidate_count"], 2)
+        self.assertEqual(agg2["cluster_mode"], "independent_2")
+
+        # 4) Both pass with corr >= 0.5 -> correlated_cluster_1 selecting higher min(cum_net_adv, cum_net_sig)
+        r_corr_bs = _fake_res("CR-BASIS-XS-V1", selected=[12, 24], discard=None, cum_adv=0.60, cum_sig=0.55, daily_adv=d1, daily_sig=d1)
+        agg_c = ce.aggregate_lane_b_candidates(r1_sf, r_corr_bs)
+        self.assertFalse(agg_c["correlation"]["independent_lt_0_5"])
+        self.assertEqual(agg_c["independent_candidate_count"], 1)
+        self.assertEqual(agg_c["cluster_mode"], "correlated_cluster_1")
+        self.assertEqual(agg_c["representatives"][0]["family"], "CR-BASIS-XS-V1")
+        self.assertAlmostEqual(agg_c["representatives"][0]["min_cum_net"], 0.55)
 
 
 if __name__ == "__main__":
