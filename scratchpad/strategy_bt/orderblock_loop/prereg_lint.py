@@ -165,11 +165,34 @@ def cross_checks(document, contract):
     return errors
 
 
+PLAN_F_STAGE1 = {
+    "profile": "plan_f_stage1", "cutoff_ms": 1699286400000,
+    "symbols": ["BTCUSDT", "ETHUSDT"], "donchian": [63, 70, 77],
+    "sma": [180, 200, 220], "btc_sma": 200,
+    "dual_k": [0.45, 0.5, 0.55], "dual_window": [3, 4, 5],
+    "settings": 18, "entry_bp": 6, "exit_bp": 6, "cost_multiplier": 2,
+    "delay_bars": 1, "funding": "signed", "scope": "TRAIN_ONLY_NOT_G",
+}
+
+
+def lint_plan_f(document, contract):
+    errors = [
+        f"PLAN_F.{key}: expected {expected!r}"
+        for key, expected in PLAN_F_STAGE1.items()
+        if json.dumps(contract.get(key)) != json.dumps(expected)
+    ]
+    if contract.keys() - PLAN_F_STAGE1.keys():
+        errors.append("PLAN_F: unrecognized contract fields")
+    return errors + prose_checks(document, legacy=False)
+
+
 def lint(document):
     try:
         contract = read_contract(document)
     except ValueError as exc:
         return [f"SCHEMA: {exc}", *prose_checks(document, legacy=True)]
+    if isinstance(contract, dict) and contract.get("profile") == "plan_f_stage1":
+        return lint_plan_f(document, contract)
     errors = validate_contract(contract) + prose_checks(document, legacy=False)
     if isinstance(contract, dict):
         errors.extend(cross_checks(document, contract))
@@ -185,9 +208,19 @@ def main():
         require_trading_data_dir(os.environ.get("TRADING_DATA_DIR"))
         for draft in args.drafts:
             path = require_within_repository(draft.absolute())
-            if not re.fullmatch(r"PREREG_US_[A-Z0-9_]+\.md", path.name):
-                raise ValueError("expected a US preregistration Markdown file")
-            errors = lint(path.read_text(encoding="utf-8"))
+            if path.name == "PREREG_F_STAGE1_20261205.md":
+                document = path.read_text(encoding="utf-8")
+                try:
+                    contract = read_contract(document)
+                except ValueError as exc:
+                    errors = [f"SCHEMA: {exc}"]
+                else:
+                    errors = (lint_plan_f(document, contract) if isinstance(contract, dict)
+                              else ["SCHEMA: expected an object"])
+            elif re.fullmatch(r"PREREG_US_[A-Z0-9_]+\.md", path.name):
+                errors = lint(path.read_text(encoding="utf-8"))
+            else:
+                raise ValueError("expected a supported preregistration Markdown file")
             print(f"{path.name}: {'FAIL' if errors else 'PASS'}")
             for error in errors:
                 print(f"  {error}")
