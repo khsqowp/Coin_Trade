@@ -175,6 +175,15 @@ PLAN_F_STAGE1 = {
 }
 
 
+PLAN_I_NEWI35 = {
+    "profile": "plan_i_newi35", "cutoff": "2018-10-26",
+    "symbols": ["DIA", "EEM", "EFA", "GLD", "IEF", "IWM", "LQD", "MDY", "QQQ", "SPY", "TLT"],
+    "bands": [0.05, 0.1, 0.15], "intervals": [10, 13, 17, 20],
+    "settings": 12, "entry_bp": 6, "exit_bp": 6, "cost_multiplier": 2,
+    "delay_bars": 1, "scope": "TRAIN_ONLY_NOT_G",
+}
+
+
 def lint_plan_f(document, contract):
     errors = [
         f"PLAN_F.{key}: expected {expected!r}"
@@ -193,6 +202,10 @@ def lint(document):
         return [f"SCHEMA: {exc}", *prose_checks(document, legacy=True)]
     if isinstance(contract, dict) and contract.get("profile") == "plan_f_stage1":
         return lint_plan_f(document, contract)
+    if isinstance(contract, dict) and contract.get("profile") == "plan_i_newi35":
+        if json.dumps(contract, sort_keys=True) != json.dumps(PLAN_I_NEWI35, sort_keys=True):
+            return ["PLAN_I_NEWI35: contract mismatch"]
+        return prose_checks(document, legacy=False)
     errors = validate_contract(contract) + prose_checks(document, legacy=False)
     if isinstance(contract, dict):
         errors.extend(cross_checks(document, contract))
