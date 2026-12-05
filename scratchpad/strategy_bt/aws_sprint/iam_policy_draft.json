@@ -1,0 +1,129 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "SprintBucketInSeoul",
+      "Effect": "Allow",
+      "Action": ["s3:CreateBucket", "s3:PutBucketOwnershipControls"],
+      "Resource": "arn:aws:s3:::coin-trade-sprint-<ACCOUNT_ID>-<SUFFIX>",
+      "Condition": {"StringEquals": {"s3:LocationConstraint": "ap-northeast-2"}}
+    },
+    {
+      "Sid": "SprintBucketControls",
+      "Effect": "Allow",
+      "Action": ["s3:GetBucketTagging", "s3:PutBucketTagging", "s3:PutBucketPublicAccessBlock", "s3:ListBucket"],
+      "Resource": "arn:aws:s3:::coin-trade-sprint-<ACCOUNT_ID>-<SUFFIX>"
+    },
+    {
+      "Sid": "SprintObjectIO",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:PutObject"],
+      "Resource": [
+        "arn:aws:s3:::coin-trade-sprint-<ACCOUNT_ID>-<SUFFIX>/raw/*",
+        "arn:aws:s3:::coin-trade-sprint-<ACCOUNT_ID>-<SUFFIX>/manifests/*",
+        "arn:aws:s3:::coin-trade-sprint-<ACCOUNT_ID>-<SUFFIX>/results/*"
+      ]
+    },
+    {
+      "Sid": "ReadOnlyInventory",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:DescribeInstances", "ec2:DescribeSpotInstanceRequests",
+        "ec2:DescribeImages", "ec2:DescribeSecurityGroups", "ec2:DescribeSubnets",
+        "ec2:DescribeVolumes", "ec2:DescribeSnapshots", "ec2:DescribeAddresses",
+        "ec2:DescribeNatGateways", "elasticloadbalancing:DescribeLoadBalancers",
+        "rds:DescribeDBInstances", "rds:DescribeDBClusters"
+      ],
+      "Resource": "*",
+      "Condition": {"StringEquals": {"aws:RequestedRegion": "ap-northeast-2"}}
+    },
+    {
+      "Sid": "ListBucketsForAudit",
+      "Effect": "Allow",
+      "Action": "s3:ListAllMyBuckets",
+      "Resource": "*"
+    },
+    {
+      "Sid": "UseApprovedLaunchInputs",
+      "Effect": "Allow",
+      "Action": "ec2:RunInstances",
+      "Resource": [
+        "arn:aws:ec2:ap-northeast-2::image/<AMI_ID>",
+        "arn:aws:ec2:ap-northeast-2:<ACCOUNT_ID>:subnet/<SUBNET_ID>",
+        "arn:aws:ec2:ap-northeast-2:<ACCOUNT_ID>:security-group/<SECURITY_GROUP_ID>",
+        "arn:aws:ec2:ap-northeast-2:<ACCOUNT_ID>:network-interface/*"
+      ]
+    },
+    {
+      "Sid": "TaggedSpotInstancesOnly",
+      "Effect": "Allow",
+      "Action": "ec2:RunInstances",
+      "Resource": "arn:aws:ec2:ap-northeast-2:<ACCOUNT_ID>:instance/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:RequestTag/project": "sprint",
+          "ec2:InstanceType": "c6i.large",
+          "ec2:InstanceMarketType": "spot",
+          "ec2:MetadataHttpTokens": "required"
+        },
+        "Null": {"aws:RequestTag/sprint-run": "false"}
+      }
+    },
+    {
+      "Sid": "TaggedSmallEncryptedVolumeOnly",
+      "Effect": "Allow",
+      "Action": "ec2:RunInstances",
+      "Resource": "arn:aws:ec2:ap-northeast-2:<ACCOUNT_ID>:volume/*",
+      "Condition": {
+        "StringEquals": {"aws:RequestTag/project": "sprint", "ec2:VolumeType": "gp3"},
+        "Bool": {"ec2:Encrypted": "true"},
+        "NumericLessThanEquals": {"ec2:VolumeSize": "12"}
+      }
+    },
+    {
+      "Sid": "TaggedSpotRequestOnly",
+      "Effect": "Allow",
+      "Action": "ec2:RunInstances",
+      "Resource": "arn:aws:ec2:ap-northeast-2:<ACCOUNT_ID>:spot-instances-request/*",
+      "Condition": {"StringEquals": {"aws:RequestTag/project": "sprint"}}
+    },
+    {
+      "Sid": "TagOnlyAtLaunch",
+      "Effect": "Allow",
+      "Action": "ec2:CreateTags",
+      "Resource": [
+        "arn:aws:ec2:ap-northeast-2:<ACCOUNT_ID>:instance/*",
+        "arn:aws:ec2:ap-northeast-2:<ACCOUNT_ID>:volume/*",
+        "arn:aws:ec2:ap-northeast-2:<ACCOUNT_ID>:spot-instances-request/*"
+      ],
+      "Condition": {
+        "StringEquals": {"ec2:CreateAction": "RunInstances", "aws:RequestTag/project": "sprint"},
+        "ForAllValues:StringEquals": {"aws:TagKeys": ["project", "sprint-run"]},
+        "Null": {"aws:RequestTag/sprint-run": "false"}
+      }
+    },
+    {
+      "Sid": "TerminateAndVerifyTaggedInstances",
+      "Effect": "Allow",
+      "Action": ["ec2:TerminateInstances", "ec2:GetConsoleOutput"],
+      "Resource": "arn:aws:ec2:ap-northeast-2:<ACCOUNT_ID>:instance/*",
+      "Condition": {"StringEquals": {"aws:ResourceTag/project": "sprint"}}
+    },
+    {
+      "Sid": "CancelTaggedSpotRequests",
+      "Effect": "Allow",
+      "Action": "ec2:CancelSpotInstanceRequests",
+      "Resource": "arn:aws:ec2:ap-northeast-2:<ACCOUNT_ID>:spot-instances-request/*",
+      "Condition": {"StringEquals": {"aws:ResourceTag/project": "sprint"}}
+    },
+    {
+      "Sid": "BlockCostlyInfrastructure",
+      "Effect": "Deny",
+      "Action": [
+        "ec2:CreateNatGateway", "ec2:AllocateAddress", "ec2:AssociateAddress",
+        "elasticloadbalancing:CreateLoadBalancer", "rds:CreateDB*"
+      ],
+      "Resource": "*"
+    }
+  ]
+}
