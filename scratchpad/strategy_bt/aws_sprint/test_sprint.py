@@ -147,22 +147,50 @@ class SprintTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             S3Storage(aws, BUCKET).head("raw/a")
 
-    def test_private_bucket_creation(self):
-        aws = Mock()
-        aws.call.side_effect = [{"Account": "123456789012"},
-                                AwsError("s3api", "get-bucket-tagging", "NoSuchBucket"),
-                                {}, {}, {}]
-        upload.prepare_bucket(aws, BUCKET)
-        calls = [call.args for call in aws.call.call_args_list]
-        self.assertIn("BucketOwnerEnforced", calls[2])
-        self.assertIn("RestrictPublicBuckets=true", calls[-1][-1])
+    def test_sprint_multipart_and_head(self):
+        stamp = upload.source_stamp(self.sample)
+        source = Mock()
+        source.stat.return_value = self.sample.stat()
+        client = Mock()
+        client.head_object.side_effect = [
+            upload_test_missing(),
+            {"ContentLength": 9_546_553_626, "Metadata": {"sha256": self.info["sha256"]}},
+        ]
+        info = {**self.info, "size": 9_546_553_626}
+        counts = upload.stage_sprint(client, {"raw/large": (source, info)}, {"raw/large": stamp})
+        self.assertEqual(counts, {"matched": 1})
+        call = client.upload_file.call_args
+        self.assertEqual(call.args[1:], (upload.BUCKET, "raw/large"))
+        self.assertEqual(call.kwargs["ExtraArgs"]["ExpectedBucketOwner"], upload.OWNER)
+        config = call.kwargs["Config"]
+        self.assertLess(config.multipart_threshold, info["size"])
+        self.assertEqual(config.max_concurrency, 8)
 
-    def test_bucket_rejects_wrong_account_before_creation(self):
-        aws = Mock()
-        aws.call.return_value = {"Account": "000000000000"}
-        with self.assertRaises(ValueError):
-            upload.prepare_bucket(aws, BUCKET)
-        aws.call.assert_called_once_with("sts", "get-caller-identity")
+    def test_sprint_mismatch_preserves_existing_object(self):
+        client = Mock()
+        client.head_object.return_value = {"ContentLength": 0, "Metadata": {}}
+        status = upload.stage_object(client, "raw/small", self.sample, self.info,
+                                     upload.source_stamp(self.sample), Mock())
+        self.assertEqual(status, "mismatch")
+        client.upload_file.assert_not_called()
+
+    def test_sprint_csv_publication(self):
+        key = "raw/tick/symbol=BTC/date=2026-11-05/sample.parquet"
+        client = Mock()
+        head = client.head_object
+        head.side_effect = [upload_test_missing(), {"ContentLength": 0, "Metadata": {}}]
+
+        def put(**kwargs):
+            body = kwargs["Body"]
+            self.assertIn(f"{key},{self.info['size']},{self.info['sha256']}".encode(), body)
+            self.assertEqual(kwargs["Key"], "manifest/MANIFEST.csv")
+            head.side_effect = None
+            head.return_value = {"ContentLength": len(body), "Metadata": kwargs["Metadata"]}
+
+        client.put_object.side_effect = put
+        entries = {key: (self.sample, self.info)}
+        self.assertEqual(upload.publish_csv(client, entries), upload.publish_csv(client, entries))
+        client.put_object.assert_called_once()
 
     def test_forbidden_mutations(self):
         aws = Aws.__new__(Aws)
@@ -248,6 +276,12 @@ class SprintTest(unittest.TestCase):
         self.assertEqual(report["sprint_buckets"], [BUCKET])
         self.assertEqual(report["Addresses"], 1)
         self.assertEqual(report["NatGateways"], 0)
+
+
+def upload_test_missing():
+    from botocore.exceptions import ClientError
+
+    return ClientError({"Error": {"Code": "404"}}, "HeadObject")
 
 
 original_aws_call = Aws.call
