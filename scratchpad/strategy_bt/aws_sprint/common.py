@@ -16,6 +16,7 @@ from research_paths import (require_trading_data_dir, require_within_repository,
                             require_within_trading_data)
 
 REGION = "ap-northeast-2"
+STAGED_BUCKET = "coin-sprint-302263081555-apne2"
 BUCKET_PATTERN = r"coin-trade-sprint-[0-9]{12}-[a-z0-9]{8}"
 RUN_PATTERN = r"[a-z0-9][a-z0-9-]{7,39}"
 ACTIONS = {

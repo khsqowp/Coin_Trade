@@ -12,9 +12,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 import audit
-from common import Aws, AwsError, spend, workspace
+from common import Aws, AwsError, ROOT, STAGED_BUCKET, spend, workspace
 import launch
-from runner import main as runner_main, run
+from runner import SMOKE_LIMIT, STAGED_MANIFEST, main as runner_main, run
 from storage import LocalStorage, S3Storage, checksum64, fingerprint, publish
 from teardown import cleanup, main as teardown_main
 import upload
@@ -146,6 +146,127 @@ class SprintTest(unittest.TestCase):
                                  "Metadata": {"sha256": self.info["sha256"]}}
         with self.assertRaises(ValueError):
             S3Storage(aws, BUCKET).head("raw/a")
+
+    def test_staged_bucket_smoke_checks_pinned_bytes_before_publishing(self):
+        key = "raw/synthetic"
+        receipt = "results/smoke/receipt.json"
+        for payload in (launch.FIXTURE, b"corrupt"):
+            with self.subTest(payload=payload):
+                aws = Mock()
+                objects = {}
+
+                def call(_service, action, *_options):
+                    _, bucket, _, owner, _, object_name, *options = _options
+                    self.assertEqual((bucket, owner), (STAGED_BUCKET, upload.OWNER))
+                    if action == "head-object" and object_name == key:
+                        return {"ContentLength": self.info["size"], "ChecksumCRC32": "test",
+                                "Metadata": {"sha256": self.info["sha256"]}}
+                    if action == "get-object":
+                        self.assertEqual(object_name, key)
+                        Path(options[-1]).write_bytes(payload)
+                        return {}
+                    self.assertEqual(object_name, receipt)
+                    if action == "put-object":
+                        self.assertEqual(options[2:4], ["--if-none-match", "*"])
+                        objects[object_name] = fingerprint(options[1])
+                        return {}
+                    if object_name not in objects:
+                        raise AwsError("s3api", "head-object", "404")
+                    info = objects[object_name]
+                    return {"ContentLength": info["size"], "ChecksumSHA256": checksum64(info),
+                            "Metadata": {"sha256": info["sha256"]}}
+
+                aws.call.side_effect = call
+                storage = S3Storage(aws, STAGED_BUCKET)
+                if payload == launch.FIXTURE:
+                    run(storage, key, receipt, expected=self.info)
+                    self.assertIn(receipt, objects)
+                else:
+                    with self.assertRaisesRegex(ValueError, "checksum"):
+                        run(storage, key, receipt, expected=self.info)
+                    self.assertFalse(objects)
+
+    def test_only_pinned_manifest_can_exceed_regular_smoke_limit(self):
+        large = self.root / "synthetic-manifest"
+        large.write_bytes(b"x" * (SMOKE_LIMIT + 1))
+        storage = LocalStorage(self.root / "store")
+        expected = fingerprint(large)
+        for key in (STAGED_MANIFEST, "raw/large"):
+            storage.put(key, large, expected)
+        with self.assertRaisesRegex(ValueError, "pinned"):
+            run(storage, STAGED_MANIFEST, "results/smoke")
+        with self.assertRaisesRegex(ValueError, "size limit"):
+            run(storage, "raw/large", "results/smoke", expected=expected)
+        run(storage, STAGED_MANIFEST, "results/smoke", expected=expected)
+        self.assertIsNotNone(storage.head("results/smoke"))
+
+    def test_staged_bucket_rejects_unpinned_or_mismatched_raw_head(self):
+        aws = Mock()
+        aws.call.return_value = {"ContentLength": self.info["size"], "ChecksumCRC32": "test",
+                                 "Metadata": {"sha256": self.info["sha256"]}}
+        storage = S3Storage(aws, STAGED_BUCKET)
+        with self.assertRaisesRegex(ValueError, "service checksum"):
+            storage.head("raw/synthetic")
+        with self.assertRaisesRegex(ValueError, "pinned"):
+            storage.head("raw/synthetic", expected={**self.info, "sha256": "0" * 64})
+
+    def test_conditional_claim_distinguishes_winner_conflict_and_unknown(self):
+        key = "claims/synthetic/job.json"
+        aws = Mock()
+        aws.call.side_effect = [{}, AwsError("s3api", "put-object", "412"),
+                                AwsError("s3api", "put-object", "409")]
+        storage = S3Storage(aws, STAGED_BUCKET)
+        self.assertTrue(storage.put(key, self.sample, self.info))
+        self.assertFalse(storage.put(key, self.sample, self.info))
+        with self.assertRaisesRegex(AwsError, "409"):
+            storage.put(key, self.sample, self.info)
+        for attempt in aws.call.call_args_list:
+            self.assertIn(key, attempt.args)
+            self.assertEqual(attempt.args[attempt.args.index("--if-none-match") + 1], "*")
+        local = LocalStorage(self.root / "claims-store")
+        self.assertTrue(local.put(key, self.sample, self.info))
+        self.assertFalse(local.put(key, self.sample, self.info))
+
+    def test_checkpoint_bytes_are_immutable_but_runner_has_no_resume_entry_point(self):
+        storage = LocalStorage(self.root / "store")
+        key = "checkpoints/synthetic/job/g1/chunk-001"
+        publish(storage, key, self.sample, self.info)
+        publish(storage, key, self.sample, self.info)
+        restored = self.root / "restored"
+        storage.get(key, restored)
+        self.assertEqual(fingerprint(restored), self.info)
+        with patch("sys.argv", ["runner", "--local-store", str(storage.root),
+                                "--input", "raw/synthetic", "--result", "results/smoke",
+                                "--resume", key]), patch("sys.stderr", new=io.StringIO()):
+            with self.assertRaises(SystemExit) as error:
+                runner_main()
+            self.assertEqual(error.exception.code, 2)
+
+    def test_lane_samples_are_drafts_and_runner_rejects_batch_submission(self):
+        cases = (("jobs_F_COMBO_SENSITIVITY_20261205.sample.jsonl", 4, list, 0),
+                 ("jobs_G_NEW_FAMILIES_20261205.sample.jsonl", 30, dict, 48))
+        for name, count, slice_type, contribution in cases:
+            with self.subTest(name=name):
+                path = workspace(ROOT / name)
+                jobs = [json.loads(line) for line in path.read_text().splitlines()]
+                self.assertEqual(len(jobs), count)
+                self.assertEqual(sum(job.get("denominator_contribution", 0) for job in jobs),
+                                 contribution)
+                seen = set()
+                for job in jobs:
+                    self.assertIs(job["draft"], True)
+                    self.assertIsInstance(job["param_slice"], slice_type)
+                    self.assertTrue(set(job["depends_on"]) <= seen)
+                    self.assertNotIn(job["job_id"], seen)
+                    seen.add(job["job_id"])
+                with patch("sys.argv", ["runner", "--jobs", str(path), "--bucket", STAGED_BUCKET,
+                                        "--input", "raw/synthetic", "--result", "results/smoke",
+                                        "--yes-spend", "--max-cost-usd", "1"]), \
+                        patch("sys.stderr", new=io.StringIO()), patch("runner.Aws") as aws:
+                    with self.assertRaises(SystemExit) as error:
+                        runner_main()
+                    self.assertEqual(error.exception.code, 2)
+                    aws.assert_not_called()
 
     def test_sprint_multipart_and_head(self):
         stamp = upload.source_stamp(self.sample)
