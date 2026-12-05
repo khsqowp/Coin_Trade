@@ -184,15 +184,46 @@ PLAN_I_NEWI35 = {
 }
 
 
-def lint_plan_f(document, contract):
+PLAN_I_CRYPTO_STAGE1 = {
+    "profile": "plan_i_crypto_stage1", "cutoff_ms": 1699286400000,
+    "last_open_ms": 1699228800000,
+    "newi04_symbols": [
+        "AAVEUSDT", "ADAUSDT", "ATOMUSDT", "AVAXUSDT", "BCHUSDT",
+        "BNBUSDT", "BTCUSDT", "CRVUSDT", "DOGEUSDT", "DOTUSDT",
+        "ETCUSDT", "ETHUSDT", "LINKUSDT", "RUNEUSDT", "UNIUSDT",
+    ],
+    "newi04_start_month": "2020-11", "newi04_lookbacks": [14, 28, 56],
+    "newi04_bands": [[2, 4], [3, 5], [4, 6]], "newi04_beta_window": 60,
+    "newi04_rebal_days": 7,
+    "newi38_symbols": [
+        "ADAUSDT", "BNBUSDT", "BTCUSDT", "ETCUSDT",
+        "ETHUSDT", "LTCUSDT", "TRXUSDT", "XRPUSDT",
+    ],
+    "newi38_start_month": "2018-07", "newi38_bar_days": [3, 5, 7],
+    "newi38_atr_mults": [2.0, 3.0, 4.0], "newi38_channel_bars": 10,
+    "newi38_atr_bars": 14, "settings": 18, "entry_bp": 6, "exit_bp": 6,
+    "cost_multiplier": 2, "delay_bars": 1, "funding_newi04": "signed",
+    "funding_newi38": "none", "scope": "TRAIN_ONLY_NOT_G",
+}
+
+
+def lint_fixed_profile(document, contract, expected_map, label):
     errors = [
-        f"PLAN_F.{key}: expected {expected!r}"
-        for key, expected in PLAN_F_STAGE1.items()
+        f"{label}.{key}: expected {expected!r}"
+        for key, expected in expected_map.items()
         if json.dumps(contract.get(key)) != json.dumps(expected)
     ]
-    if contract.keys() - PLAN_F_STAGE1.keys():
-        errors.append("PLAN_F: unrecognized contract fields")
+    if contract.keys() - expected_map.keys():
+        errors.append(f"{label}: unrecognized contract fields")
     return errors + prose_checks(document, legacy=False)
+
+
+def lint_plan_f(document, contract):
+    return lint_fixed_profile(document, contract, PLAN_F_STAGE1, "PLAN_F")
+
+
+def lint_plan_i_crypto(document, contract):
+    return lint_fixed_profile(document, contract, PLAN_I_CRYPTO_STAGE1, "PLAN_I_CRYPTO")
 
 
 def lint(document):
@@ -202,6 +233,8 @@ def lint(document):
         return [f"SCHEMA: {exc}", *prose_checks(document, legacy=True)]
     if isinstance(contract, dict) and contract.get("profile") == "plan_f_stage1":
         return lint_plan_f(document, contract)
+    if isinstance(contract, dict) and contract.get("profile") == "plan_i_crypto_stage1":
+        return lint_plan_i_crypto(document, contract)
     if isinstance(contract, dict) and contract.get("profile") in ("plan_i_newi35", "plan_i_newi35_r2"):
         expected = PLAN_I_NEWI35
         if contract["profile"] == "plan_i_newi35_r2":
@@ -224,15 +257,19 @@ def main():
         require_trading_data_dir(os.environ.get("TRADING_DATA_DIR"))
         for draft in args.drafts:
             path = require_within_repository(draft.absolute())
-            if path.name == "PREREG_F_STAGE1_20261205.md":
+            if path.name in ("PREREG_F_STAGE1_20261205.md", "PREREG_I_CRYPTO_STAGE1_20261205.md"):
                 document = path.read_text(encoding="utf-8")
                 try:
                     contract = read_contract(document)
                 except ValueError as exc:
                     errors = [f"SCHEMA: {exc}"]
                 else:
-                    errors = (lint_plan_f(document, contract) if isinstance(contract, dict)
-                              else ["SCHEMA: expected an object"])
+                    if not isinstance(contract, dict):
+                        errors = ["SCHEMA: expected an object"]
+                    elif path.name == "PREREG_F_STAGE1_20261205.md":
+                        errors = lint_plan_f(document, contract)
+                    else:
+                        errors = lint_plan_i_crypto(document, contract)
             elif re.fullmatch(r"PREREG_US_[A-Z0-9_]+\.md", path.name):
                 errors = lint(path.read_text(encoding="utf-8"))
             else:
