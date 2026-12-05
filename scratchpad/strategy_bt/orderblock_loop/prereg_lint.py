@@ -202,8 +202,11 @@ def lint(document):
         return [f"SCHEMA: {exc}", *prose_checks(document, legacy=True)]
     if isinstance(contract, dict) and contract.get("profile") == "plan_f_stage1":
         return lint_plan_f(document, contract)
-    if isinstance(contract, dict) and contract.get("profile") == "plan_i_newi35":
-        if json.dumps(contract, sort_keys=True) != json.dumps(PLAN_I_NEWI35, sort_keys=True):
+    if isinstance(contract, dict) and contract.get("profile") in ("plan_i_newi35", "plan_i_newi35_r2"):
+        expected = PLAN_I_NEWI35
+        if contract["profile"] == "plan_i_newi35_r2":
+            expected = dict(expected, profile="plan_i_newi35_r2", entry_bp=10, exit_bp=10)
+        if json.dumps(contract, sort_keys=True) != json.dumps(expected, sort_keys=True):
             return ["PLAN_I_NEWI35: contract mismatch"]
         return prose_checks(document, legacy=False)
     errors = validate_contract(contract) + prose_checks(document, legacy=False)
