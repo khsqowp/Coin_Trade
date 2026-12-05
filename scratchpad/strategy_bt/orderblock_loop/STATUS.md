@@ -389,3 +389,4 @@
 2026-12-05T13:27:59+09:00 | Coin-Trade-Orca | F stage1 TRAIN once on AWS done: 76 VALIDATION_REQUIRED (trades<60), 77 REJECT. result sha 29a790b5, N+18. Not G.
 2026-12-05T13:48:54+09:00 | CODEX 레인 L | [확인] 한 것 — H 매니페스트 14479키·발행 SHA 대조, 승인 ETF 로컬 1191630B 및 S3 매니페스트 키 0개 확인, NEWI-35/42 DATA_BLOCKED 기록 / 못 한 것 — 사전등록·동결·러너·합성·독립리뷰, TRAIN 0회·분모 +0 / 위험 — 혼합 Yahoo 원본 대체 불가, 총괄 승인 TRAIN 키와 갱신 매니페스트 필요
 2026-12-05T13:53:27+09:00 | CODEX 레인 L | [확인] NEWI-35 사전등록 독립 재검토 PASS(41408122), 동결 ea2f2531·12셀 분모 단일 예약, TRAIN 및 실행 장부 0 / NEWI-42 공식 입력 물리 분리 차단 / 위험: 조정 시가 회계·상폐 코호트 한계, codex3 미승인
+2026-12-05T13:58:10+09:00 | CODEX 레인 L | [확인] NEWI-35 R2 편도10/20bp 정정 동결 e9ac0efb·기존 분모 +12 승계(추가 +0), lint·합성 5/5·독립 사전/코드 재검토 PASS, 러너 fb2edfd1 및 AWS 인계 보고 / 못 한 것 — NEWI-42 공식 국채/CBOE 물리 TRAIN 분리본 미확인으로 DATA_BLOCKED, 실제 TRAIN·TEST·홀드아웃·AWS 호출·실행장부 0 / 위험 — S3 v2 원격 바이트 및 실제 패널 QA 미확인, TRAIN_ONLY_NOT_G·codex3 미승인
