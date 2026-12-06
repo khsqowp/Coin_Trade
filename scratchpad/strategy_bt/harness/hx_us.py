@@ -4,16 +4,18 @@ Reuses the engine of the frozen lane_t_us_etf.py (next-open fill, 10bp/20bp/1-ba
 flatness/edge/bear checks). A family is a Plugin: axes + a causal weights function.
 EXPLORATORY: every cell counts toward the denominator; results are candidate triage, not proof.
 
-  usage: hx_us.py --out new.json [--only name,name]
+  usage: hx_us.py --out new.json [--only name,name] [--module mod1,mod2]
 """
 from __future__ import annotations
-import argparse, json, os, sys
+import argparse, importlib, json, os, sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 import numpy as np, pandas as pd
 
 HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "aws_sprint"))
 import lane_t_us_etf as L  # frozen engine; imported, never edited
 
@@ -61,20 +63,39 @@ def run_plugins(plugins, panel):
     return out, qa
 
 
+def load_plugins(modules: str = "") -> list[Plugin]:
+    from plugins_us import PLUGINS as BASE_PLUGINS
+    plugins = list(BASE_PLUGINS)
+    seen = {p.name for p in plugins}
+    for mod_name in [m.strip() for m in modules.split(",") if m.strip()]:
+        mod = importlib.import_module(mod_name)
+        for p in mod.PLUGINS:
+            if p.name in seen:
+                raise ValueError(f"duplicate plugin name: {p.name}")
+            seen.add(p.name)
+            plugins.append(p)
+    return plugins
+
+
 def main(argv=None):
-    from plugins_us import PLUGINS
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--only", default="")
+    ap.add_argument("--module", default="")
     a = ap.parse_args(argv)
-    if a.out.exists():
+    out = L.data_path(a.out)
+    if out.exists():
         raise SystemExit("output exists")
-    sel = [p for p in PLUGINS if not a.only or p.name in a.only.split(",")]
+    plugins = load_plugins(a.module)
+    only = {s.strip() for s in a.only.split(",") if s.strip()}
+    sel = [p for p in plugins if not only or p.name in only]
+    if only and not sel:
+        raise SystemExit(f"no plugins matched --only: {a.only}")
     fams, qa = run_plugins(sel, load_panel())
     cells = sum(f["settings"] for f in fams.values())
-    a.out.write_text(json.dumps({"harness": "hx_us", "scope": "TRAIN_ONLY_NOT_G", "exploratory": True,
-                                 "cells_counted_in_denominator": cells, "data_quality": qa, "families": fams},
-                                allow_nan=False))
+    out.write_text(json.dumps({"harness": "hx_us", "scope": "TRAIN_ONLY_NOT_G", "exploratory": True,
+                               "cells_counted_in_denominator": cells, "data_quality": qa, "families": fams},
+                              allow_nan=False))
     print("families", len(fams), "cells", cells)
 
 
