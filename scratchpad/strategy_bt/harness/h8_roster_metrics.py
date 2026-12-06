@@ -140,9 +140,9 @@ def annual_summary(nav: pd.Series, spy: pd.Series, b6040: pd.Series) -> dict[str
 
 def circular_shift_null(
     opens: np.ndarray, closes: np.ndarray, days: np.ndarray, targets: np.ndarray,
-    fee: float, lag: int, n_runs: int, seed: int,
+    fee: float, lag: int, n_runs: int, seed: int, *, distinct: bool = False,
 ) -> dict[str, Any]:
-    """Circular-shift signal targets along rebalance schedule, preserving exposure/turnover."""
+    """Rotate target rows on fixed signal dates; realized exposure and turnover can change."""
     m = len(days)
     if m < 20:
         raise ValueError(f"too few rebalance steps for circular shift null: {m}")
@@ -152,9 +152,16 @@ def circular_shift_null(
     obs_sh = float(obs_dr.mean() / obs_dr.std(ddof=1) * math.sqrt(252.0))
     obs_net = float(obs_nav[-1] - 1.0)
 
+    if not math.isfinite(obs_sh):
+        raise ValueError("nonfinite observed Sharpe for circular null")
     rng = random.Random(seed)
     pool = list(range(1, m))
-    shifts = rng.sample(pool, n_runs) if n_runs <= len(pool) else [rng.randrange(1, m) for _ in range(n_runs)]
+    if distinct and n_runs >= len(pool):
+        shifts = pool
+    elif n_runs <= len(pool):
+        shifts = rng.sample(pool, n_runs)
+    else:
+        shifts = [rng.randrange(1, m) for _ in range(n_runs)]
 
     null_sh = np.empty(len(shifts), dtype=float)
     null_net = np.empty(len(shifts), dtype=float)
@@ -171,6 +178,9 @@ def circular_shift_null(
     return {
         "n_runs": int(len(shifts)),
         "seed": int(seed),
+        "distinct_offsets": len(set(shifts)),
+        "available_offsets": len(pool),
+        "p_resolution": 1.0 / (len(shifts) + 1),
         "obs_sharpe": obs_sh,
         "obs_net_return": obs_net,
         "null_sharpe_mean": float(null_sh.mean()),
@@ -180,9 +190,25 @@ def circular_shift_null(
     }
 
 
+def random_entry_null(opens, closes, days, targets, fee, lag, seed, n_runs=200):
+    """Keep targets in order and draw new signal dates, holding the initial entry fixed."""
+    rng = np.random.default_rng(seed)
+    start = int(days[0])
+    pool = np.arange(start + 1, len(opens) - lag - 1)
+    observed, _, _ = simulate_fast(opens, closes, days, targets, fee, lag)
+    excess = 0
+    for _ in range(n_runs):
+        sampled = np.r_[start, np.sort(rng.choice(pool, len(days) - 1, replace=False))]
+        nav, _, _ = simulate_fast(opens, closes, sampled, targets, fee, lag)
+        excess += int(nav[-1] >= observed[-1])
+    return {"n_runs": n_runs, "seed": seed, "net_return_p": (1 + excess) / (1 + n_runs)}
+
+
 def holm_bonferroni(p_map: dict[str, float]) -> dict[str, float]:
     """Step-down Holm-Bonferroni adjusted p-values across M simultaneous items."""
     m = len(p_map)
+    if any(not math.isfinite(p) or not 0 <= p <= 1 for p in p_map.values()):
+        raise ValueError("invalid raw p-value for Holm")
     ordered = sorted(p_map.items(), key=lambda kv: (kv[1], kv[0]))
     adjusted: dict[str, float] = {}
     running_max = 0.0
@@ -194,10 +220,12 @@ def holm_bonferroni(p_map: dict[str, float]) -> dict[str, float]:
 
 
 def ex_best_year_metrics(
-    nav: pd.Series, spy: pd.Series, b6040: pd.Series, ann: dict[str, Any],
+    nav: pd.Series, spy: pd.Series, b6040: pd.Series, ann: dict[str, Any], *, require_full: bool = False,
 ) -> dict[str, Any]:
     """Exclude the single calendar year with highest SPY-relative excess return and chain remaining days."""
     rel = ann["annual_vs_spy"]
+    if require_full and not ann["full_years"]:
+        raise ValueError("no complete evaluation year for concentration gate")
     candidates = ann["full_years"] or list(rel.keys())
     best_yr = max(candidates, key=lambda y: (rel[y], -y))
 

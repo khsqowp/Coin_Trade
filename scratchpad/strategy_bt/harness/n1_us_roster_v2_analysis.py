@@ -18,12 +18,13 @@ import argparse
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from hashlib import file_digest, sha256
+from io import BytesIO
 import json
+import re
 import math
 import os
 from pathlib import Path
 import sys
-import tempfile
 from typing import Any
 
 import numpy as np
@@ -36,14 +37,12 @@ for _p in (str(ORDERBLOCK), str(AWS_SPRINT), str(HERE)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from research_paths import require_trading_data_dir, require_within_trading_data  # noqa: E402
+from research_paths import require_trading_data_dir  # noqa: E402
 import h6_us_combo as H6  # noqa: E402  (import-only)
 import h8_roster_metrics as M  # noqa: E402  (import-only)
 import lane_t_us_etf as L  # noqa: E402  (frozen; import-only)
-import m1_data  # noqa: E402  (import-only)
-import m1_plugins  # noqa: E402  (import-only)
 import m2_cot_data  # noqa: E402  (import-only)
-import m2_plugins  # noqa: E402  (import-only)
+import us_roster_v2_runner as V2
 import us_roster_runner as H8  # noqa: E402  (import-only)
 
 EXPECTED_DATA_DIR = Path("/home/noroot/CODE/Coin_Trade/trading_data")
@@ -148,27 +147,10 @@ def _require_td_root() -> Path:
     return require_trading_data_dir(env_val)
 
 
-def _atomic_write_text(path: Path, text: str, allow_overwrite: bool = False) -> str:
-    safe_path = require_within_trading_data(L.data_path(path))
-    safe_path.parent.mkdir(parents=True, exist_ok=True)
-    if safe_path.exists() and not allow_overwrite:
-        raise ValueError(f"output already exists (overwrite forbidden): {safe_path}")
-    fd, tmp_name = tempfile.mkstemp(prefix=".n1_", suffix=".tmp", dir=safe_path.parent)
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        if allow_overwrite:
-            os.replace(tmp_path, safe_path)
-        else:
-            os.link(tmp_path, safe_path)
-    finally:
-        if tmp_path.exists():
-            tmp_path.unlink()
-    with safe_path.open("rb") as fh:
-        return file_digest(fh, "sha256").hexdigest()
+def _atomic_write_text(path: Path, text: str) -> str:
+    payload = text.encode("utf-8")
+    H8.write_data_file(path, payload, atomic=True, create_parents=True)
+    return sha256(payload).hexdigest()
 
 
 @dataclass
@@ -184,6 +166,28 @@ class SleeveData:
     parity_max_diff_json: float
 
 
+# Populate only after provenance review of immutable, TRAIN-only references.
+TRAIN_REFERENCE_SHA: dict[str, str] = {}
+
+
+def _train_reference(relative: str) -> bytes:
+    expected = TRAIN_REFERENCE_SHA.get(relative)
+    if expected is None:
+        raise ValueError(f"TRAIN reference lineage not approved: {relative}")
+    payload = H8.read_data_file(_require_td_root() / relative, 32 * 1024 * 1024)
+    if sha256(payload).hexdigest() != expected:
+        raise ValueError(f"TRAIN reference SHA mismatch: {relative}")
+    return payload
+
+
+def _train_json(reference: str) -> dict:
+    payload = _train_reference(reference).decode("utf-8")
+    for stamp in re.findall(r'"(\d{4}-\d{2}-\d{2})(?:T[^"]*)?"', payload):
+        if pd.Timestamp(stamp) > L.CUTOFF:
+            raise ValueError(f"post-TRAIN date in reference: {reference}")
+    return json.loads(payload)
+
+
 def regenerate_five_sleeves(adj_o: pd.DataFrame, adj_c: pd.DataFrame) -> tuple[dict[str, SleeveData], dict[str, Any]]:
     """Regenerate all 5 fixed sleeves via frozen/imported modules and verify < 1e-10 parity."""
     td = _require_td_root()
@@ -192,15 +196,14 @@ def regenerate_five_sleeves(adj_o: pd.DataFrame, adj_c: pd.DataFrame) -> tuple[d
     n = len(adj_c)
 
     sched_h8, _ = H8.build_roster_schedules(adj_c, mode="train")
-    raw_m1 = m1_data.load_external_raw()
-    feat_m1 = m1_data.build_pit_features(raw_m1, dates)
+    _, verified, fred, cot, _, provenance = V2.load_train_inputs()
+    if not verified.index.equals(dates) or not verified.equals(adj_c):
+        raise ValueError("N1 analysis requires the fixed TRAIN ETF input")
     d_m1 = np.arange(260, n - 2, 10, dtype=int)
-    t_m1 = m1_plugins.realyield_breakeven_spyonly(adj_c, adj_o, feat_m1, d_m1, 42, 0.25)
-
-    cot = m2_cot_data.get_cot_weekly("futures_only")
-    cot_qa = m2_cot_data.get_cot_qa("futures_only")
+    t_m1 = V2.targets_m123_06(fred, dates, d_m1, L.CUTOFF)
     d_m2 = m2_cot_data.friday_signal_days(dates, warmup=253, cadence_weeks=1)
-    t_m2 = m2_plugins.w_usd_bond_spyonly(adj_c, adj_o, d_m2, 78, 1.0, cot=cot)
+    t_m2 = V2.targets_m231_13(cot, dates, d_m2, L.CUTOFF)
+    cot_qa = provenance["inputs"]["cot"]
 
     raw_specs = [
         ("LOWDUR_315", sched_h8["LOWDUR_315"], "hx_nav/us_h3_lowdur.csv",
@@ -236,7 +239,9 @@ def regenerate_five_sleeves(adj_o: pd.DataFrame, adj_c: pd.DataFrame) -> tuple[d
                     raise ValueError(f"simulate_fast mismatch for {name}")
 
         # Verify CSV parity (< 1e-10)
-        ref_csv = pd.read_csv(td / csv_rel)
+        ref_csv = pd.read_csv(BytesIO(_train_reference(csv_rel)), parse_dates=["date"])
+        if not pd.DatetimeIndex(ref_csv["date"]).equals(dates[start_i:]):
+            raise ValueError(f"CSV date mismatch for {name}")
         got_arr = nav_paths["base"].to_numpy(dtype=float)
         if len(ref_csv) != len(got_arr):
             raise ValueError(f"CSV length mismatch for {name}: {len(ref_csv)} vs {len(got_arr)}")
@@ -245,7 +250,7 @@ def regenerate_five_sleeves(adj_o: pd.DataFrame, adj_c: pd.DataFrame) -> tuple[d
             raise ValueError(f"CSV NAV parity failed for {name}: {csv_diff}")
 
         # Verify source JSON parity (< 1e-10)
-        jdata = json.loads((td / json_name).read_text(encoding="utf-8"))
+        jdata = _train_json(json_name)
         ref_cell = [c for c in jdata["families"][fam_name]["cells"] if c["id"] == cell_id][0]
         json_diffs = [
             abs(sc_res_net[sc] - float(ref_cell["paths"][sc]["net_return"]))
@@ -262,7 +267,7 @@ def regenerate_five_sleeves(adj_o: pd.DataFrame, adj_c: pd.DataFrame) -> tuple[d
         )
 
     ext_prov = {
-        "m1_fred_h15": raw_m1.provenance["fred"],
+        "m1_fred_h15": provenance["inputs"]["fred"],
         "m2_cot_qa": cot_qa,
     }
     return out, ext_prov
@@ -494,7 +499,7 @@ def run_analysis(out_json: Path, save_navs: bool = True, workers: int | None = N
 
         # Verify H8 baseline exact parity against H6 JSON
         if cspec.combo_id in ("N1REF-01", "N1REF-02"):
-            h6_ref = json.loads((td / "hx_us_h6_combo_20261206.json").read_text(encoding="utf-8"))
+            h6_ref = _train_json("hx_us_h6_combo_20261206.json")
             h6_id = "H6C-03" if cspec.combo_id == "N1REF-01" else "H6C-04"
             ref_net = float(h6_ref["combos"][h6_id]["periods"]["base"]["full_combo"]["net_return"])
             got_net = float(sc_navs["base"].iloc[-1] / sc_navs["base"].iloc[0] - 1.0)
@@ -544,7 +549,7 @@ def run_analysis(out_json: Path, save_navs: bool = True, workers: int | None = N
                 "nav_delay_1bar": sc_navs["delay_1bar"].to_numpy(dtype=float),
             })
             csv_path = nav_dir / f"us_n1_{cspec.slug}.csv"
-            csv_sha = _atomic_write_text(csv_path, csv_df.to_csv(index=False), allow_overwrite=False)
+            csv_sha = _atomic_write_text(csv_path, csv_df.to_csv(index=False))
             nav_meta = {"path": str(csv_path), "rows": int(len(csv_df)), "sha256_12": csv_sha[:12]}
 
         combo_reports[cspec.combo_id] = {
@@ -647,7 +652,7 @@ def run_analysis(out_json: Path, save_navs: bool = True, workers: int | None = N
         "sleeves": sleeve_reports,
         "combos": combo_reports,
     }
-    json_sha = _atomic_write_text(out_json, json.dumps(payload, indent=2, allow_nan=False) + "\n", allow_overwrite=False)
+    json_sha = _atomic_write_text(out_json, json.dumps(payload, indent=2, allow_nan=False) + "\n")
     payload["output_json_sha256"] = json_sha
     return payload
 

@@ -28,14 +28,12 @@ import os
 from pathlib import Path
 import re
 import sys
-import tempfile
+import stat
+from contextlib import contextmanager
 from typing import Any
 
-import exchange_calendars as xcals
 import numpy as np
 import pandas as pd
-import pyarrow as pa
-import pyarrow.parquet as pq
 
 HERE = Path(__file__).resolve().parent
 AWS_SPRINT = HERE.parent / "aws_sprint"
@@ -150,6 +148,62 @@ def _safe_data_path(path: Path) -> Path:
     return require_within_trading_data(L.data_path(path))
 
 
+@contextmanager
+def data_parent(path: Path, *, create: bool = False):
+    """Pin the canonical HDD root and walk directories without following symlinks."""
+    root = _require_td_root()
+    path = _safe_data_path(path)
+    parts = path.relative_to(root).parts
+    if not parts:
+        raise ValueError("expected a data file")
+    flags = os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW
+    fd = os.open(root.readlink(), flags)
+    try:
+        for part in parts[:-1]:
+            if create:
+                try:
+                    os.mkdir(part, dir_fd=fd)
+                except FileExistsError:
+                    pass
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd, parts[-1]
+    finally:
+        os.close(fd)
+
+
+def read_data_file(path: Path, limit: int) -> bytes:
+    with data_parent(path) as (parent, name):
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        with os.fdopen(fd, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+                raise ValueError("expected a bounded regular data file")
+            payload = handle.read(limit + 1)
+            if len(payload) > limit:
+                raise ValueError("data file exceeds read limit")
+            return payload
+
+
+def write_data_file(path: Path, payload: bytes, *, atomic: bool = False, create_parents: bool = False) -> None:
+    with data_parent(path, create=create_parents) as (parent, name):
+        staging = f".{os.urandom(16).hex()}.tmp" if atomic else name
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        fd = os.open(staging, flags, 0o600, dir_fd=parent)
+        try:
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            if atomic:
+                os.link(staging, name, src_dir_fd=parent, dst_dir_fd=parent, follow_symlinks=False)
+        finally:
+            if atomic:
+                os.unlink(staging, dir_fd=parent)
+            os.fsync(parent)
+
+
 def _file_sha256(path: Path) -> str:
     with path.open("rb") as fh:
         return file_digest(fh, "sha256").hexdigest()
@@ -163,19 +217,9 @@ def _atomic_write_json(path: Path, payload: dict) -> str:
         raise ValueError(f"output already exists (overwrite forbidden): {safe_out}")
     if not safe_out.parent.is_dir():
         raise ValueError(f"output parent directory does not exist: {safe_out.parent}")
-    text = json.dumps(payload, indent=2, allow_nan=False) + "\n"
-    fd, tmp_name = tempfile.mkstemp(prefix=".h8_roster_", suffix=".tmp", dir=safe_out.parent)
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.link(tmp_path, safe_out)
-    finally:
-        if tmp_path.exists():
-            tmp_path.unlink()
-    return _file_sha256(safe_out)
+    encoded = (json.dumps(payload, indent=2, allow_nan=False) + "\n").encode()
+    write_data_file(safe_out, encoded, atomic=True)
+    return sha256(encoded).hexdigest()
 
 
 # ---------------------------------------------------------------------------
@@ -253,60 +297,29 @@ def verify_manifest_entry(
     data_root: Path, manifest_rel: str = "MANIFEST.csv", target_key: str | None = None,
     max_bytes: int = 128 * 1024 * 1024,
 ) -> tuple[bytes, str, dict[str, Any]]:
-    """Verify MANIFEST.csv and return (parquet_bytes, manifest_sha256, entry_meta)."""
-    root = _safe_data_path(data_root)
-    mpath = _safe_data_path(root / manifest_rel)
-    try:
-        mbytes = L.read_regular(mpath, 4 * 1024 * 1024)
-    except (OSError, ValueError) as exc:
-        raise ManifestValidationError(f"cannot read manifest {mpath}: {exc}") from exc
+    """Retired H8 bundle API."""
+    raise HoldoutApprovalError("H8 holdout bundle access is retired")
 
-    reader = csv.DictReader(mbytes.decode("utf-8").splitlines())
-    if not {"key", "size_bytes", "sha256"}.issubset(reader.fieldnames or ()):
-        raise ManifestValidationError("MANIFEST.csv missing required columns (key,size_bytes,sha256)")
-
-    entries: dict[str, tuple[int, str]] = {}
-    for row in reader:
-        key = (row["key"] or "").strip()
-        if not key or key in entries:
-            raise ManifestValidationError(f"blank or duplicate manifest key: {key!r}")
-        size_b = int(row["size_bytes"])
-        digest_hex = (row["sha256"] or "").strip().lower()
-        if size_b <= 0 or not _SHA256_RE.match(digest_hex):
-            raise ManifestValidationError(f"invalid size or sha256 in manifest for key: {key}")
-        entries[key] = (size_b, digest_hex)
-
-    if target_key is None:
-        if len(entries) != 1:
-            raise ManifestValidationError("target_key required when manifest has multiple entries")
-        target_key = next(iter(entries))
-    if target_key not in entries:
-        raise ManifestValidationError(f"manifest missing target key: {target_key}")
-
-    exp_size, exp_sha = entries[target_key]
-    if exp_size > max_bytes:
-        raise ManifestValidationError(f"target file exceeds limit: {exp_size} > {max_bytes}")
-    rel_file = target_key[4:] if target_key.startswith("raw/") else target_key
-    fpath = _safe_data_path(root / rel_file)
-    try:
-        snapshot = L.read_regular(fpath, exp_size)
-    except (OSError, ValueError) as exc:
-        raise ManifestValidationError(f"cannot read target object {fpath}: {exc}") from exc
-    actual_sha = sha256(snapshot).hexdigest()
-    if len(snapshot) != exp_size or actual_sha != exp_sha:
-        raise ManifestValidationError(
-            f"SHA/size mismatch for {target_key}: got ({len(snapshot)}, {actual_sha}), "
-            f"expected ({exp_size}, {exp_sha})"
-        )
-    meta = {"key": target_key, "size_bytes": exp_size, "sha256": exp_sha, "path": str(fpath)}
-    return snapshot, sha256(mbytes).hexdigest(), meta
 
 
 def load_train_panel(data_root: Path | None = None) -> tuple[pd.DataFrame, pd.DataFrame, dict, dict]:
     """Load verified pinned TRAIN panel (<= 2018-10-26) via frozen lane_t_us_etf."""
     td = _require_td_root()
-    root = _safe_data_path(data_root if data_root is not None else td / "aws_sprint/t/raw")
-    snapshot, manifest_sha = L.verify_inputs(root)
+    root = td / "aws_sprint/t/raw"
+    if data_root is not None and _safe_data_path(data_root) != root:
+        raise ManifestValidationError("TRAIN ETF input must use the fixed split directory")
+    manifest_bytes = read_data_file(root / "MANIFEST.csv", 4 * 1024 * 1024)
+    rows = list(csv.DictReader(manifest_bytes.decode("utf-8").splitlines()))
+    keys = [row["key"] for row in rows]
+    if not all(keys) or len(set(keys)) != len(keys):
+        raise ManifestValidationError("blank or duplicate TRAIN ETF manifest key")
+    pins = [row for row in rows if row["key"] == f"raw/{L.KEY}"]
+    if len(pins) != 1 or (int(pins[0]["size_bytes"]), pins[0]["sha256"]) != (L.PANEL_BYTES, L.PANEL_SHA):
+        raise ManifestValidationError("missing or mismatched pinned TRAIN ETF object")
+    snapshot = read_data_file(root / L.KEY, L.PANEL_BYTES)
+    if len(snapshot) != L.PANEL_BYTES or sha256(snapshot).hexdigest() != L.PANEL_SHA:
+        raise ManifestValidationError("TRAIN ETF input fails pinned size or SHA")
+    manifest_sha = sha256(manifest_bytes).hexdigest()
     frame = L.read_train_panel(snapshot)
     _, _, adj_o, adj_c, qa = L.aligned_prices(frame)
     if adj_c.index.max() > TRAIN_CUTOFF:
@@ -324,67 +337,10 @@ def load_train_panel(data_root: Path | None = None) -> tuple[pd.DataFrame, pd.Da
 def load_holdout_panel(
     data_root: Path, target_key: str | None = None, expected_manifest_sha: str | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict, dict]:
-    """Load verified full-history + holdout panel (<= 2026-05-31). Caller MUST verify token first."""
-    snapshot, manifest_sha, meta = verify_manifest_entry(data_root, target_key=target_key)
-    if expected_manifest_sha is not None and manifest_sha != expected_manifest_sha:
-        raise ManifestValidationError(
-            f"manifest SHA mismatch: got {manifest_sha}, expected {expected_manifest_sha}"
-        )
-    source = pq.ParquetFile(pa.BufferReader(snapshot))
-    if source.schema_arrow.field("date").type != pa.timestamp("ns"):
-        raise ManifestValidationError("expected timestamp[ns] date column in holdout parquet")
-    cols = ["date", "ticker", "open", "close", "adj_close"]
-    frame = pq.read_table(pa.BufferReader(snapshot), columns=cols, partitioning=None).to_pandas()
-    dates = frame["date"]
-    if dates.isna().any() or (dates != dates.dt.normalize()).any():
-        raise ManifestValidationError("null or non-midnight dates in holdout panel")
-    if (dates > SEAL_CUTOFF).any():
-        raise ManifestValidationError(f"panel contains sealed post-{SEAL_CUTOFF.date()} dates")
-    if (dates >= HOLDOUT_START).sum() == 0:
-        raise ManifestValidationError("holdout panel has zero rows >= 2018-10-27")
-
-    prices = frame[["open", "close", "adj_close"]].to_numpy(dtype=float)
-    if (set(frame["ticker"]) != set(SYMBOLS) or frame.duplicated(["date", "ticker"]).any()
-            or (~np.isfinite(prices)).any() or (prices <= 0).any()):
-        raise ManifestValidationError("invalid tickers, duplicates, or non-positive/non-finite prices")
-
-    if xcals.__version__ != "4.13.4":
-        raise ManifestValidationError(f"expected exchange_calendars 4.13.4, got {xcals.__version__}")
-    end_dt = pd.Timestamp(dates.max())
-    sessions = xcals.get_calendar("XNYS", start=TRAIN_START, end=end_dt).sessions_in_range(TRAIN_START, end_dt)
-    active = frame[frame["date"] >= TRAIN_START]
-    piv = active.pivot(index="date", columns="ticker", values=["open", "close", "adj_close"])
-    if not piv.index.equals(sessions) or piv.isna().any().any():
-        raise ManifestValidationError("incomplete or unexpected XNYS sessions in holdout panel")
-
-    raw_o, raw_c, adj_c = piv["open"].loc[:, SYMBOLS], piv["close"].loc[:, SYMBOLS], piv["adj_close"].loc[:, SYMBOLS]
-    adj_o = raw_o * (adj_c / raw_c)
-    ao_arr = adj_o.to_numpy(dtype=float)
-    if not np.isfinite(ao_arr).all() or (ao_arr <= 0).any():
-        raise ManifestValidationError("invalid adjusted opens in holdout panel")
-
-    qa = {
-        "physical_rows": int(len(frame)),
-        "common_sessions": int(len(sessions)),
-        "train_sessions": int((sessions <= TRAIN_CUTOFF).sum()),
-        "holdout_sessions": int((sessions >= HOLDOUT_START).sum()),
-        "start_date": sessions[0].date().isoformat(),
-        "end_date": sessions[-1].date().isoformat(),
-        "symbols_count": len(SYMBOLS),
-    }
-    prov = {
-        "mode": "holdout",
-        "manifest_sha256": manifest_sha,
-        "input_key": meta["key"],
-        "input_bytes": meta["size_bytes"],
-        "input_sha256": meta["sha256"],
-    }
-    return adj_o, adj_c, qa, prov
+    """H8 holdout is retired. The v2 runner owns holdout access."""
+    raise HoldoutApprovalError("H8 holdout is retired; use the frozen v2 roster")
 
 
-# ---------------------------------------------------------------------------
-# Fixed causal signal rules (exact mathematical parity with H1/H3/H6)
-# ---------------------------------------------------------------------------
 
 def targets_b01x_18(adj_c: pd.DataFrame, days: np.ndarray) -> np.ndarray:
     """ROSTER-01: B01X-18 (SPY 15d/126d realized vol ratio, hi_thr=1.15)."""
@@ -501,12 +457,20 @@ def build_roster_schedules(
     return schedules, combo_start
 
 
-def simulate_benchmarks(adj_o: pd.DataFrame, adj_c: pd.DataFrame, start_idx: int) -> dict[str, dict[str, pd.Series]]:
+def month_end_signals(dates: pd.DatetimeIndex, start_idx: int) -> np.ndarray:
+    """Signals at month-end for execution at the next session open."""
+    month_ends = np.flatnonzero(dates.month[1:] != dates.month[:-1])
+    return np.r_[start_idx, month_ends[(month_ends > start_idx) & (month_ends < len(dates) - 2)]]
+
+
+def simulate_benchmarks(adj_o: pd.DataFrame, adj_c: pd.DataFrame, start_idx: int, *, calendar_monthly: bool = False) -> dict[str, dict[str, pd.Series]]:
     dates = adj_c.index
     op, cl = adj_o.to_numpy(dtype=float), adj_c.to_numpy(dtype=float)
     n = len(adj_c)
     bh_days = np.array([start_idx], dtype=int)
     m_days = np.arange(start_idx, n - 2, 21, dtype=int)
+    if calendar_monthly:
+        m_days = month_end_signals(dates, start_idx)
     cfgs = {
         "SPY": (bh_days, np.array([_vec(SPY=1.0)])),
         "BAL_60_40": (m_days, np.tile(_vec(SPY=0.6, IEF=0.4), (len(m_days), 1))),
@@ -647,90 +611,9 @@ def run_holdout_mode(
     n_null: int = NULL_RUNS_HOLDOUT,
     null_seed: int = NULL_SEED_HOLDOUT,
 ) -> dict[str, Any]:
-    """Run 1-shot gated holdout evaluation (>= 2018-10-27 .. <= 2026-05-31). Token checked FIRST."""
-    token_info = verify_holdout_approval_token(token_path=token_path, prereg_path=prereg_path)
-    exp_msha = token_info["token_manifest_sha256"] or None
-    adj_o, adj_c, qa, prov = load_holdout_panel(
-        data_root, target_key=target_key, expected_manifest_sha=exp_msha,
-    )
-    dates = adj_c.index
-    op, cl = adj_o.to_numpy(dtype=float), adj_c.to_numpy(dtype=float)
+    """The legacy roster has no active holdout evaluation contract."""
+    raise HoldoutApprovalError("H8 holdout is retired; use the frozen v2 roster")
 
-    schedules, h_start = build_roster_schedules(adj_c, mode="holdout")
-    h_start_dt, h_end_dt = dates[h_start].date().isoformat(), dates[-1].date().isoformat()
-    benchmarks = simulate_benchmarks(adj_o, adj_c, h_start)
-    spy_b, b6_b = benchmarks["SPY"]["base"], benchmarks["BAL_60_40"]["base"]
-
-    items_out: dict[str, Any] = {}
-    sleeve_sc_navs: dict[str, dict[str, pd.Series]] = {sc: {} for sc in SCENARIOS}
-    raw_null_p: dict[str, float] = {}
-
-    for i_spec, spec in enumerate(ROSTER_SPECS):
-        days, tgts = schedules[spec.slug]
-        nav_series: dict[str, pd.Series] = {}
-        turns: dict[str, float] = {}
-        first_fill = ""
-        for sc_name, (fee, lag) in SCENARIOS.items():
-            nav, first, _, turn = L.simulate(op, cl, days, tgts, fee, lag)
-            ser = pd.Series(nav[h_start:], index=dates[h_start:], dtype=float)
-            nav_series[sc_name] = ser
-            turns[sc_name] = float(turn)
-            if sc_name == "base":
-                first_fill = dates[first].date().isoformat()
-            if spec.slug in SLEEVE_ORDER:
-                sleeve_sc_navs[sc_name][spec.slug] = ser
-
-        h_metrics = {sc: M.window_metrics(nav_series[sc], spy_b, b6_b, h_start_dt, h_end_dt) for sc in SCENARIOS}
-        ann_b = M.annual_summary(nav_series["base"], spy_b, b6_b)
-        ann_2x = M.annual_summary(nav_series["cost_2x"], spy_b, b6_b)
-        null_res = M.circular_shift_null(op, cl, days, tgts, BASE_FEE, BASE_LAG, n_null, null_seed + i_spec)
-        raw_null_p[spec.slug] = null_res["emp_p_sharpe"]
-
-        entry: dict[str, Any] = {
-            "roster_id": spec.roster_id,
-            "origin_cell": spec.origin_cell,
-            "family": spec.family,
-            "params": spec.params,
-            "first_fill": first_fill,
-            "turnovers": turns,
-            "holdout_metrics": h_metrics,
-            "annual_base": ann_b,
-            "annual_cost_2x": ann_2x,
-            "covid_2020_base": M.window_metrics(nav_series["base"], spy_b, b6_b, "2020-01-01", "2020-12-31"),
-            "ex_best_year_base": M.ex_best_year_metrics(nav_series["base"], spy_b, b6_b, ann_b),
-            "circular_shift_null": null_res,
-        }
-        if spec.slug == "COMBO_EW":
-            nn_b = simulate_non_netted_ew(sleeve_sc_navs["base"], days, dates, *SCENARIOS["base"])
-            nn_2 = simulate_non_netted_ew(sleeve_sc_navs["cost_2x"], days, dates, *SCENARIOS["cost_2x"])
-            entry["non_netted_check"] = {
-                "base": M.window_metrics(nn_b, spy_b, b6_b, h_start_dt, h_end_dt),
-                "cost_2x": M.window_metrics(nn_2, spy_b, b6_b, h_start_dt, h_end_dt),
-            }
-        items_out[spec.slug] = entry
-
-    holm_p = M.holm_bonferroni(raw_null_p)
-    verdicts = M.evaluate_holdout_gates(items_out, holm_p)
-    return {
-        "lane": "H8",
-        "mode": "holdout",
-        "scope": "HOLDOUT_1SHOT_FROZEN",
-        "cells_counted_in_denominator": ROSTER_HOLDOUT_CELLS,
-        "exhausted_us_denominator_h4": EXHAUSTED_US_DENOMINATOR_H4,
-        "exhausted_us_denominator_with_h6": EXHAUSTED_US_DENOMINATOR_WITH_H6,
-        "approval_token": token_info,
-        "code_sha256": _file_sha256(Path(__file__)),
-        "metrics_code_sha256": _file_sha256(Path(M.__file__)),
-        "provenance": prov,
-        "data_quality": qa,
-        "holdout_window": {"start_date": h_start_dt, "end_date": h_end_dt},
-        "benchmarks": {
-            bn: M.window_metrics(benchmarks[bn]["base"], spy_b, b6_b, h_start_dt, h_end_dt)
-            for bn in ("SPY", "BAL_60_40", "SPY60_QQQ40")
-        },
-        "roster": items_out,
-        "verdicts": verdicts,
-    }
 
 
 def main(argv: list[str] | None = None) -> None:

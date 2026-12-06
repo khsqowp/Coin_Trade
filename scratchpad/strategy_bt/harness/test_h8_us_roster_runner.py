@@ -1,21 +1,14 @@
 """Lane H8 tests for us_roster_runner.py (TRAIN parity, approval gate, manifest SHA, causality, synthetic holdout)."""
 from __future__ import annotations
 
-from hashlib import sha256
 import json
 import os
 from pathlib import Path
-import shutil
-import subprocess
 import sys
-import tempfile
 import unittest
 
-import exchange_calendars as xcals
 import numpy as np
 import pandas as pd
-import pyarrow as pa
-import pyarrow.parquet as pq
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -26,47 +19,6 @@ import lane_t_us_etf as L  # noqa: E402
 
 
 EXPECTED_TD = Path("/home/noroot/CODE/Coin_Trade/trading_data")
-
-
-def _make_synthetic_panel(end_date: str, seed: int = 42) -> pd.DataFrame:
-    """Build a purely synthetic XNYS 11-ETF panel (zero real holdout data ever touched)."""
-    start_ts = R.TRAIN_START
-    end_ts = pd.Timestamp(end_date)
-    sessions = xcals.get_calendar("XNYS", start=start_ts, end=end_ts).sessions_in_range(start_ts, end_ts)
-    rng = np.random.default_rng(seed)
-    n = len(sessions)
-    rows = []
-    for i, sym in enumerate(R.SYMBOLS):
-        mu = 0.0003 if sym in ("SPY", "QQQ", "DIA", "IWM", "MDY") else 0.00015
-        vol = 0.011 if sym in ("SPY", "QQQ", "EEM", "IWM") else 0.006
-        rets = rng.normal(mu, vol, size=n)
-        close = 100.0 * np.exp(np.cumsum(rets))
-        open_p = close * np.exp(rng.normal(0.0, 0.002, size=n))
-        adj_c = close * (1.0 + 0.00005 * np.arange(n))
-        df_s = pd.DataFrame({
-            "date": sessions,
-            "ticker": sym,
-            "open": open_p,
-            "close": close,
-            "adj_close": adj_c,
-        })
-        rows.append(df_s)
-    out = pd.concat(rows, ignore_index=True)
-    out["date"] = pd.to_datetime(out["date"]).astype("datetime64[ns]")
-    return out
-
-
-def _write_manifest_bundle(bundle_dir: Path, df: pd.DataFrame, key: str = "raw/us_synth_panel.parquet") -> tuple[str, str]:
-    rel = key[4:] if key.startswith("raw/") else key
-    pq_path = bundle_dir / rel
-    pq_path.parent.mkdir(parents=True, exist_ok=True)
-    pq.write_table(pa.Table.from_pandas(df, preserve_index=False), pq_path, compression="zstd")
-    raw = pq_path.read_bytes()
-    pq_sha = sha256(raw).hexdigest()
-    manifest_text = f"key,size_bytes,sha256\n{key},{len(raw)},{pq_sha}\n"
-    mpath = bundle_dir / "MANIFEST.csv"
-    mpath.write_text(manifest_text, encoding="utf-8")
-    return sha256(mpath.read_bytes()).hexdigest(), pq_sha
 
 
 class TestH8UsRosterRunner(unittest.TestCase):
@@ -151,95 +103,14 @@ class TestH8UsRosterRunner(unittest.TestCase):
             max_diff = float(np.max(np.abs(got_slice - ref_df[col].to_numpy(dtype=float))))
             self.assertLess(max_diff, 1e-10, f"NAV mismatch for {slug}: {max_diff}")
 
-    def test_2_holdout_rejected_without_approval_token_before_io(self) -> None:
-        """Holdout mode MUST refuse execution when trading_data/approvals/US_HOLDOUT_OK is missing."""
-        real_token = self.td / R.APPROVAL_TOKEN_REL
-        self.assertFalse(real_token.exists(), "Real US_HOLDOUT_OK must NOT exist during H8 development")
+    def test_2_legacy_holdout_runner_is_retired(self) -> None:
+        with self.assertRaisesRegex(R.HoldoutApprovalError, "retired"):
+            R.run_holdout_mode(self.td)
 
-        # Point to a non-existent data_root to prove approval check fires BEFORE any manifest/data I/O
-        bogus_root = self.td / "tmp/nonexistent_holdout_root_h8"
-        with self.assertRaises(R.HoldoutApprovalError) as ctx:
-            R.run_holdout_mode(data_root=bogus_root)
-        self.assertIn("approval token missing", str(ctx.exception).lower())
-
-        # Also test CLI subprocess exit code != 0 and zero output file created
-        out_path = self.td / "tmp/test_h8_should_not_exist.json"
-        if out_path.exists():
-            out_path.unlink()
-        proc = subprocess.run(
-            [
-                sys.executable, "-B", str(HERE / "us_roster_runner.py"),
-                "--mode", "holdout", "--data-root", str(bogus_root), "--out", str(out_path),
-            ],
-            env={**os.environ, "TRADING_DATA_DIR": str(self.td)},
-            capture_output=True, text=True, check=False,
-        )
-        self.assertEqual(proc.returncode, 2)
-        self.assertIn("approval token missing", proc.stderr.lower())
-        self.assertFalse(out_path.exists())
-
-    def test_3_token_edge_cases_manifest_sha_and_seal_boundary(self) -> None:
-        """Reject symlink/malformed/draft tokens, tampered manifest SHA, post-2026-05-31 seal, and bad paths."""
-        tmp_base = Path(tempfile.mkdtemp(prefix="h8_test_", dir=self.td / "tmp"))
-        try:
-            # 3a. Bad token cases
-            frozen_prereg = tmp_base / "PREREG_SYNTH.md"
-            frozen_prereg.write_text("# FROZEN SYNTHETIC PREREG\nstatus: FROZEN\n", encoding="utf-8")
-            p_sha = sha256(frozen_prereg.read_bytes()).hexdigest()
-
-            # Empty token
-            t_empty = tmp_base / "tok_empty"
-            t_empty.write_text("", encoding="utf-8")
-            with self.assertRaises(R.HoldoutApprovalError):
-                R.verify_holdout_approval_token(token_path=t_empty, prereg_path=frozen_prereg)
-
-            # Symlink token
-            t_real = tmp_base / "tok_real"
-            t_real.write_text(f"APPROVED_US_HOLDOUT=1\nPREREG_SHA256={p_sha}\n", encoding="utf-8")
-            t_link = tmp_base / "tok_link"
-            t_link.symlink_to(t_real)
-            with self.assertRaises(R.HoldoutApprovalError):
-                R.verify_holdout_approval_token(token_path=t_link, prereg_path=frozen_prereg)
-
-            # Wrong PREREG SHA
-            t_badsha = tmp_base / "tok_badsha"
-            t_badsha.write_text(f"APPROVED_US_HOLDOUT=1\nPREREG_SHA256={'0'*64}\n", encoding="utf-8")
-            with self.assertRaises(R.HoldoutApprovalError):
-                R.verify_holdout_approval_token(token_path=t_badsha, prereg_path=frozen_prereg)
-
-            # Unfrozen draft marker in PREREG
-            draft_prereg = tmp_base / "PREREG_DRAFT.md"
-            draft_prereg.write_text("# DRAFT_UNFROZEN\n", encoding="utf-8")
-            d_sha = sha256(draft_prereg.read_bytes()).hexdigest()
-            t_draft = tmp_base / "tok_draft"
-            t_draft.write_text(f"APPROVED_US_HOLDOUT=1\nPREREG_SHA256={d_sha}\n", encoding="utf-8")
-            with self.assertRaises(R.HoldoutApprovalError):
-                R.verify_holdout_approval_token(token_path=t_draft, prereg_path=draft_prereg)
-
-            # 3b. Tampered parquet fails manifest SHA check
-            df_short = _make_synthetic_panel("2019-06-28", seed=7)
-            b_tamper = tmp_base / "bundle_tamper"
-            _write_manifest_bundle(b_tamper, df_short)
-            pq_file = b_tamper / "us_synth_panel.parquet"
-            orig = bytearray(pq_file.read_bytes())
-            orig[-1] ^= 0xFF
-            pq_file.write_bytes(bytes(orig))
-            with self.assertRaises(R.ManifestValidationError):
-                R.verify_manifest_entry(b_tamper)
-
-            # 3c. Post-2026-05-31 date violates seal cutoff
-            df_sealed = _make_synthetic_panel("2026-06-02", seed=9)
-            b_sealed = tmp_base / "bundle_sealed"
-            _write_manifest_bundle(b_sealed, df_sealed)
-            with self.assertRaises(R.ManifestValidationError) as ctx_s:
-                R.load_holdout_panel(b_sealed)
-            self.assertIn("sealed", str(ctx_s.exception).lower())
-
-            # 3d. Path outside TRADING_DATA_DIR rejected
-            with self.assertRaises((ValueError, RuntimeError)):
-                R._safe_data_path(Path("/tmp/outside_h8_forbidden.json"))
-        finally:
-            shutil.rmtree(tmp_base, ignore_errors=True)
+    def test_3_legacy_loader_and_manifest_are_retired(self) -> None:
+        for loader in (R.load_holdout_panel, R.verify_manifest_entry):
+            with self.assertRaisesRegex(R.HoldoutApprovalError, "retired"):
+                loader(self.td)
 
     def test_4_strict_causality_all_four_roster_items(self) -> None:
         """Perturbing future prices strictly after day d leaves targets at <= d bit-identical."""
@@ -258,51 +129,6 @@ class TestH8UsRosterRunner(unittest.TestCase):
                 np.testing.assert_array_equal(d_o, d_p)
                 mask = d_o <= cut_idx
                 np.testing.assert_allclose(t_o[mask], t_p[mask], rtol=0.0, atol=1e-15)
-
-    def test_5_synthetic_holdout_end_to_end_and_gate_logic(self) -> None:
-        """End-to-end holdout pipeline on synthetic 2004-2023 data with isolated temp token."""
-        tmp_base = Path(tempfile.mkdtemp(prefix="h8_synth_ho_", dir=self.td / "tmp"))
-        try:
-            df_synth = _make_synthetic_panel("2023-12-29", seed=2026)
-            bundle = tmp_base / "bundle"
-            m_sha, _ = _write_manifest_bundle(bundle, df_synth)
-
-            frozen_prereg = tmp_base / "PREREG_FROZEN.md"
-            frozen_prereg.write_text("# FROZEN SYNTHETIC TEST\n", encoding="utf-8")
-            p_sha = sha256(frozen_prereg.read_bytes()).hexdigest()
-
-            tok = tmp_base / "US_HOLDOUT_OK"
-            tok.write_text(
-                f"APPROVED_US_HOLDOUT=1\nPREREG_SHA256={p_sha}\nMANIFEST_SHA256={m_sha}\nAPPROVED_BY=unit_test\n",
-                encoding="utf-8",
-            )
-
-            res = R.run_holdout_mode(
-                data_root=bundle, token_path=tok, prereg_path=frozen_prereg, n_null=30, null_seed=99,
-            )
-            self.assertEqual(res["mode"], "holdout")
-            self.assertEqual(res["cells_counted_in_denominator"], 4)
-            self.assertEqual(res["provenance"]["manifest_sha256"], m_sha)
-            self.assertGreaterEqual(res["holdout_window"]["start_date"], "2018-10-27")
-            self.assertEqual(res["holdout_window"]["end_date"], "2023-12-29")
-            for slug in ("B01X_18", "B25X_15", "LOWDUR_315", "COMBO_EW"):
-                self.assertIn(slug, res["roster"])
-                self.assertIn(slug, res["verdicts"])
-                self.assertEqual(len(res["verdicts"][slug]["checks"]), 8)
-                self.assertIn(
-                    res["verdicts"][slug]["verdict"],
-                    ("HOLDOUT_PASS_FORWARD_CANDIDATE", "REJECT_FINAL_NO_RETUNE"),
-                )
-            self.assertIn("non_netted_check", res["roster"]["COMBO_EW"])
-
-            # Verify Holm-Bonferroni monotonicity
-            hp = R.holm_bonferroni({"a": 0.01, "b": 0.02, "c": 0.04, "d": 0.20})
-            self.assertAlmostEqual(hp["a"], 0.04, places=12)
-            self.assertAlmostEqual(hp["b"], 0.06, places=12)
-            self.assertAlmostEqual(hp["c"], 0.08, places=12)
-            self.assertAlmostEqual(hp["d"], 0.20, places=12)
-        finally:
-            shutil.rmtree(tmp_base, ignore_errors=True)
 
     def test_6_era_split_diagnostic_present_and_consistent(self) -> None:
         """TRAIN era-split diagnostic (2005-2011 vs 2012-2018) is present and chained."""

@@ -2,7 +2,7 @@
 
 Strictly enforces:
   - TRADING_DATA_DIR == /home/noroot/CODE/Coin_Trade/trading_data (via frozen lane_t_us_etf.data_path)
-  - PyArrow pushdown filter date <= 2018-10-26 (holdout rows are never read)
+  - Legacy research readers filter returned rows; roster uses preapproved isolated snapshots
   - Non-revised daily market / rate series only (all revised macro series excluded)
   - Explicit Point-In-Time (PIT) publication lag per data source:
       * Treasury Par Yield Curve: shift(1) XNYS session (published ~15:30-18:00 ET, after/near close)
@@ -21,6 +21,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pyarrow.parquet as pq
 
 HERE = Path(__file__).resolve().parent
@@ -81,6 +82,33 @@ def _assert_cutoff(idx: pd.DatetimeIndex, label: str) -> None:
         raise ValueError(f"{label}: null dates found")
     if (idx > CUTOFF).any():
         raise ValueError(f"{label}: post-cutoff date > {CUTOFF.date()} detected (HOLDOUT VIOLATION)")
+
+
+def read_tips_snapshot(payload: bytes, cutoff: pd.Timestamp, *, with_vintages: bool = False):
+    """Parse a verified, role-bound TIPS snapshot, rejecting every out-of-scope row."""
+    frame = pq.read_table(pa.BufferReader(payload), partitioning=None).to_pandas()
+    series = {"DFII10", "T10YIE"}
+    dates = pd.to_datetime(frame["date"])
+    values = frame["value"].to_numpy(dtype=float)
+    if (set(frame["series"]) != series or dates.isna().any() or (dates > cutoff).any()
+            or not dates.equals(dates.dt.normalize()) or frame.duplicated(["series", "date"]).any()
+            or np.isinf(values).any()):
+        raise ValueError("invalid TIPS snapshot series, value or date boundary")
+    frame["date"] = dates
+    wide = frame.pivot(index="date", columns="series", values="value").sort_index().astype(float)
+    if wide.dropna(how="all").empty:
+        raise ValueError("empty TIPS snapshot")
+    if not with_vintages:
+        return wide
+    if not isinstance(frame["first_available_at"].dtype, pd.DatetimeTZDtype):
+        raise ValueError("FRED vintage timestamps must carry timezone")
+    release = pd.to_datetime(frame["first_available_at"], utc=True, errors="raise")
+    local_day = release.dt.tz_convert("America/New_York").dt.tz_localize(None).dt.normalize()
+    if (release.isna().any() or (local_day < dates).any() or (local_day > cutoff).any()
+            or not np.isfinite(values).all()):
+        raise ValueError("invalid TIPS first vintage timestamp or value")
+    frame["first_available_at"] = release
+    return wide, frame
 
 
 def _read_treasury_raw(path: Path) -> tuple[pd.DataFrame, dict[str, Any]]:

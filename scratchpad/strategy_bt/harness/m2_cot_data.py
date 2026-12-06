@@ -25,6 +25,7 @@ from typing import Mapping
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.parquet as pq
 
 HERE = Path(__file__).resolve().parent
 AWS_SPRINT = HERE.parent / "aws_sprint"
@@ -191,6 +192,44 @@ def load_cot_weekly(
         "contracts": qa_contracts,
     }
     return tables, qa
+
+
+def read_legacy_snapshot(payload: bytes, cutoff: pd.Timestamp, contracts: tuple[str, ...],
+                         *, with_release_at: bool = False) -> dict[str, pd.DataFrame]:
+    """Parse verified Legacy futures-only ratios with strict boundaries."""
+    raw = pq.read_table(pa.BufferReader(payload), partitioning=None).to_pandas()
+    raw["as_of_date"] = pd.to_datetime(raw["as_of_date"])
+    raw["release_date"] = pd.to_datetime(raw["release_date"])
+    obs, rel = raw["as_of_date"], raw["release_date"]
+    if (set(raw["contract"]) != set(contracts) or obs.isna().any() or rel.isna().any()
+            or (obs > cutoff).any() or (rel > cutoff).any() or (rel < obs).any()
+            or not obs.equals(obs.dt.normalize()) or not rel.equals(rel.dt.normalize())
+            or raw.duplicated(["contract", "as_of_date"]).any()
+            or not np.isfinite(raw[["oi", "spec_net"]].to_numpy(dtype=float)).all()
+            or (raw["oi"] <= 0).any() or (raw["spec_net"].abs() > 1).any()):
+        raise ValueError("invalid Legacy COT snapshot")
+    if with_release_at:
+        if not isinstance(raw["first_available_at"].dtype, pd.DatetimeTZDtype):
+            raise ValueError("COT publication timestamps must carry timezone")
+        release_at = pd.to_datetime(raw["first_available_at"], utc=True)
+        local = release_at.dt.tz_convert("America/New_York").dt.tz_localize(None)
+        if (release_at.isna().any() or (local.dt.normalize() != rel).any()):
+            raise ValueError("invalid COT first-publication timestamp")
+        raw["first_available_at"] = release_at
+    result = {}
+    for alias, frame in raw.groupby("contract"):
+        ordered = frame.sort_values("as_of_date").reset_index(drop=True)
+        if not ordered["release_date"].is_monotonic_increasing or (
+                with_release_at and not ordered["first_available_at"].is_monotonic_increasing):
+            raise ValueError(f"nonmonotonic COT publication for {alias}")
+        result[alias] = ordered
+    return result
+
+
+def scheduled_friday_signals(sessions: pd.DatetimeIndex, warmup: int) -> np.ndarray:
+    """Trade on Friday closes only; a closure never moves a signal backward."""
+    indices = np.arange(len(sessions))
+    return indices[(sessions.day_of_week == 4) & (indices >= warmup) & (indices < len(sessions) - 2)]
 
 
 def rolling_zscore(series: pd.Series, window: int) -> pd.Series:
