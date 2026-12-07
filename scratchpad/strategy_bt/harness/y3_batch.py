@@ -223,3 +223,33 @@ def k3_evaluator(market):
     def evaluate(cell):
         return {key: value for key, value in evaluator(cell).items() if key not in ("nav", "dates")}
     return evaluate
+
+
+def register_ledger_rows(rows, grid, id_for_cell, ledger=None):
+    """Admit merged Y3 batch rows into an RM0 TrialLedger with deduplication by canonical v2.1 ID."""
+    from rm0_contract import FailureCode, TrialLedger, TrialRecord, TrialState
+
+    target = TrialLedger() if ledger is None else ledger
+    admitted_new, deduped = 0, 0
+    for row in rows:
+        cell = grid.cell(row["ordinal"])
+        v21 = id_for_cell(cell)
+        if v21 in target._records:
+            deduped += 1
+            continue
+        target.admit(v21)
+        admitted_new += 1
+        if row["status"] != "ok":
+            state, codes = TrialState.FAILED, (FailureCode.EXECUTION,)
+        else:
+            ev = json.loads(row["evidence"]) if row.get("evidence") else {}
+            excess = ev.get("excess_vs_benchmark")
+            if excess is None:
+                state, codes = TrialState.DATA_INSUFFICIENT, (FailureCode.DATA_SAMPLE,)
+            elif excess > 0:
+                state, codes = TrialState.SCREENED, ()
+            else:
+                state, codes = TrialState.FAILED, (FailureCode.BENCHMARK,)
+        target.update(TrialRecord(cell_id=v21, state=state, failure_codes=codes))
+    return target, {"admitted_new": admitted_new, "deduped": deduped,
+                    "denominator": target.summary()["cells_counted_in_denominator"]}
