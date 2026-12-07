@@ -32,6 +32,7 @@ class Panel:
     survivors: np.ndarray
     haircut: float = 0.
     min_qvol_usd: float = 0.
+    signal_fields: dict | None = None
 
     def validate(self):
         dates = validate_dates(self.dates, self.market)

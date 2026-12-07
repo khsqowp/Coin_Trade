@@ -539,7 +539,8 @@ class TestFX4SA4AndSA3Regressions(unittest.TestCase):
 
         # Few draws (< 1000) MUST fail gate
         r_few = json.loads(json.dumps(good_rec))
-        r_few["null_stats"]["n_shifts"] = 200
+        r_few["null_stats"].update(n_shifts=200, n_unique_sampled_shifts=200,
+                                   min_achievable_p=1 / 201, emp_p_sharpe=.01, emp_p_net=.01)
         ba2_smoke_run.apply_batch_post_processing([r_few])
         self.assertFalse(r_few["post_processing"]["passes_adjusted_gate"])
 

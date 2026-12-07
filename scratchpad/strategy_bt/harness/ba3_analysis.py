@@ -118,7 +118,9 @@ def scalar_metrics(nav, ep, ann):
 
 def circular_null(panel, score, rule, fee, lag, observed, ann, seed):
     rng = np.random.default_rng(seed)
-    offsets = rng.integers(1, len(score)-1, size=1000)
+    possible = len(score) - 2
+    offsets = (rng.choice(possible, size=1000, replace=False) + 1 if possible >= 1000
+               else rng.integers(1, possible + 1, size=1000))
     exceed = np.zeros(2, dtype=int)
     keys = ("net_return", "sharpe")
     for start in range(0, len(offsets), 128):
@@ -126,11 +128,11 @@ def circular_null(panel, score, rule, fee, lag, observed, ann, seed):
         nav, ep = thresholds(panel, score, np.tile(rule, (len(batch), 1)), fee, lag, batch)
         result = metrics(nav, ep, ann)
         exceed += [np.count_nonzero((result[k] >= observed[k]) | ~np.isfinite(result[k])) for k in keys]
-    possible = len(score) - 2
+    unique = len(np.unique(offsets))
     floor = max(1 / (len(offsets) + 1), 1 / (possible + 1))
     p_net, p_sharpe = np.maximum(floor, (1 + exceed) / (len(offsets) + 1))
-    return dict(n_shifts=len(offsets), unique_shifts=len(np.unique(offsets)),
-                possible_shifts=int(possible), min_achievable_p=float(floor),
+    return dict(n_shifts=len(offsets), unique_shifts=unique,
+                null_resolution_warning=unique < len(offsets), possible_shifts=int(possible), min_achievable_p=float(floor),
                 emp_p_net=float(p_net), emp_p_sharpe=float(p_sharpe))
 
 

@@ -9,6 +9,7 @@ from pathlib import Path
 import platform
 import shutil
 import sys
+from tempfile import NamedTemporaryFile
 from time import perf_counter
 from zipfile import ZipFile
 
@@ -141,7 +142,10 @@ def load_panel(path, market, haircut, min_qvol_usd, train_end, sha256, calendar_
     end = validate_dates(["2000-01-01", "2000-01-02", train_end], market)[-1]
     if str(end) != train_end or not valid_sha256(sha256) or not valid_sha256(calendar_sha256):
         raise ValueError("TRAIN snapshot requires separate pinned calendar and snapshot SHA-256 values")
-    with path.open("rb") as handle:
+    from ba2_loaders import require_comment_free_npz
+
+    with path.open("rb", buffering=0) as handle:
+        require_comment_free_npz(handle)
         original = os.fstat(handle.fileno())
         with ZipFile(handle) as archive:
             names = archive.namelist()
@@ -176,16 +180,27 @@ def load_panel(path, market, haircut, min_qvol_usd, train_end, sha256, calendar_
             symbols = raw["symbols"]
             if symbols.ndim != 1 or symbols.dtype.kind != "U":
                 raise ValueError("TRAIN symbols must be a Unicode vector")
+            signal_fields = {
+                name: raw[name].astype(float) for name in COIN_SIGNAL_FIELDS
+                if market == "coin" and f"{name}.npy" in name_set
+            }
+            if any(values.shape != (len(dates) - 1, len(symbols))
+                   for values in signal_fields.values()):
+                raise ValueError("invalid registered coin signal field shape")
             panel = Panel(market, dates, tuple(symbols.tolist()),
                          raw["opens"].astype(float), raw["closes"].astype(float),
                          raw["settlements"].astype(float), raw["tradable"].astype(bool),
                          raw["eligible"].astype(bool), raw["retire"].astype(bool),
-                         raw["survivors"].astype(bool), haircut, min_qvol_usd).validate()
+                         raw["survivors"].astype(bool), haircut, min_qvol_usd,
+                         signal_fields).validate()
         current = os.fstat(handle.fileno())
         if (original.st_size, original.st_mtime_ns, original.st_ctime_ns) != (
                 current.st_size, current.st_mtime_ns, current.st_ctime_ns):
             raise ValueError("TRAIN snapshot changed during verification")
         return panel
+
+
+COIN_SIGNAL_FIELDS = ("highs", "lows", "volume", "qvol_eff", "funding", "spot_closes")
 
 
 def snapshot_arrays(source, adapter):
@@ -405,7 +420,7 @@ def registered_execution(panel, plugin_panel, cell, diagnostics=False):
 
 
 def registered_diagnostics(panel, source, plugin, cell, tape, days, nav, episodes, fee):
-    from ba2_eval import symbol_half_split_us, time_oos_split
+    from ba2_eval import simulate_coin_static_ew, symbol_half_split_coin, symbol_half_split_us, time_oos_split
 
     lag = cell["lag"]
     ann = ANN[panel.market]
@@ -418,7 +433,15 @@ def registered_diagnostics(panel, source, plugin, cell, tape, days, nav, episode
                              fee, lag, ann)
     gates = dict(benchmark=has_static and beats(observed, refs), time=False,
                  symbols=False, circular=False, all_pass=False)
-    if has_static:
+    if panel.market == "coin":
+        bench = simulate_coin_static_ew(source, int(days[0]), fee=fee, lag=lag, haircut=panel.haircut)
+        gates["benchmark"] = bool(not bench["failed"] and
+                                  observed["net_return"] > bench["metrics"]["net_return"])
+        gates["time"] = time_oos_split(nav[0], ann_factor=ann, bench_nav=bench["nav"],
+                                       dates=source.dates, event_year=2021)["time_oos_pass"]
+        gates["symbols"] = symbol_half_split_coin(
+            source, plugin, cell["params"], fee=fee, lag=lag, haircut=panel.haircut)["symbol_oos_pass"]
+    elif has_static:
         bench, _ = fixed_weights(panel, benchmark_tape[None], fee, lag)
         temporal = time_oos_split(nav[0], ann_factor=ann, bench_nav=bench[0],
                                   dates=source.dates, event_year=2008)
@@ -426,7 +449,7 @@ def registered_diagnostics(panel, source, plugin, cell, tape, days, nav, episode
         gates["symbols"] = symbol_half_split_us(
             source, plugin, cell["params"], fee=fee, lag=lag)["symbol_oos_pass"]
     null = registered_null(panel, tape, days, fee, lag, observed, ann, int(cell["pair_key"], 16))
-    gates["circular"] = bool(null["draws"] == 1000 and null["min_p"] <= .05
+    gates["circular"] = bool(null["draws"] == 1000 and not null["null_resolution_warning"] and null["min_p"] <= .05
                              and max(null["p_net"], null["p_sharpe"]) <= .05)
     # The registered CLI currently has no independently sourced delisted US panel.
     return dict(gates=gates, null=null)
@@ -442,7 +465,9 @@ def registered_null(panel, tape, days, fee, lag, observed, ann, seed):
         return dict(draws=0, unique_offsets=0, possible_shifts=0, min_p=1.,
                     null_resolution_warning=True, p_net=1., p_sharpe=1.)
     possible = span - 1
-    shifts = np.random.default_rng(seed).integers(1, span, size=1000)
+    rng = np.random.default_rng(seed)
+    shifts = (rng.choice(possible, size=1000, replace=False) + 1 if possible >= 1000
+              else rng.integers(1, span, size=1000))
     offsets, counts = np.unique(shifts, return_counts=True)
     base_weights = tape[days]
     keys = ("net_return", "sharpe")
@@ -467,7 +492,7 @@ def registered_null(panel, tape, days, fee, lag, observed, ann, seed):
     p_net, p_sharpe = np.maximum(floor, (exceed + 1) / (len(shifts) + 1))
     return dict(draws=int(len(shifts)), unique_offsets=int(len(offsets)),
                 possible_shifts=int(possible), min_p=float(floor),
-                null_resolution_warning=bool(possible < len(shifts)),
+                null_resolution_warning=bool(len(offsets) < len(shifts)),
                 p_net=float(p_net), p_sharpe=float(p_sharpe))
 
 
@@ -475,9 +500,11 @@ def registered_axes(panel, name, axes):
     from ba2_registry import get_plugin
 
     plugin = get_plugin(name)
-    mode = "survivor_only"
+    mode = "survivor_only" if panel.survivors.all() else "with_delisted"
     keys = sorted(axes)
-    if (panel.market != "us_etf" or not panel.survivors.all() or panel.min_qvol_usd != 0
+    if (panel.market not in ("coin", "us_etf")
+            or (panel.market == "us_etf" and (not panel.survivors.all() or panel.min_qvol_usd != 0))
+            or (panel.market == "coin" and not name.startswith("ba4_coin_"))
             or plugin.market != panel.market or not plugin.long_only
             or mode not in plugin.supported_universe_modes or set(keys) != set(plugin.axes)
             or any(not isinstance(axes[k], list) or not axes[k]
@@ -485,11 +512,32 @@ def registered_axes(panel, name, axes):
                    or not {encode(v) for v in axes[k]} <= {encode(v) for v in plugin.axes[k]}
                    for k in keys)):
         raise ValueError(f"invalid registered BA3 family or axes: {name}")
+    missing = (set(plugin.required_fields) & set(COIN_SIGNAL_FIELDS)) - (panel.signal_fields or {}).keys()
+    if panel.market == "coin" and missing:
+        raise ValueError(f"registered coin snapshot missing signal fields: {sorted(missing)}")
     return plugin, keys, math.prod(len(axes[key]) for key in keys)
 
 
+def registered_coin_source(panel, dates, mode):
+    from ba2_loaders import CoinUniversePanel
+
+    fields = panel.signal_fields or {}
+    missing = np.full_like(panel.closes[:-1], np.nan)
+    retire = tuple(int(events[0]) - 1 if len(events := np.flatnonzero(column)) else None
+                   for column in panel.retire.T)
+    btc = panel.symbols.index("BTCUSDT") if "BTCUSDT" in panel.symbols else -1
+    return CoinUniversePanel(
+        mode, panel.symbols, dates.as_unit("ms").asi8, dates,
+        panel.opens, fields.get("highs", missing), fields.get("lows", missing), panel.closes,
+        fields.get("volume", missing), fields.get("qvol_eff", missing), panel.settlements,
+        fields.get("funding", missing), panel.tradable, panel.opens, panel.closes,
+        retire, tuple(~panel.survivors), fields.get("spot_closes", missing),
+        panel.eligible[:-1], btc, panel.min_qvol_usd, {"source": "BA3 prepared TRAIN"},
+    )
+
+
 def registered_grid(panel, families, start=0, stop=None):
-    """Expand registered US long-only axes and retain every planned scenario."""
+    """Expand registered long-only axes and retain every planned scenario."""
     import pandas as pd
 
     from ba2_loaders import UsEtfUniversePanel
@@ -497,11 +545,14 @@ def registered_grid(panel, families, start=0, stop=None):
 
     panel = panel.validate()
     dates = pd.DatetimeIndex(panel.dates, tz="UTC")
-    opens = pd.DataFrame(panel.opens, index=dates, columns=panel.symbols)
-    closes = pd.DataFrame(panel.closes, index=dates, columns=panel.symbols)
-    mode = "survivor_only"
-    source = UsEtfUniversePanel(mode, panel.symbols, dates, opens, closes, opens, closes,
-                               False, {}, eligible=panel.eligible)
+    mode = "survivor_only" if panel.survivors.all() else "with_delisted"
+    if panel.market == "coin":
+        source = registered_coin_source(panel, dates, mode)
+    else:
+        opens = pd.DataFrame(panel.opens, index=dates, columns=panel.symbols)
+        closes = pd.DataFrame(panel.closes, index=dates, columns=panel.symbols)
+        source = UsEtfUniversePanel(mode, panel.symbols, dates, opens, closes, opens, closes,
+                                   False, {}, eligible=panel.eligible)
     for name, axes in sorted(families.items()):
         plugin, keys, total = registered_axes(panel, name, axes)
         lengths = tuple(map(len, (axes[key] for key in keys)))
@@ -836,7 +887,9 @@ def corrections(sampled, candidates, count, prior):
     estimated = min(count, max(1, math.ceil(count*clusters/max(1, len(sample)))))
     sigma = np.std([x.mean()/max(x.std(ddof=1), 1e-15) for x in sample], ddof=1) if len(sample) > 1 else 0.
     total = count + prior
-    p = [max(item["gates"]["null_stats"]["emp_p_"+k] for k in ("net", "sharpe")) for item, _ in candidates]
+    nulls = [item["gates"]["null_stats"] for item, _ in candidates]
+    p = [1.0 if ns.get("null_resolution_warning", False) else max(ns["emp_p_net"], ns["emp_p_sharpe"])
+         for ns in nulls]
     strict_b, strict_h = adjustments(p, total)
     exploratory_b, exploratory_h = adjustments(p, max(len(p), estimated+prior))
     for i, (item, daily) in enumerate(candidates):
@@ -969,6 +1022,26 @@ def summarize_phases(checkpoints, plan, config):
                 multiplicity=corrected, smoke_benchmark=bench, smoke_gate_control=control)
 
 
+def import_independent_phases(out, plan, identity, count):
+    """Detach the validated shard links before publishing a merged manifest."""
+    import_phases(out, plan, identity, count)
+    for pattern in ("ba3_cells_*.parquet", "ba3_terrain_*.parquet"):
+        for path in out.glob(pattern):
+            path = require_within_trading_data(path)
+            if path.stat().st_nlink < 2:
+                continue
+            with NamedTemporaryFile(dir=out, prefix="ba3_merge_", delete=False) as handle:
+                pending = Path(handle.name)
+                try:
+                    with path.open("rb") as source:
+                        shutil.copyfileobj(source, handle)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                    pending.replace(path)
+                finally:
+                    pending.unlink(missing_ok=True)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", required=True, help="new ba3_ directory below trading_data")
@@ -1031,6 +1104,8 @@ def main(argv=None):
     files = [HERE / name for name in ("ba3_run.py", "ba3_analysis.py", "ba3_engine.py", "FX3_checkpoint.py",
                                       "ba2_registry.py", "ba2_loaders.py", "ba2_adapters.py",
                                       "ba2_plugins_us.py", "ba2_eval.py", "FX5_shards.py")]
+    if any(name.startswith("ba4_") for name in registered):
+        files += [HERE / name for name in ("ba4_registry.py", "ba4_signals.py")]
     identity = dict(config=config, smoke=args.smoke,
                     calendar_sha256=None if args.smoke else calendar_sha,
                     source={file.name: hashlib.sha256(file.read_bytes()).hexdigest() for file in files},
@@ -1065,7 +1140,7 @@ def main(argv=None):
             validate_artifacts(out, manifest["artifacts"])
         else:
             if args.merge is not None:
-                import_phases(out, plan, identity, args.merge)
+                import_independent_phases(out, plan, identity, args.merge)
             checkpoints = checkpoints_at(out)
             manifest = summarize_phases(checkpoints, plan, config)
             artifacts = checkpoints.artifacts

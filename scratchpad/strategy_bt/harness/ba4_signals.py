@@ -54,12 +54,16 @@ class Features:
         self.coin = coin
         self.n = panel.n_complete
         source = panel.closes[:self.n] if coin else panel.adj_closes.to_numpy()
-        self.close = positive(source)
+        self.tradable = panel.tradable[:self.n] if coin else None
+        self.close = positive(self.signal_input(source))
         self.eligible = np.isfinite(self.close)
         if panel.eligible is not None:
             self.eligible &= panel.eligible
         self.equity = np.isin(panel.symbols, EQUITIES)
         self.bond = np.isin(panel.symbols, BONDS)
+
+    def signal_input(self, values):
+        return np.where(self.tradable, values, np.nan) if self.coin else values
 
     @cached_property
     def log_close(self):
@@ -71,11 +75,11 @@ class Features:
 
     @cached_property
     def basis(self):
-        return ratio(self.close, positive(self.panel.spot_closes)) - 1
+        return ratio(self.close, positive(self.signal_input(self.panel.spot_closes))) - 1
 
     @cached_property
     def qvol(self):
-        return np.log(positive(self.panel.qvol_eff))
+        return np.log(positive(self.signal_input(self.panel.qvol_eff)))
 
     @cached_property
     def market(self):
@@ -93,7 +97,7 @@ class Features:
 
     @cached_property
     def cash_mask(self):
-        return np.isfinite(self.close) & np.equal(self.panel.symbols, "IEF")
+        return self.eligible & np.equal(self.panel.symbols, "IEF")
 
     def momentum(self, window):
         return change(self.log_close, window)
@@ -118,10 +122,10 @@ class Features:
         return self.log_close - lag(rolling(self.log_close, window, "max"))
 
     def gap(self):
-        return np.log(positive(self.panel.opens[:self.n])) - lag(self.log_close)
+        return np.log(positive(self.signal_input(self.panel.opens[:self.n]))) - lag(self.log_close)
 
     def intraday(self):
-        return self.log_close - np.log(positive(self.panel.opens[:self.n]))
+        return self.log_close - np.log(positive(self.signal_input(self.panel.opens[:self.n])))
 
     def weekday(self, window):
         score = np.full_like(self.close, np.nan)

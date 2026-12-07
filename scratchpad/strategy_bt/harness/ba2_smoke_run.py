@@ -34,6 +34,27 @@ from ba2_loaders import INTERFACE_VERSION, load_coin_universe, load_us_etf_unive
 from ba2_registry import export_catalog_dict, list_plugins, make_cell_spec
 
 
+def _validated_null_pvalues(stats: dict[str, Any]) -> tuple[float, float]:
+    draws = stats.get("n_shifts", 0)
+    sampled = stats.get("n_unique_sampled_shifts", 0)
+    possible = stats.get("n_unique_possible_shifts", 0)
+    skipped = stats.get("null_skipped", True)
+    if (type(skipped) is not bool or any(type(n) is not int for n in (draws, sampled, possible))
+            or not 0 <= sampled <= possible or draws != sampled
+            or skipped != (draws == 0)):
+        raise ValueError("Inconsistent BA2 circular null sample counts")
+    floor = 1.0 / (draws + 1)
+    declared = stats.get("min_achievable_p", 1.0)
+    if type(declared) not in (int, float) or declared != floor:
+        raise ValueError("Incorrect BA2 circular null p-value floor")
+    values = tuple(stats.get(key, 1.0 if skipped else None)
+                   for key in ("emp_p_sharpe", "emp_p_net"))
+    if any(type(p) not in (int, float) or not math.isfinite(p) or not floor <= p <= 1.0
+           for p in values):
+        raise ValueError("BA2 circular null p-value outside attainable range")
+    return values
+
+
 def apply_batch_post_processing(
     results: list[dict[str, Any]],
     *,
@@ -44,8 +65,7 @@ def apply_batch_post_processing(
     n_denom = sum(1 for r in results if r.get("counts_in_denominator", True))
     if n_denom < 1:
         return 0
-    p_sharpe = [float(r.get("null_stats", {}).get("emp_p_sharpe", 1.0)) for r in results]
-    p_net = [float(r.get("null_stats", {}).get("emp_p_net", 1.0)) for r in results]
+    p_sharpe, p_net = zip(*(_validated_null_pvalues(r.get("null_stats", {})) for r in results))
     bonf_sh = bonferroni_adjust(p_sharpe, n_denom)
     holm_sh = holm_adjust(p_sharpe, n_denom)
     bonf_net = bonferroni_adjust(p_net, n_denom)

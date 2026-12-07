@@ -961,8 +961,10 @@ def circular_shift_null_coin(
     null_sh = np.divide(math.sqrt(365.0) * rets.mean(axis=0), sd, out=np.zeros_like(sd), where=sd > 1e-12)
     null_sh[failed] = -10.0
 
-    raw_emp_p_net = float((int((null_nets >= obs_net - 1e-12).sum()) + 1) / (n_eval + 1))
-    raw_emp_p_sh = float((int((null_sh >= obs_sh - 1e-12).sum()) + 1) / (n_eval + 1))
+    # An unscorable shift cannot improve the evidence against the null.
+    failed = failed | ~np.isfinite(nav).all(axis=0) | (nav <= 0).any(axis=0)
+    raw_emp_p_net = float((int((failed | (null_nets >= obs_net - 1e-12)).sum()) + 1) / (n_eval + 1))
+    raw_emp_p_sh = float((int((failed | (null_sh >= obs_sh - 1e-12)).sum()) + 1) / (n_eval + 1))
     emp_p_net = float(max(raw_emp_p_net, min_achievable_p))
     emp_p_sh = float(max(raw_emp_p_sh, min_achievable_p))
     sh_mean = float(null_sh.mean())
@@ -978,6 +980,7 @@ def circular_shift_null_coin(
         "null_enumeration": str(res_info["null_enumeration"]),
         "null_axis": "daily_signal_clock",
         "null_skipped": False,
+        "n_failed_shifts": int(failed.sum()),
         "emp_p_net": emp_p_net,
         "emp_p_sharpe": emp_p_sh,
         "null_net_median": float(np.median(null_nets)),
@@ -1184,8 +1187,10 @@ def circular_shift_null_us(
     null_sh = np.divide(math.sqrt(252.0) * rets.mean(axis=0), sd, out=np.zeros_like(sd), where=sd > 1e-12)
     null_sh[failed] = -10.0
 
-    raw_emp_p_net = float((int((null_nets >= obs_net - 1e-12).sum()) + 1) / (n_eval + 1))
-    raw_emp_p_sh = float((int((null_sh >= obs_sh - 1e-12).sum()) + 1) / (n_eval + 1))
+    # An unscorable shift cannot improve the evidence against the null.
+    failed = failed | ~np.isfinite(nav).all(axis=0) | (nav <= 0).any(axis=0)
+    raw_emp_p_net = float((int((failed | (null_nets >= obs_net - 1e-12)).sum()) + 1) / (n_eval + 1))
+    raw_emp_p_sh = float((int((failed | (null_sh >= obs_sh - 1e-12)).sum()) + 1) / (n_eval + 1))
     emp_p_net = float(max(raw_emp_p_net, min_achievable_p))
     emp_p_sh = float(max(raw_emp_p_sh, min_achievable_p))
     sh_mean = float(null_sh.mean())
@@ -1201,6 +1206,7 @@ def circular_shift_null_us(
         "null_enumeration": str(res_info["null_enumeration"]),
         "null_axis": "daily_signal_clock",
         "null_skipped": False,
+        "n_failed_shifts": int(failed.sum()),
         "emp_p_net": emp_p_net,
         "emp_p_sharpe": emp_p_sh,
         "null_net_median": float(np.median(null_nets)),

@@ -10,7 +10,7 @@ import pandas as pd
 
 from ba4_batch import evaluate_group, groups
 from ba4_count import count
-from ba4_registry import NEW_PLUGINS, expand_plugin_grid, install_for_batch, list_plugins
+from ba4_registry import NEW_PLUGINS, expand_plugin_grid, list_plugins
 from ba2_loaders import UsEtfUniversePanel, extract_survivor_panel, make_synthetic_coin_panel
 from ba2_loaders import slice_panel_prefix
 from ba2_registry import get_plugin
@@ -63,7 +63,6 @@ class BA4Tests(unittest.TestCase):
         require_trading_data_dir(os.environ.get("TRADING_DATA_DIR"))
         cls.coin = make_synthetic_coin_panel(n_days=520)
         cls.us = synthetic_us()
-        install_for_batch()
 
     def fixtures(self, spec):
         coin = spec.market == "coin"

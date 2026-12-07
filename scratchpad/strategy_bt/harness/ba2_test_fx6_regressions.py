@@ -268,9 +268,8 @@ class TestFX6SA5AndSA6Regressions(unittest.TestCase):
             },
             "stress_retention": {"stress_pass": True},
         }
-        ba2_smoke_run.apply_batch_post_processing([forged_rec])
-        self.assertFalse(forged_rec["post_processing"]["null_resolution_pass"])
-        self.assertFalse(forged_rec["post_processing"]["passes_adjusted_gate"])
+        with self.assertRaisesRegex(ValueError, "sample counts"):
+            ba2_smoke_run.apply_batch_post_processing([forged_rec])
 
     def test_SA5_REG1_daily_clock_zero_shift_exact_parity_coin_and_us(self) -> None:
         # Coin: shift=0 on daily-clock batch simulator MUST match simulate_coin_weights to < 1e-12

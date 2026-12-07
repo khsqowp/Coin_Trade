@@ -15,6 +15,7 @@ import io
 import json
 import os
 from pathlib import Path
+import struct
 import sys
 from typing import Any, Sequence
 import zipfile
@@ -589,6 +590,22 @@ class VerifiedNpzArchive:
         }
 
 
+def require_comment_free_npz(handle) -> None:
+    """Read only the fixed ZIP footer before allowing stdlib directory discovery."""
+    footer = struct.Struct("<4s4H2LH")
+    if handle.seek(0, os.SEEK_END) < footer.size:
+        raise ValueError("NPZ is missing its ZIP footer")
+    handle.seek(-footer.size, os.SEEK_END)
+    raw = handle.read(footer.size)
+    if len(raw) != footer.size:
+        raise ValueError("NPZ ZIP footer changed during verification")
+    signature, disk, dir_disk, disk_count, count, size, offset, comment = footer.unpack(raw)
+    if (signature != b"PK\x05\x06" or comment or disk or dir_disk or disk_count != count
+            or (size != 0xffffffff and offset != 0xffffffff
+                and size + offset > handle.tell() - footer.size)):
+        raise ValueError("NPZ requires a single-disk ZIP with a fixed, comment-free footer")
+
+
 def verify_and_capture_npz(
     *,
     npz_path: Path,
@@ -675,10 +692,11 @@ def verify_and_capture_npz(
 
     # Open NPZ ONCE: validate size, ZIP directory, date-axis members FIRST, then .npy headers;
     # capture full bytes from the SAME open fd ONLY after all boundary/header checks pass.
-    with npz_path.open("rb") as fh:
+    with npz_path.open("rb", buffering=0) as fh:
         stat_size = os.fstat(fh.fileno()).st_size
         if expected_size is not None and stat_size != expected_size:
             raise ValueError(f"Size mismatch for {npz_path.name}: {stat_size} != {expected_size}")
+        require_comment_free_npz(fh)
         with zipfile.ZipFile(fh, "r") as zf:
             namelist1, headers1, idx1, max_ms = _validate_npz_zip_partial(
                 zf,

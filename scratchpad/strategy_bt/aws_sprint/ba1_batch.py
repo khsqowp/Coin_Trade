@@ -268,6 +268,8 @@ def gates_for(m, market=None):
 
 
 def circular_p(metrics, draws):
+    if metrics.get("null_resolution_warning", False):
+        return 1.0
     return max((1 + metrics["null_exceed"]) / (draws + 1), metrics.get("null_min_p", 0.))
 
 

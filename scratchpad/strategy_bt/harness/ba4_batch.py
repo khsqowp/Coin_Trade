@@ -9,7 +9,7 @@ import json
 import os
 from pathlib import Path
 
-from ba4_registry import install_for_batch, list_plugins
+from ba4_registry import list_plugins
 from ba2_registry import make_cell_spec
 from ba2_eval import compare_survivorship_pair, evaluate_cell_safe
 from ba2_loaders import (load_coin_universe, load_us_etf_universe,
@@ -128,7 +128,6 @@ def main():
     planned = [cells for i, cells in enumerate(groups(args.market, args.smoke)) if i % count == index]
     if not planned:
         parser.error("shard has no cells")
-    install_for_batch()
     panels = _smoke_panels() if args.smoke else _train_panels(args.market)
     rows = [row for cells in planned for row in evaluate_group(cells, panels)]
     metrics = {

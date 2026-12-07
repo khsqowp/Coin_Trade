@@ -63,7 +63,7 @@ def _crash_scale(f, p):
 
 NEW_PLUGINS = (
     _coin(1, "funding_change", "Fade changes in average daily funding.",
-          lambda f, w: -change(_window_mean(f.panel.funding, w), w),
+          lambda f, w: -change(_window_mean(f.signal_input(f.panel.funding), w), w),
           fields=("funding",), extra_warmup=42, long_only=False),
     _coin(2, "basis_momentum", "Rank widening against narrowing futures premiums.",
           lambda f, w: change(f.basis, w), fields=("spot_closes",), long_only=False),
@@ -79,12 +79,12 @@ NEW_PLUGINS = (
           lambda f, w: change(rolling(f.qvol, w, "median"), w),
           fields=("qvol_eff",), extra_warmup=42, long_only=False),
     _coin(8, "beta_defensive", "Prefer low trailing beta to the eligible coin basket.",
-          lambda f, w: -f.beta(w), long_only=False),
+          lambda f, w: -f.beta(w), extra_warmup=3, long_only=False),
     _coin(9, "residual_momentum", "Rank trailing returns after basket beta adjustment.",
-          lambda f, w: f.momentum(w) - f.beta(w) * rolling(f.market, w, "sum"), long_only=False),
+          lambda f, w: f.momentum(w) - f.beta(w) * rolling(f.market, w, "sum"), extra_warmup=3, long_only=False),
     _coin(10, "correlation_break", "Trend follow only when basket correlation is falling.",
           lambda f, w: np.where(change(f.market_corr(w), w) < 0, f.momentum(w), np.nan),
-          extra_warmup=42),
+          extra_warmup=45),
     _coin(11, "multi_horizon", "Combine short, medium and long volatility-scaled momentum.",
           lambda f, w: ratio(sum(f.momentum(n) / np.sqrt(n) for n in (w // 2, w, w * 2)), f.vol(w)),
           extra_warmup=42),
@@ -96,13 +96,13 @@ NEW_PLUGINS = (
     _coin(14, "mean_reversion", "Fade deviations from a coin's own trailing log price.",
           lambda f, w: -zscore(f.log_close, w), long_only=False),
     _coin(15, "weekday", "Rank past returns on the signal weekday.",
-          lambda f, w: f.weekday(w), windows=(4, 8, 12), extra_warmup=72),
+          lambda f, w: f.weekday(w), windows=(4, 8, 12), extra_warmup=78),
     _coin(16, "funding_dispersion", "Fade cross-sectional funding deviations amplified by persistence.",
-          lambda f, w: -ratio(_window_mean(f.panel.funding, w),
-                              rolling(f.panel.funding, w, "std")),
+          lambda f, w: -ratio(_window_mean(f.signal_input(f.panel.funding), w),
+                              rolling(f.signal_input(f.panel.funding), w, "std")),
           fields=("funding",), long_only=False),
     _coin(17, "btc_rotation", "Rotate with BTC versus the eligible altcoin basket using relative returns.",
-          lambda f, w: _btc_rotation(f, w)),
+          lambda f, w: _btc_rotation(f, w), extra_warmup=3),
     _coin(18, "range_compression", "Buy rising closes after a contraction in intraday range.",
           lambda f, w: _compression(f, w), fields=("highs", "lows")),
     _coin(19, "downside_risk", "Prefer positive momentum per unit of downside risk.",
@@ -166,7 +166,7 @@ def _breadth(f, w):
 
 
 def _compression(f, w):
-    ranges = np.log(ratio(positive(f.panel.highs), positive(f.panel.lows)))
+    ranges = np.log(ratio(positive(f.signal_input(f.panel.highs)), positive(f.signal_input(f.panel.lows))))
     contraction = _window_mean(ranges, max(2, w // 4)) < _window_mean(ranges, w)
     return np.where(contraction, f.momentum(w), np.nan)
 
@@ -232,5 +232,5 @@ def install_for_batch():
 
 
 def _spot_lead(f, w):
-    spot_mom = change(np.log(positive(f.panel.spot_closes)), w)
+    spot_mom = change(np.log(positive(f.signal_input(f.panel.spot_closes))), w)
     return np.where(spot_mom > 0, spot_mom - f.momentum(w), np.nan)

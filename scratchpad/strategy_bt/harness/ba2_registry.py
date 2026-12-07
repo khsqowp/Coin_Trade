@@ -165,6 +165,10 @@ def list_plugins(market: str | None = None) -> tuple[BatchPluginSpec, ...]:
 
 
 def get_plugin(name: str) -> BatchPluginSpec:
+    if isinstance(name, str) and name.startswith("ba4_") and name not in _REGISTRY:
+        from ba4_registry import get_plugin as get_ba4_plugin
+
+        return get_ba4_plugin(name)
     if name not in _REGISTRY:
         raise KeyError(f"Unknown BA2 plugin: {name!r}")
     return _REGISTRY[name]
