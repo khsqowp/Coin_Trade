@@ -89,4 +89,3 @@ class Checkpoints:
         self.artifacts.update(phase["artifacts"])
         return phase["result"]
 
-
