@@ -255,10 +255,10 @@ def check_infrastructure(ec2, s3, plan):
     if location != plan["region"]:
         raise ValueError("S3 and EC2 must share the approved region")
     rules = s3.get_bucket_lifecycle_configuration(**own)["Rules"]
-    expiring = {rule.get("Filter", {}).get("Prefix") for rule in rules
-                if rule.get("Status") == "Enabled" and rule.get("Expiration") == {"Days": 1}}
+    expiring = [rule.get("Filter") for rule in rules
+                if rule.get("Status") == "Enabled" and rule.get("Expiration") == {"Days": 1}]
     prefix = f'ba5/{plan["run_id"]}/'
-    if not {prefix + "input/", prefix + "results/"} <= expiring:
+    if any({"Prefix": prefix + suffix} not in expiring for suffix in ("input/", "results/")):
         raise ValueError("BA5 requires external lifecycle expiry for abandoned run objects")
     images = ec2.describe_images(ImageIds=[plan["ami"]], Owners=[plan["account"]])["Images"]
     if len(images) != 1:
@@ -332,6 +332,8 @@ def execute(plan, config, payloads, boot, token, *, cleanup=False):
                 or digest(boot) != plan["sources"][BASE + "harness/ba5_bootstrap.sh"])):
         raise ValueError("BA5 execution inputs differ from approved plan")
     deadline = authority.claims["deadline"]
+    if not cleanup:
+        authority.bind_launch(plan, boot, token)
     if not cleanup and deadline - time.time() < 180:
         raise ValueError("approval expires too soon")
     ec2, s3, sts = aws_clients(plan["region"], "ec2", "s3", "sts", authority=authority)

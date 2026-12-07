@@ -1,4 +1,7 @@
 """BA5 signed deployment authority. The issuer's private key stays off-host."""
+from base64 import b64decode
+from hashlib import sha256
+import hmac
 import json
 import os
 from pathlib import Path
@@ -8,22 +11,80 @@ import subprocess
 import time
 
 from ba5_common import REPO, digest, encode, validate_run_id
-from ba5_cost import CLEANUP_RESERVE_SECONDS, limits, number
+from ba5_cost import WATCHDOG_CLEANUP_SECONDS, limits, number
 
 WATCHDOG_FIELDS = ("run_id", "account", "region", "bucket", "deadline", "cleanup_until")
 BUDGET_FIELDS = ("budget_usd", "spot_usd_hour", "overhead_reserve_usd", "attempts", "timeout_seconds")
 
 TRUST_KEY = REPO / ".git/ba5_approval_public.pem"
-CLEANUP_CALLS = frozenset({
-    "GetCallerIdentity", "DescribeInstances", "DescribeSpotInstanceRequests",
-    "CancelSpotInstanceRequests", "TerminateInstances", "DescribeVolumes",
-    "DescribeNetworkInterfaces", "DeleteVolume", "DeleteNetworkInterface",
-    "ListObjectsV2", "GetObject", "DeleteObject",
-})
+LAMBDA_TRUST_KEY = Path(__file__).resolve().with_name("ba5_watchdog_public.pem")
+WATCHDOG_CALLS = frozenset({"GetCallerIdentity", "DescribeInstances", "DescribeSpotInstanceRequests",
+                           "CancelSpotInstanceRequests", "TerminateInstances", "DescribeVolumes",
+                           "DescribeNetworkInterfaces", "DeleteVolume", "DeleteNetworkInterface"})
+CLEANUP_CALLS = WATCHDOG_CALLS | {"ListObjectsV2", "GetObject", "DeleteObject"}
+WATCHDOG_MUTATIONS = {"CancelSpotInstanceRequests", "TerminateInstances",
+                      "DeleteVolume", "DeleteNetworkInterface"}
 WORKER_CALLS = frozenset({"ListObjectsV2", "GetObject", "PutObject"})
 
 
-def signed(token, purpose):
+def _der(data, tag):
+    if len(data) < 2 or data[0] != tag:
+        raise ValueError("invalid RSA public key DER tag")
+    size, offset = data[1], 2
+    if size >= 128:
+        width = size & 127
+        if not 1 <= width <= 2 or len(data) < offset + width:
+            raise ValueError("invalid RSA public key DER length")
+        size = int.from_bytes(data[offset:offset + width], "big")
+        offset += width
+    end = offset + size
+    if end > len(data):
+        raise ValueError("truncated RSA public key")
+    return data[offset:end], data[end:]
+
+
+def rsa_public_key(pem):
+    match = re.fullmatch(rb"-----BEGIN PUBLIC KEY-----\s+([A-Za-z0-9+/=\s]+)-----END PUBLIC KEY-----\s*", pem)
+    if not match:
+        raise ValueError("expected RSA SubjectPublicKeyInfo PEM")
+    spki, tail = _der(b64decode(b"".join(match[1].split()), validate=True), 0x30)
+    algorithm, fields = _der(spki, 0x30)
+    bits, extra = _der(fields, 0x03)
+    if tail or extra or algorithm != bytes.fromhex("06092a864886f70d0101010500") or bits[:1] != b"\0":
+        raise ValueError("expected RSA public key")
+    integers, tail = _der(bits[1:], 0x30)
+    modulus, fields = _der(integers, 0x02)
+    exponent, extra = _der(fields, 0x02)
+    n, e = int.from_bytes(modulus, "big"), int.from_bytes(exponent, "big")
+    if tail or extra or not 2048 <= n.bit_length() <= 4096 or n % 2 == 0 or e != 65537:
+        raise ValueError("unsupported RSA public key")
+    return n, e
+
+
+def rsa_verify(public, message, signature):
+    """Verify a SHA-256 PKCS#1 v1.5 signature with the bundled public key."""
+    modulus, exponent = rsa_public_key(public)
+    width = (modulus.bit_length() + 7) // 8
+    value = int.from_bytes(signature, "big")
+    if len(signature) != width or value >= modulus:
+        return False
+    digest_info = bytes.fromhex("3031300d060960864801650304020105000420") + sha256(message).digest()
+    expected = b"\x00\x01" + b"\xff" * (width - len(digest_info) - 3) + b"\x00" + digest_info
+    return hmac.compare_digest(pow(value, exponent, modulus).to_bytes(width, "big"), expected)
+
+
+def _lambda_verify(claims, signature):
+    fd = os.open(LAMBDA_TRUST_KEY, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as key:
+        mode = os.fstat(fd).st_mode
+        if not stat.S_ISREG(mode) or mode & 0o022 or not os.fstatvfs(fd).f_flag & os.ST_RDONLY:
+            raise PermissionError("BA5 watchdog requires an immutable bundled trust key")
+        public = key.read(4097)
+    if len(public) > 4096 or not rsa_verify(public, encode(claims), signature):
+        raise PermissionError("BA5 approval signature verification failed")
+
+
+def signed(token, purpose, *, runtime="local"):
     if not isinstance(token, dict) or set(token) != {"claims", "signature"}:
         raise ValueError("missing signed BA5 approval")
     claims = token["claims"]
@@ -32,6 +93,9 @@ def signed(token, purpose):
             or not isinstance(signature, str) or not re.fullmatch(r"[0-9a-f]{512,1024}", signature)
             or len(signature) % 2):
         raise ValueError("invalid signed BA5 approval envelope")
+    if runtime == "lambda":
+        _lambda_verify(claims, bytes.fromhex(signature))
+        return json.loads(encode(claims))
     key = os.open(TRUST_KEY, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         st = os.fstat(key)
@@ -86,9 +150,21 @@ def verify_train_source(token, config, metadata=None):
     return claims
 
 
+def verify_result_manifest(manifest):
+    claims = signed(manifest.get("result_attestation"), "ba6-train-results/v1")
+    unsigned = {key: value for key, value in manifest.items() if key != "result_attestation"}
+    if claims.get("manifest_sha256") != digest(encode(unsigned)) or claims.get("point_in_time") is not True:
+        raise ValueError("BA6 result provenance does not bind manifest")
+
+
 class Authority:
-    def __init__(self, token, plan=None, *, phase="work", envelope=None, watchdog_event=None):
-        self.claims = signed(token, "ba5-execution/v1")
+    def __init__(self, token, plan=None, *, phase="work", envelope=None, watchdog_event=None, runtime="local"):
+        if runtime not in ("local", "lambda") or runtime == "lambda" and (phase != "cleanup" or plan is not None):
+            raise ValueError("invalid BA5 authority runtime or scope")
+        self.runtime = runtime
+        self._launch_requests = frozenset()
+        self._cleanup_deadline = None
+        self.claims = signed(token, "ba5-execution/v1", runtime=runtime)
         self._signed_envelope = encode(token)
         self.phase = phase
         if phase not in ("work", "worker", "cleanup"):
@@ -96,7 +172,7 @@ class Authority:
         c = self.claims
         validate_run_id(c["run_id"])
         if (any(type(c[k]) is not int for k in ("start_at", "deadline", "cleanup_until"))
-                or not c["start_at"] < c["deadline"] < c["cleanup_until"] <= c["deadline"] + CLEANUP_RESERVE_SECONDS
+                or not c["start_at"] < c["deadline"] < c["cleanup_until"] <= c["deadline"] + WATCHDOG_CLEANUP_SECONDS
                 or not isinstance(c.get("watchdog"), dict)):
             raise ValueError("BA5 requires an independent, armed run watchdog and finite windows")
         watchdog = c["watchdog"]
@@ -115,7 +191,7 @@ class Authority:
         self.check()
 
     def revalidate(self):
-        if signed(json.loads(self._signed_envelope), "ba5-execution/v1") != self.claims:
+        if signed(json.loads(self._signed_envelope), "ba5-execution/v1", runtime=self.runtime) != self.claims:
             raise PermissionError("BA5 authority claims changed after verification")
         self.check()
 
@@ -128,6 +204,19 @@ class Authority:
             raise ValueError("BA5 approval does not match plan")
         self.check_budget(plan)
 
+    def bind_launch(self, plan, boot, token):
+        from ba5_launch import request
+
+        if self.phase != "work" or encode(token) != self._signed_envelope:
+            raise PermissionError("launch binding requires the original work approval")
+        self.match_plan(plan)
+        if digest(boot) != plan["sources"]["scratchpad/strategy_bt/harness/ba5_bootstrap.sh"]:
+            raise PermissionError("bootstrap differs from the approved BA5 source")
+        self._launch_requests = frozenset(
+            encode(request(plan, boot, self.claims["deadline"], attempt, token))
+            for attempt in range(plan["attempts"])
+        )
+
     def check_budget(self, plan):
         computed, ceiling = limits(plan)
         c = self.claims
@@ -136,12 +225,24 @@ class Authority:
                 or number(ceiling) > number(c["budget_usd"])):
             raise ValueError("BA5 approved budget exceeded")
 
+    def limit_watchdog(self, deadline):
+        if self.runtime != "lambda" or not self.claims["deadline"] < deadline <= self.claims["cleanup_until"]:
+            raise ValueError("invalid watchdog invocation deadline")
+        self._cleanup_deadline = deadline
+
     def check(self, operation=None, *, now=None):
         now = time.time() if now is None else now
         c = self.claims
-        if not c["start_at"] <= now < c["cleanup_until" if self.phase == "cleanup" else "deadline"]:
+        end = c["cleanup_until"] if self.phase == "cleanup" else c["deadline"]
+        if self._cleanup_deadline is not None:
+            end = min(end, self._cleanup_deadline)
+        if not c["start_at"] <= now < end:
             raise TimeoutError("BA5 approval window expired or not yet open")
         allowed = CLEANUP_CALLS if self.phase == "cleanup" else WORKER_CALLS if self.phase == "worker" else None
+        if self.runtime == "lambda":
+            allowed = WATCHDOG_CALLS
+            if operation in WATCHDOG_MUTATIONS and now < c["deadline"]:
+                raise TimeoutError("BA5 watchdog cannot terminate before the signed deadline")
         if operation and allowed is not None and operation not in allowed:
             raise PermissionError(f"BA5 phase prohibits {operation}")
         if operation == "RunInstances" and c["deadline"] - now < 120:
@@ -157,13 +258,8 @@ class Authority:
         if service == "scheduler" and (model.name != "GetSchedule" or params != {
                 "GroupName": c["watchdog"]["group"], "Name": c["watchdog"]["name"]}):
             raise PermissionError("scheduler request outside signed BA5 watchdog")
-        if model.name == "RunInstances":
-            options = params["InstanceMarketOptions"]
-            spot = options["SpotOptions"]
-            if (params["MinCount"] != 1 or params["MaxCount"] != 1
-                    or options["MarketType"] != "spot" or spot["SpotInstanceType"] != "one-time"
-                    or number(spot["MaxPrice"]) != number(c["spot_usd_hour"])):
-                raise PermissionError("EC2 request exceeds signed BA5 compute limits")
+        if model.name == "RunInstances" and encode(params) not in self._launch_requests:
+            raise PermissionError("EC2 request differs from the approved BA5 launch")
         if service == "s3":
             prefix = f'ba5/{c["run_id"]}/'
             key = params.get("Key", params.get("Prefix"))

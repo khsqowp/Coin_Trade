@@ -88,11 +88,9 @@ def terminate(ec2, run_id, known=(), *, sleep=time.sleep, cleanup_deadline=None)
             ec2.cancel_spot_instance_requests(
                 SpotInstanceRequestIds=[r["SpotInstanceRequestId"] for r in requests])
         active = tagged(ec2, run_id) + known_active
-        visible = {item["InstanceId"] for item in active}
         ids = {item["InstanceId"] for item in active if item["State"]["Name"] != "shutting-down"}
         if ids:
             ec2.terminate_instances(InstanceIds=sorted(ids))
-        known.difference_update(visible)
         if not known and not active and not requests and attempt >= 2:
             if drop_orphans(ec2, run_id):
                 return

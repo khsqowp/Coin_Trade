@@ -1,7 +1,7 @@
 """Collect complete BA1 chunks and count planned, failed and missing cells."""
 import json
 
-from ba5_authority import verify_train_source
+from ba5_authority import verify_result_manifest, verify_train_source
 from ba5_common import MAX_PART, SCOPE, atomic, data, digest, encode
 from ba1_batch import aggregate, chunks, read_chunk
 
@@ -70,6 +70,16 @@ def write_ba6_manifest(config, output, batch, inventory, source):
     return name
 
 
+def attest_ba6_manifest(output, attestation):
+    """Finalize a collected result using an independently issued signature."""
+    manifest = json.loads(data(output / "ba5_ba6_manifest.json").read_bytes())
+    manifest["result_attestation"] = attestation
+    verify_result_manifest(manifest)
+    name = "ba5_ba6_manifest_attested.json"
+    atomic(output / name, encode(manifest))
+    return name
+
+
 def collect(store, config, output, batch, shards, *, source=None):
     output = data(output)
     output.mkdir(parents=True, exist_ok=True)
@@ -107,5 +117,20 @@ def collect(store, config, output, batch, shards, *, source=None):
                   complete=not report["status_counts"].get("missing", 0))
     if source is not None and report["complete"]:
         report["ba6_manifest"] = write_ba6_manifest(config, output, batch, inventory, source)
+        report["ba6_manifest_status"] = "PENDING_ATTESTATION"
     atomic(output / "ba5_result.json", encode(report))
     return report
+
+
+
+if __name__ == "__main__":
+    import argparse
+    from pathlib import Path
+
+    parser = argparse.ArgumentParser(description="Finalize a BA5 manifest with an offline result signature.")
+    parser.add_argument("output", type=Path, help="collected run directory under trading_data")
+    parser.add_argument("attestation", help="signed result attestation JSON under trading_data")
+    args = parser.parse_args()
+    with data(args.attestation).open("rb") as handle:
+        token = json.loads(handle.read(1024**2))
+    print(attest_ba6_manifest(args.output, token))

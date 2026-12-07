@@ -47,7 +47,12 @@ def time_sharpes(engine, days, weights, middle, ann):
 def symbol_checks(panel, cell, plugin, ann):
     from ba1_panel import BTC_REFERENCE_PLUGINS
     names = sorted(panel.symbols, key=lambda name: digest(["BA1-symbol-split", name]))
-    refs = {"BTCUSDT"} & set(names) if getattr(plugin, "name", None) in BTC_REFERENCE_PLUGINS else set()
+    if cell["market"] == "us":
+        from hx_us import SYMBOLS
+
+        refs = set(SYMBOLS) & set(names)
+    else:
+        refs = {"BTCUSDT"} & set(names) if getattr(plugin, "name", None) in BTC_REFERENCE_PLUGINS else set()
     result = {}
     for side, half in zip(("a", "b"), (names[::2], names[1::2])):
         prefix = f"symbol_half_{side}"

@@ -158,5 +158,90 @@
         "Condition": {"StringEquals": {"aws:SourceAccount": "ACCOUNT"}}
       }
     ]
+  },
+  "watchdog_identity_policy": {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Sid": "RegionalDiscovery",
+        "Effect": "Allow",
+        "Action": [
+          "ec2:DescribeInstances",
+          "ec2:DescribeSpotInstanceRequests",
+          "ec2:DescribeVolumes",
+          "ec2:DescribeNetworkInterfaces"
+        ],
+        "Resource": "*",
+        "Condition": {
+          "StringEquals": {
+            "aws:RequestedRegion": "REGION"
+          }
+        }
+      },
+      {
+        "Sid": "CleanupOwnedResources",
+        "Effect": "Allow",
+        "Action": [
+          "ec2:TerminateInstances",
+          "ec2:CancelSpotInstanceRequests",
+          "ec2:DeleteVolume",
+          "ec2:DeleteNetworkInterface"
+        ],
+        "Resource": [
+          "arn:aws:ec2:REGION:ACCOUNT:instance/*",
+          "arn:aws:ec2:REGION:ACCOUNT:volume/*",
+          "arn:aws:ec2:REGION:ACCOUNT:network-interface/*",
+          "arn:aws:ec2:REGION:ACCOUNT:spot-instances-request/*"
+        ],
+        "Condition": {
+          "StringEquals": {
+            "ec2:ResourceTag/Project": "CoinTradeBA5",
+            "ec2:ResourceTag/BA5Run": "RUN_ID"
+          }
+        }
+      }
+    ]
+  },
+  "watchdog_trust_policy": {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Effect": "Allow",
+        "Principal": {
+          "Service": "lambda.amazonaws.com"
+        },
+        "Action": "sts:AssumeRole"
+      }
+    ]
+  },
+  "scheduler_invoke_policy": {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Effect": "Allow",
+        "Action": "lambda:InvokeFunction",
+        "Resource": "arn:aws:lambda:REGION:ACCOUNT:function:WATCHDOG_FUNCTION:WATCHDOG_VERSION"
+      }
+    ]
+  },
+  "scheduler_trust_policy": {
+    "Version": "2012-10-17",
+    "Statement": [
+      {
+        "Effect": "Allow",
+        "Principal": {
+          "Service": "scheduler.amazonaws.com"
+        },
+        "Action": "sts:AssumeRole",
+        "Condition": {
+          "StringEquals": {
+            "aws:SourceAccount": "ACCOUNT"
+          },
+          "ArnEquals": {
+            "aws:SourceArn": "arn:aws:scheduler:REGION:ACCOUNT:schedule-group/WATCHDOG_GROUP"
+          }
+        }
+      }
+    ]
   }
 }

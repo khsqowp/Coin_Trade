@@ -176,12 +176,14 @@ class BA6Tests(unittest.TestCase):
         self.assertLess(adj[3], .05)
 
     def test_ba1_compact_checkpoint_normalization(self):
+        from ba1_panel import batch_identity
+
         config = dict(market="crypto", train_end=END, universe_modes=["survivor_only", "with_delisted"],
                       families={"example": {"slot": [0, 1, 2]}}, survivorship_gap=.05,
                       scenarios=[dict(cost=1, delay=0)])
         batch = in_memory([])
         batch.ba1_grid = config
-        batch.manifest["ba1_batch"] = "synthetic_fixture"
+        batch.manifest["ba1_batch"] = batch_identity(config)
         batch.count = 6
         batch._configure_ba1()
         sampler = batch.ba1.iter_cells(config)
@@ -189,7 +191,7 @@ class BA6Tests(unittest.TestCase):
                        concentration=[.5], benchmark=.2)
         records = [dict(id=cid, status="ok", evidence=json.dumps(metrics)) for cid, _ in sampler]
         batch.expected = {record["id"] for record in records}
-        table = pa.Table.from_pylist(records).replace_schema_metadata({b"ba1_batch": b"synthetic_fixture"})
+        table = pa.Table.from_pylist(records).replace_schema_metadata({b"ba1_batch": batch.manifest["ba1_batch"].encode()})
         buffer = pa.BufferOutputStream()
         pq.write_table(table, buffer)
         shard = pq.ParquetFile(pa.BufferReader(buffer.getvalue()))

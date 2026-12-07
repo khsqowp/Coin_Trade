@@ -191,7 +191,11 @@ def aws_clients(region, *services, authority=None):
         raise ValueError("AWS client requires validated BA5 approval")
     if authority.phase == "worker" and services != ("s3",):
         raise PermissionError("BA5 worker is restricted to S3")
-    data(".")
+    if authority.runtime == "lambda":
+        if services != ("ec2", "sts"):
+            raise PermissionError("BA5 watchdog requires only EC2 and STS")
+    else:
+        data(".")
     authority.revalidate()
     import boto3
     from botocore.config import Config

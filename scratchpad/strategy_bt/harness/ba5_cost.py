@@ -2,6 +2,10 @@
 from decimal import Decimal, InvalidOperation, ROUND_FLOOR
 
 CLEANUP_RESERVE_SECONDS = 900
+LAMBDA_TIMEOUT_SECONDS = 900
+WATCHDOG_MAX_WAIT_SECONDS = 119
+WATCHDOG_SAFETY_SECONDS = 30
+WATCHDOG_CLEANUP_SECONDS = LAMBDA_TIMEOUT_SECONDS - WATCHDOG_MAX_WAIT_SECONDS - WATCHDOG_SAFETY_SECONDS
 
 TYPES = {"c7i.2xlarge": (8, "0.357"), "c7i.4xlarge": (16, "0.714"),
          "c7i.8xlarge": (32, "1.428")}
@@ -30,6 +34,8 @@ def limits(spec):
 
 
 def estimate(cells, workers):
+    if type(workers) is not int or workers < 1:
+        raise ValueError("workers must be a positive integer")
     rows = []
     for name, (cpus, price) in TYPES.items():
         parallel = min(cpus, workers)

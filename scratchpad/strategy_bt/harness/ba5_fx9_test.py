@@ -214,6 +214,9 @@ class SA9Tests(unittest.TestCase):
                       scenarios=[dict(cost=c, delay=d) for c, d in ((1, 0), (2, 0), (1, 1))],
                       families={"example": {"slot": [0, 1, 2]}}, survivorship_gap=.05,
                       checkpoint_groups=1, null_draws=1000)
+        from ba1_panel import batch_identity
+
+        batch = batch_identity(config)
         expected = {f"ba1_part_{n:08d}.parquet": cells for n, cells in chunks(config)}
 
         class SyntheticEvaluator:
@@ -240,20 +243,23 @@ class SA9Tests(unittest.TestCase):
             store = common.Store(MemoryS3(), dict(bucket="offline", account="123456789012",
                                                   run_id="ba5-synthetic"))
             with patch.object(ba5_evidence, "build_evaluator", return_value=SyntheticEvaluator().evaluate), \
-                 patch.object(ba5_evidence, "augment", side_effect=extra), \
-                 patch("ba1_panel.batch_identity", return_value="synthetic_batch"):
+                 patch.object(ba5_evidence, "augment", side_effect=extra):
                 ba5_evidence.main([str(config_path), str(original), "0/2"])
                 committed = set()
-                publish(store, original, expected, committed, "synthetic_batch")
+                publish(store, original, expected, committed, batch)
                 self.assertEqual(len(committed), 2)
-                self.assertEqual(restore(store, resumed, expected, "synthetic_batch"), committed)
+                self.assertEqual(restore(store, resumed, expected, batch), committed)
                 ba5_evidence.main([str(config_path), str(resumed), "1/2"])
-                publish(store, resumed, expected, committed, "synthetic_batch")
+                publish(store, resumed, expected, committed, batch)
             source = dict(min_close=START, max_close=END)
             with patch("ba5_authority.verify_train_source", return_value=source), \
                  patch("ba5_collect.verify_train_source", return_value=source):
-                collected = collect(store, config, recovered, "synthetic_batch", 2, source={"fixture": True})
-                analyzed = Analysis(Batch(recovered / collected["ba6_manifest"])).run()
+                collected = collect(store, config, recovered, batch, 2, source={"fixture": True})
+                import json
+
+                manifest_path = recovered / collected["ba6_manifest"]
+                generated = json.loads(manifest_path.read_bytes()) | {"synthetic": True}
+                analyzed = Analysis(Batch(manifest_path, _generated=generated, synthetic=True)).run()
             self.assertEqual(analyzed["cells_counted_in_denominator"], 18)
             self.assertEqual(collected["status_counts"], {"ok": 18})
             self.assertEqual(analyzed["candidate_count"], 1)

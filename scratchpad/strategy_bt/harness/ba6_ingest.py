@@ -67,11 +67,13 @@ def verify_identity(row):
 class Batch:
     """Validate trusted TRAIN provenance before reading checkpoint bodies."""
 
-    def __init__(self, manifest, *, _generated=None):
+    def __init__(self, manifest, *, _generated=None, synthetic=False):
         require_trading_data_dir(os.environ.get("TRADING_DATA_DIR"))
         self.path = require_within_trading_data(Path(manifest))
         self.manifest = json.loads(self.path.read_text()) if _generated is None else dict(_generated)
         spec = self.manifest
+        if synthetic is not False and (synthetic is not True or _generated is None or spec.get("synthetic") is not True):
+            raise ValueError("synthetic mode requires in-process generated input")
         self.market = spec["market"]
         self.start, self.end = iso(spec["train_start"]), iso(spec["train_end"])
         if (spec["interface_version"] != VERSION or spec["scope"] != "TRAIN"
@@ -85,6 +87,10 @@ class Batch:
             if iso(source["min_close"]) != self.start or not self.start < iso(source["max_close"]) <= self.end:
                 raise ValueError("BA5 TRAIN source differs from manifest range")
             self.source_end = iso(source["max_close"])
+            if not synthetic:
+                from ba5_authority import verify_result_manifest
+
+                verify_result_manifest(spec)
         elif _generated is None:
             from ba5_authority import signed
             from ba5_common import digest as sha256, encode as canonical
@@ -118,6 +124,7 @@ class Batch:
     def _configure_ba1(self):
         sys.path.insert(0, str(HERE.parent / "aws_sprint"))
         import ba1_batch
+        from ba1_panel import batch_identity
 
         self.ba1 = ba1_batch
         self.ba1_spec = ba1_batch.grid_spec(self.ba1_grid)
@@ -126,7 +133,7 @@ class Batch:
                 or self.ba1_grid.get("prior_trials", 0) != self.prior
                 or self.ba1_grid["families"] != self.manifest["axes"]
                 or ba1_batch.grid_size(self.ba1_grid) != self.count
-                or not isinstance(self.manifest.get("ba1_batch"), str)):
+                or self.manifest.get("ba1_batch") != batch_identity(self.ba1_grid)):
             raise ValueError("BA1 grid and manifest disagree")
 
     def _ba1_batches(self, path, shard):
@@ -171,7 +178,9 @@ class Batch:
         extra = extra or {}
         n = self.ba1_grid.get("null_draws", 1000)
         net, sharpe = (metrics.get(key) for key in ("null_net_exceed", "null_sharpe_exceed"))
-        return dict(cell["contract"], family_id=cell["family"], status=status.upper(),
+        contract = dict(cell["contract"], params=None)
+        return dict(contract, family_id=cell["family"], status=status.upper(),
+                    registered_params_json=encode(cell["contract"]["params"]),
                     counts_in_denominator=True, start=extra.get("start", self.start),
                     end=extra.get("end", getattr(self, "source_end", self.end)),
                     metrics=dict(net_return=metrics.get("net"), sharpe=metrics.get("sharpe"),
