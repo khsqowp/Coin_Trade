@@ -111,6 +111,11 @@ def ba2_coin_panel_to_ba1_panel(panel: CoinUniversePanel) -> BA1CompatPanel:
             start_j = int(live_rows[0]) if len(live_rows) > 0 else 0
             active[start_j:, j] = 1.0
 
+    spot_close = np.vstack([
+        np.asarray(panel.spot_closes, dtype=float).copy(),
+        np.full((1, n_syms), np.nan, dtype=float),
+    ])
+
     values = {
         "open": opens,
         "close": closes,
@@ -124,6 +129,7 @@ def ba2_coin_panel_to_ba1_panel(panel: CoinUniversePanel) -> BA1CompatPanel:
         "settle16": settle16,
         "active": active,
         "exit": exits,
+        "spot_close": spot_close,
     }
     return BA1CompatPanel(
         dates=panel.dates.copy(),
@@ -205,7 +211,7 @@ def ba1_panel_to_ba2_coin_panel(
         min_obs_7d=min_obs_7d,
         delist_day=delist_day_list,
     )
-    btc_idx = symbols.index("BTCUSDT") if "BTCUSDT" in symbols else 0
+    btc_idx = symbols.index("BTCUSDT") if "BTCUSDT" in symbols else -1
     index_ms = dates.as_unit("ms").asi8.copy()
     return CoinUniversePanel(
         mode=mode,
@@ -340,6 +346,8 @@ def evaluate_ba1_cell(
         raise ValueError(f"Plugin {spec.name} does not support mode {mode!r}")
 
     params = dict(ba1_cell["params"])
+    if isinstance(ba1_cell["cost"], bool) or isinstance(ba1_cell["delay"], bool):
+        raise ValueError("bool is not allowed for BA1 scenario cost or delay")
     cost_mult = float(ba1_cell["cost"])
     lag = 1 + int(ba1_cell["delay"])
     step = int(spec.step_fn(params))
@@ -497,7 +505,7 @@ def ba2_coin_panel_to_ba3_arrays(
         raise ValueError("BA3 Panel requires at least one surviving symbol")
     return {
         "dates": dates,
-        "symbols": np.asarray(panel.symbols, dtype=object),
+        "symbols": np.asarray(panel.symbols, dtype=str),
         "opens": opens,
         "closes": closes,
         "settlements": settlements,
@@ -523,7 +531,7 @@ def ba2_us_panel_to_ba3_arrays(panel: UsEtfUniversePanel) -> dict[str, np.ndarra
     elig[-1, :] = False
     return {
         "dates": dates,
-        "symbols": np.asarray(panel.symbols, dtype=object),
+        "symbols": np.asarray(panel.symbols, dtype=str),
         "opens": opens,
         "closes": closes,
         "settlements": np.zeros((n_rows, 3, n_syms), dtype=float),

@@ -33,7 +33,12 @@ from ba2_loaders import INTERFACE_VERSION, load_coin_universe, load_us_etf_unive
 from ba2_registry import export_catalog_dict, list_plugins, make_cell_spec
 
 
-def apply_batch_post_processing(results: list[dict[str, Any]]) -> int:
+def apply_batch_post_processing(
+    results: list[dict[str, Any]],
+    *,
+    min_null_shifts: int = 1000,
+    min_unique_shifts: int = 20,
+) -> int:
     """Apply Bonferroni/Holm (on both Sharpe and Net p-values), DSR, and full gate check."""
     n_denom = sum(1 for r in results if r.get("counts_in_denominator", True))
     if n_denom < 1:
@@ -61,8 +66,21 @@ def apply_batch_post_processing(results: list[dict[str, Any]]) -> int:
             r.get("oos_checks", {}).get("concentration_pass", False)
             and float(m.get("max_year_log_share", 1.0)) <= 0.70
         )
+        ns = r.get("null_stats", {})
+        n_shifts_val = int(ns.get("n_shifts", 0))
+        null_min_shifts_ok = bool(n_shifts_val >= int(min_null_shifts))
+        null_res_warn = bool(ns.get("null_resolution_warning", True))
+        n_unique_sampled = int(ns.get("n_unique_sampled_shifts", 0))
+        min_ach_p = float(ns.get("min_achievable_p", 1.0))
+        null_resolution_ok = bool(
+            not null_res_warn
+            and n_unique_sampled >= int(min_unique_shifts)
+            and min_ach_p <= 0.05
+        )
         null_ok = (
-            not bool(r.get("null_stats", {}).get("null_skipped", True))
+            not bool(ns.get("null_skipped", True))
+            and null_min_shifts_ok
+            and null_resolution_ok
             and holm_sh[idx] <= 0.05
             and holm_net[idx] <= 0.05
         )
@@ -75,6 +93,9 @@ def apply_batch_post_processing(results: list[dict[str, Any]]) -> int:
             "dsr": dsr_info["dsr"],
             "sr0_ann": dsr_info["sr0_ann"],
             "z_dsr": dsr_info["z_dsr"],
+            "null_min_shifts_pass": null_min_shifts_ok,
+            "null_resolution_pass": null_resolution_ok,
+            "null_pass": bool(null_ok),
             "stress_pass": stress_ok,
             "concentration_pass": conc_ok,
             "passes_adjusted_gate": bool(

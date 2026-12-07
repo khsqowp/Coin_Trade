@@ -106,6 +106,14 @@ def make_cell_spec(
     min_qvol_usd: float = 1_000_000.0,
     delist_haircut: float = 0.0,
 ) -> CellSpec:
+    for _arg_name, _arg_val in (
+        ("cost_mult", cost_mult),
+        ("lag", lag),
+        ("min_qvol_usd", min_qvol_usd),
+        ("delist_haircut", delist_haircut),
+    ):
+        if isinstance(_arg_val, bool):
+            raise TypeError(f"bool is not allowed for {_arg_name}: {_arg_val!r}")
     sorted_params = {k: params[k] for k in sorted(params)}
     base = {
         "interface_version": INTERFACE_VERSION,

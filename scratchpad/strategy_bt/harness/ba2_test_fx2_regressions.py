@@ -253,7 +253,7 @@ class TestFX2Regressions(unittest.TestCase):
             bad_meta.write_text(
                 json.dumps({
                     "symbols": ["A", "B"],
-                    "last_open_ms": int(pd.Timestamp("2026-06-05", tz="UTC").as_unit("ms").value),
+                    "last_open_ms": ba2_loaders._timestamp_to_epoch_ms(pd.Timestamp("2026-06-05", tz="UTC")),
                     "bridge_kline_gaps_with_mark": False,
                 }),
                 encoding="utf-8",
@@ -265,8 +265,8 @@ class TestFX2Regressions(unittest.TestCase):
                         meta_path=bad_meta,
                         expected_sha="0" * 64,
                         expected_size=123,
-                        cutoff_ms=int(ba2_loaders.COIN_TRAIN_CUTOFF_TS.as_unit("ms").value),
-                        sealed_ms=int(ba2_loaders.SEALED_START_UTC.as_unit("ms").value),
+                        cutoff_ms=ba2_loaders.COIN_TRAIN_CUTOFF_MS,
+                        sealed_ms=ba2_loaders.SEALED_START_MS,
                     )
 
     # ------------------------------------------------------------------
@@ -619,7 +619,16 @@ class TestFX2Regressions(unittest.TestCase):
             "metrics": {"sharpe": 3.0, "n_obs": 1000, "skew": 0.0, "ex_kurt": 0.0, "max_year_log_share": 0.45},
             "benchmarks": {"beats_static_benchmark": True},
             "oos_checks": {"time_oos_pass": True, "symbol_oos_pass": True, "concentration_pass": True},
-            "null_stats": {"n_shifts": 1000, "null_skipped": False, "emp_p_sharpe": 0.001, "emp_p_net": 0.001},
+            "null_stats": {
+                "n_shifts": 1000,
+                "n_unique_possible_shifts": 1000,
+                "n_unique_sampled_shifts": 1000,
+                "min_achievable_p": 1.0 / 1001.0,
+                "null_resolution_warning": False,
+                "null_skipped": False,
+                "emp_p_sharpe": 0.001,
+                "emp_p_net": 0.001,
+            },
             "stress_retention": {"stress_pass": True},
         }
         # 1. All gates pass -> True

@@ -46,8 +46,61 @@ COIN_TRAIN_CUTOFF_TS = pd.Timestamp(COIN_TRAIN_CUTOFF, tz="UTC")
 US_TRAIN_CUTOFF_TS = pd.Timestamp(US_TRAIN_CUTOFF)
 SEALED_START_UTC = pd.Timestamp(SEALED_START, tz="UTC")
 SEALED_START_NAIVE = pd.Timestamp(SEALED_START)
-COIN_TRAIN_CUTOFF_MS = int(COIN_TRAIN_CUTOFF_TS.as_unit("ms").value)
-SEALED_START_MS = int(SEALED_START_UTC.as_unit("ms").value)
+
+# Explicit epoch-millisecond bounds (2000-01-01 .. 2100-01-01) to reject seconds/us/ns units
+MIN_VALID_EPOCH_MS = 946_684_800_000
+MAX_VALID_EPOCH_MS = 4_102_444_800_000
+
+
+def _timestamp_to_epoch_ms(ts: pd.Timestamp) -> int:
+    """Convert a pandas Timestamp to exact UTC epoch milliseconds (never nanoseconds)."""
+    ts_utc = ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+    return int(ts_utc.asm8.astype("datetime64[ms]").astype(np.int64))
+
+
+def _validate_epoch_ms_scalar(value: Any, label: str) -> int:
+    """Reject booleans, non-integers, or non-millisecond units (seconds, microseconds, nanoseconds)."""
+    if isinstance(value, bool):
+        raise ValueError(f"Boolean is not a valid epoch-ms timestamp for {label}: {value!r}")
+    if isinstance(value, (int, np.integer)):
+        ival = int(value)
+    elif isinstance(value, (float, np.floating)):
+        if not np.isfinite(value) or float(int(value)) != float(value):
+            raise ValueError(f"Non-integer timestamp for {label}: {value!r}")
+        ival = int(value)
+    else:
+        raise ValueError(f"Expected integer epoch-ms timestamp for {label}, got {type(value).__name__}")
+    if ival < MIN_VALID_EPOCH_MS or ival > MAX_VALID_EPOCH_MS:
+        raise ValueError(
+            f"Invalid timestamp unit for {label}: {ival} outside valid epoch-ms range "
+            f"[{MIN_VALID_EPOCH_MS}, {MAX_VALID_EPOCH_MS}]"
+        )
+    return ival
+
+
+def _validate_epoch_ms_array(arr: np.ndarray, label: str) -> np.ndarray:
+    """Reject empty, non-1D, non-integer, or non-millisecond timestamp arrays."""
+    if arr.ndim != 1 or len(arr) == 0:
+        raise ValueError(f"Expected non-empty 1D timestamp array for {label}, got shape {arr.shape}")
+    if arr.dtype == np.bool_ or not np.issubdtype(arr.dtype, np.integer):
+        raise ValueError(f"Expected integer timestamp dtype for {label}, got {arr.dtype}")
+    vals = arr.astype(np.int64, copy=False)
+    lo = int(vals.min())
+    hi = int(vals.max())
+    if lo < MIN_VALID_EPOCH_MS or hi > MAX_VALID_EPOCH_MS:
+        raise ValueError(
+            f"Invalid timestamp unit in {label}: range [{lo}, {hi}] outside valid epoch-ms range "
+            f"[{MIN_VALID_EPOCH_MS}, {MAX_VALID_EPOCH_MS}]"
+        )
+    return vals
+
+
+COIN_TRAIN_CUTOFF_MS = _timestamp_to_epoch_ms(COIN_TRAIN_CUTOFF_TS)
+SEALED_START_MS = _timestamp_to_epoch_ms(SEALED_START_UTC)
+if COIN_TRAIN_CUTOFF_MS != 1_699_228_800_000 or SEALED_START_MS != 1_780_272_000_000:
+    raise RuntimeError(
+        f"Unexpected epoch-ms boundary constants: cutoff={COIN_TRAIN_CUTOFF_MS}, sealed={SEALED_START_MS}"
+    )
 
 VALID_COIN_MODES = ("survivor_only", "with_delisted")
 VALID_US_MODES = ("survivor_only",)
@@ -323,42 +376,107 @@ def _read_npy_int64_index_only(zf: zipfile.ZipFile, member_name: str) -> np.ndar
     return arr.astype(np.int64, copy=False)
 
 
-def verify_npz_boundary_pre_load(
+@dataclass(frozen=True)
+class VerifiedNpzArchive:
+    """Immutable bundle binding verified NPZ and metadata bytes directly to deserialization (no TOCTOU)."""
+    npz_path: Path
+    meta_path: Path
+    npz_bytes: bytes
+    meta_bytes: bytes
+    npz_sha256: str
+    meta_sha256: str
+    npz_size: int
+    meta: dict[str, Any]
+    max_ms: int
+
+    def open_npz(self) -> Any:
+        """Deserialize strictly from the already-verified in-memory bytes (never re-opens disk)."""
+        return np.load(io.BytesIO(self.npz_bytes), allow_pickle=False)
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "npz_sha256": self.npz_sha256,
+            "npz_size": self.npz_size,
+            "meta_sha256": self.meta_sha256,
+            "max_ms": self.max_ms,
+        }
+
+
+def verify_and_capture_npz(
     *,
     npz_path: Path,
     meta_path: Path,
     expected_sha: str | None = None,
     expected_size: int | None = None,
+    expected_meta_sha: str | None = None,
+    expected_meta_size: int | None = None,
     cutoff_ms: int = COIN_TRAIN_CUTOFF_MS,
     sealed_ms: int = SEALED_START_MS,
     expected_rows: int | None = None,
     shape_member: str = "closes.npy",
+    required_members: tuple[str, ...] = (),
     index_members: tuple[str, ...] = (),
-) -> dict[str, Any]:
-    """Fail-closed pre-load integrity & TRAIN boundary check BEFORE deserializing any price array."""
+    index_shape_map: dict[str, str] | None = None,
+) -> VerifiedNpzArchive:
+    """Fail-closed pre-load integrity, unit, axis & TRAIN boundary check binding verified bytes."""
+    cutoff_val = _validate_epoch_ms_scalar(cutoff_ms, "cutoff_ms")
+    sealed_val = _validate_epoch_ms_scalar(sealed_ms, "sealed_ms")
+    if cutoff_val >= sealed_val:
+        raise ValueError(f"Invalid boundary configuration: cutoff_ms={cutoff_val} >= sealed_ms={sealed_val}")
+    if cutoff_val > COIN_TRAIN_CUTOFF_MS:
+        raise ValueError(f"Refusing weakened cutoff_ms={cutoff_val} > {COIN_TRAIN_CUTOFF_MS}")
+    if sealed_val > SEALED_START_MS:
+        raise ValueError(f"Refusing weakened sealed_ms={sealed_val} > {SEALED_START_MS}")
+
     npz_path = require_within_trading_data(npz_path)
     meta_path = require_within_trading_data(meta_path)
     if not npz_path.is_file() or not meta_path.is_file():
         raise FileNotFoundError(f"Missing coin input file: {npz_path} or {meta_path}")
 
-    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    # Read metadata ONCE and verify both pin and boundary timestamps from the exact captured bytes
+    meta_text = meta_path.read_text(encoding="utf-8")
+    meta_bytes = meta_text.encode("utf-8")
+    meta_sha = sha256(meta_bytes).hexdigest()
+    if expected_meta_size is not None and len(meta_bytes) != expected_meta_size:
+        raise ValueError(f"Meta size mismatch for {meta_path.name}: {len(meta_bytes)} != {expected_meta_size}")
+    if expected_meta_sha is not None and meta_sha != expected_meta_sha:
+        raise ValueError(
+            f"Meta SHA-256 mismatch for {meta_path.name}: {meta_sha[:12]} != {expected_meta_sha[:12]}"
+        )
+    meta = json.loads(meta_text)
+    if not isinstance(meta, dict):
+        raise ValueError(f"Expected JSON object in {meta_path.name}")
+
+    meta_max_ms: int | None = None
     if "last_open_ms" in meta:
-        last_open_ms = int(meta["last_open_ms"])
-        if last_open_ms >= sealed_ms:
-            raise ValueError(f"Sealed data blocked in meta {meta_path.name}: {last_open_ms} >= {sealed_ms}")
-        if last_open_ms > cutoff_ms:
-            raise ValueError(f"Holdout data blocked in meta {meta_path.name}: {last_open_ms} > {cutoff_ms}")
+        last_open_ms = _validate_epoch_ms_scalar(meta["last_open_ms"], f"{meta_path.name}:last_open_ms")
+        if last_open_ms >= sealed_val:
+            raise ValueError(f"Sealed data blocked in meta {meta_path.name}: {last_open_ms} >= {sealed_val}")
+        if last_open_ms > cutoff_val:
+            raise ValueError(f"Holdout data blocked in meta {meta_path.name}: {last_open_ms} > {cutoff_val}")
+        meta_max_ms = last_open_ms
     if "last_price_date" in meta:
         lp = pd.Timestamp(str(meta["last_price_date"]), tz="UTC")
         if lp >= SEALED_START_UTC or lp > COIN_TRAIN_CUTOFF_TS:
             raise ValueError(f"Post-cutoff last_price_date in {meta_path.name}: {meta['last_price_date']}")
+        lp_ms = _timestamp_to_epoch_ms(lp)
+        meta_max_ms = lp_ms if meta_max_ms is None else max(meta_max_ms, lp_ms)
+    if "archive_month_max" in meta and meta["archive_month_max"] is not None:
+        am_ts = pd.Timestamp(f"{meta['archive_month_max']}-01", tz="UTC")
+        if am_ts >= SEALED_START_UTC or am_ts > COIN_TRAIN_CUTOFF_TS:
+            raise ValueError(
+                f"Post-cutoff archive_month_max in {meta_path.name}: {meta['archive_month_max']}"
+            )
     for sym, sm in (meta.get("symbol_meta") or {}).items():
         ld = sm.get("last_date")
         if ld is not None:
             ts = pd.Timestamp(str(ld), tz="UTC")
             if ts >= SEALED_START_UTC or ts > COIN_TRAIN_CUTOFF_TS:
                 raise ValueError(f"Post-cutoff symbol_meta date for {sym} in {meta_path.name}: {ld}")
+    if not index_members and meta_max_ms is None:
+        raise ValueError(f"Missing date boundary metadata in {meta_path.name} with no index_members")
 
+    # Read NPZ ONCE; verify digest, price-member presence, header shapes, and date-axis integrity on raw_bytes
     raw_bytes = npz_path.read_bytes()
     actual_size = len(raw_bytes)
     actual_sha = sha256(raw_bytes).hexdigest()
@@ -370,68 +488,142 @@ def verify_npz_boundary_pre_load(
     max_ms: int | None = None
     with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
         names = set(zf.namelist())
-        if shape_member in names:
-            shape = _read_npy_header_shape(zf, shape_member)
-            if expected_rows is not None and shape[0] != expected_rows:
-                raise ValueError(
-                    f"Row count mismatch in {npz_path.name}:{shape_member}: {shape[0]} != {expected_rows}"
-                )
+        if not shape_member or shape_member not in names:
+            raise ValueError(f"Missing required price member {shape_member!r} in {npz_path.name}")
+        member_shapes: dict[str, tuple[int, ...]] = {}
+        shape = _read_npy_header_shape(zf, shape_member)
+        if len(shape) < 1 or shape[0] <= 0 or (len(shape) >= 2 and shape[1] <= 0):
+            raise ValueError(f"Invalid shape for {shape_member} in {npz_path.name}: {shape}")
+        if expected_rows is not None and shape[0] != expected_rows:
+            raise ValueError(
+                f"Row count mismatch in {npz_path.name}:{shape_member}: {shape[0]} != {expected_rows}"
+            )
+        member_shapes[shape_member] = shape
+
+        for req in required_members:
+            if req not in names:
+                raise ValueError(f"Missing required member {req!r} in {npz_path.name}")
+            if req not in member_shapes:
+                rshape = _read_npy_header_shape(zf, req)
+                if len(rshape) < 1 or rshape[0] <= 0:
+                    raise ValueError(f"Invalid shape for {req} in {npz_path.name}: {rshape}")
+                member_shapes[req] = rshape
+
         for im in index_members:
             if im not in names:
                 raise ValueError(f"Missing required timestamp index {im} in {npz_path.name}")
-            idx_arr = _read_npy_int64_index_only(zf, im)
-            if len(idx_arr) == 0:
-                raise ValueError(f"Empty timestamp index {im} in {npz_path.name}")
-            im_max = int(idx_arr.max())
-            if im_max >= sealed_ms:
-                raise ValueError(f"Sealed timestamp in {npz_path.name}:{im}: {im_max} >= {sealed_ms}")
-            if im_max > cutoff_ms:
-                raise ValueError(f"Holdout timestamp in {npz_path.name}:{im}: {im_max} > {cutoff_ms}")
+            idx_arr = _validate_epoch_ms_array(
+                _read_npy_int64_index_only(zf, im), f"{npz_path.name}:{im}"
+            )
+            if len(idx_arr) > 1 and not bool(np.all(np.diff(idx_arr) > 0)):
+                raise ValueError(
+                    f"Date index {im} in {npz_path.name} is not strictly increasing and unique"
+                )
+            paired = (index_shape_map or {}).get(im, shape_member)
+            if paired not in names:
+                raise ValueError(f"Missing paired price member {paired!r} for index {im} in {npz_path.name}")
+            if paired not in member_shapes:
+                member_shapes[paired] = _read_npy_header_shape(zf, paired)
+            expected_len = member_shapes[paired][0]
+            if len(idx_arr) != expected_len:
+                raise ValueError(
+                    f"Date index length mismatch in {npz_path.name}:{im}: "
+                    f"{len(idx_arr)} != {paired} rows ({expected_len})"
+                )
+            im_max = int(idx_arr[-1])
+            if im_max >= sealed_val:
+                raise ValueError(f"Sealed timestamp in {npz_path.name}:{im}: {im_max} >= {sealed_val}")
+            if im_max > cutoff_val:
+                raise ValueError(f"Holdout timestamp in {npz_path.name}:{im}: {im_max} > {cutoff_val}")
             max_ms = im_max if max_ms is None else max(max_ms, im_max)
 
-    if max_ms is None and "last_open_ms" in meta:
-        max_ms = int(meta["last_open_ms"])
-    return {
-        "npz_sha256": actual_sha,
-        "npz_size": actual_size,
-        "meta_sha256": sha256(meta_path.read_bytes()).hexdigest(),
-        "max_ms": max_ms,
-    }
+    if max_ms is None:
+        if meta_max_ms is None:
+            raise ValueError(f"Unable to verify date boundary for {npz_path.name}")
+        max_ms = meta_max_ms
+    return VerifiedNpzArchive(
+        npz_path=npz_path,
+        meta_path=meta_path,
+        npz_bytes=raw_bytes,
+        meta_bytes=meta_bytes,
+        npz_sha256=actual_sha,
+        meta_sha256=meta_sha,
+        npz_size=actual_size,
+        meta=meta,
+        max_ms=int(max_ms),
+    )
 
 
-def verify_coin_inputs_pre_load(root: Path) -> dict[str, Any]:
-    """Verify all pinned D1 + C1 coin TRAIN snapshots BEFORE deserializing any price array."""
+def verify_npz_boundary_pre_load(
+    *,
+    npz_path: Path,
+    meta_path: Path,
+    expected_sha: str | None = None,
+    expected_size: int | None = None,
+    expected_meta_sha: str | None = None,
+    expected_meta_size: int | None = None,
+    cutoff_ms: int = COIN_TRAIN_CUTOFF_MS,
+    sealed_ms: int = SEALED_START_MS,
+    expected_rows: int | None = None,
+    shape_member: str = "closes.npy",
+    required_members: tuple[str, ...] = (),
+    index_members: tuple[str, ...] = (),
+    index_shape_map: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Fail-closed pre-load integrity & TRAIN boundary check BEFORE deserializing any price array."""
+    archive = verify_and_capture_npz(
+        npz_path=npz_path,
+        meta_path=meta_path,
+        expected_sha=expected_sha,
+        expected_size=expected_size,
+        expected_meta_sha=expected_meta_sha,
+        expected_meta_size=expected_meta_size,
+        cutoff_ms=cutoff_ms,
+        sealed_ms=sealed_ms,
+        expected_rows=expected_rows,
+        shape_member=shape_member,
+        required_members=required_members,
+        index_members=index_members,
+        index_shape_map=index_shape_map,
+    )
+    return archive.summary()
+
+
+def _verify_coin_inputs_and_capture(root: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Verify all pinned D1 + C1 coin TRAIN snapshots ONCE and retain exact verified bytes (no TOCTOU)."""
     root = require_within_trading_data(root)
     d1_meta_path = require_within_trading_data(root / "d1_panel_20261206.json")
     d1_npz_path = require_within_trading_data(root / "d1_daily_panels_20261206.npz")
 
-    # 1. Verify pinned metadata sizes & hashes first
+    # 1. Verify D1 meta + npz ONCE and capture verified bytes
     d1_meta_exp_sz, d1_meta_exp_sha = PINNED_COIN_INPUTS["d1_panel_20261206.json"]
-    d1_meta_bytes = d1_meta_path.read_bytes()
-    if len(d1_meta_bytes) != d1_meta_exp_sz or sha256(d1_meta_bytes).hexdigest() != d1_meta_exp_sha:
-        raise ValueError("d1_panel_20261206.json failed pinned size/SHA-256 pre-load check")
-
-    # 2. Verify D1 npz pinned digest and index_ms arrays before loading prices
     d1_exp_sz, d1_exp_sha = PINNED_COIN_INPUTS["d1_daily_panels_20261206.npz"]
-    d1_info = verify_npz_boundary_pre_load(
+    d1_archive = verify_and_capture_npz(
         npz_path=d1_npz_path,
         meta_path=d1_meta_path,
         expected_sha=d1_exp_sha,
         expected_size=d1_exp_sz,
+        expected_meta_sha=d1_meta_exp_sha,
+        expected_meta_size=d1_meta_exp_sz,
         expected_rows=1096,
         shape_member="um_closes.npy",
+        required_members=("um_opens.npy", "um_closes.npy", "spot_opens.npy", "spot_closes.npy"),
         index_members=("um_index_ms.npy", "spot_index_ms.npy"),
+        index_shape_map={"um_index_ms.npy": "um_closes.npy", "spot_index_ms.npy": "spot_closes.npy"},
     )
 
-    # 3. Verify C1 UM & Spot cache metadata, pinned SHA-256, and .npy header row counts
+    # 2. Verify C1 UM & Spot cache metadata + NPZ ONCE and capture verified bytes
     universes = C1.discover_binance_universes()
+    c1_archives: dict[str, VerifiedNpzArchive] = {}
     c1_infos: dict[str, dict[str, Any]] = {}
+    c1_extras: dict[str, tuple[str, ...]] = {}
     day_ms = 86_400_000
     for kind, used_syms, start_ms in (
         ("um", C1.USED_UM_SYMBOLS, int(C1.START_UM)),
         ("spot", C1.USED_SPOT_SYMBOLS, int(C1.START_SPOT)),
     ):
         extra = tuple(s for s in universes[f"all_{kind}"] if s not in used_syms)
+        c1_extras[kind] = extra
         tag = C1._cache_key(kind, extra, False)
         rel_meta = f"cache/c1_oos/c1_panel_{kind}_{tag}.meta.json"
         rel_npz = f"cache/c1_oos/c1_panel_{kind}_{tag}.npz"
@@ -440,67 +632,157 @@ def verify_coin_inputs_pre_load(root: Path) -> dict[str, Any]:
         if rel_meta not in PINNED_COIN_INPUTS or rel_npz not in PINNED_COIN_INPUTS:
             raise ValueError(f"Unpinned C1 {kind} cache path: {rel_npz}")
         exp_m_sz, exp_m_sha = PINNED_COIN_INPUTS[rel_meta]
-        m_bytes = meta_p.read_bytes()
-        if len(m_bytes) != exp_m_sz or sha256(m_bytes).hexdigest() != exp_m_sha:
-            raise ValueError(f"{rel_meta} failed pinned size/SHA-256 pre-load check")
         exp_n_sz, exp_n_sha = PINNED_COIN_INPUTS[rel_npz]
         expected_rows = (int(C1.LAST_OPEN) - start_ms) // day_ms + 1
-        c1_infos[kind] = verify_npz_boundary_pre_load(
+        arch = verify_and_capture_npz(
             npz_path=npz_p,
             meta_path=meta_p,
             expected_sha=exp_n_sha,
             expected_size=exp_n_sz,
+            expected_meta_sha=exp_m_sha,
+            expected_meta_size=exp_m_sz,
             expected_rows=expected_rows,
             shape_member="closes.npy",
+            required_members=("opens.npy", "closes.npy", "tradable.npy"),
         )
-        c1_infos[kind]["rel_npz"] = rel_npz
+        c1_archives[kind] = arch
+        info = arch.summary()
+        info["rel_npz"] = rel_npz
+        c1_infos[kind] = info
 
-    max_ms = max(
-        x for x in (d1_info["max_ms"], c1_infos["um"]["max_ms"], c1_infos["spot"]["max_ms"]) if x is not None
-    )
+    max_ms = max(d1_archive.max_ms, c1_archives["um"].max_ms, c1_archives["spot"].max_ms)
     max_date_str = str(pd.Timestamp(max_ms, unit="ms", tz="UTC").date())
-    return {
+    summary = {
         "pre_load_verified": True,
         "max_verified_ms": max_ms,
         "max_verified_date": max_date_str,
-        "d1": d1_info,
+        "d1": d1_archive.summary(),
         "c1_um": c1_infos["um"],
         "c1_spot": c1_infos["spot"],
     }
+    captured = {
+        "d1": d1_archive,
+        "c1_um": c1_archives["um"],
+        "c1_spot": c1_archives["spot"],
+        "universes": universes,
+        "extras": c1_extras,
+    }
+    return summary, captured
+
+
+def verify_coin_inputs_pre_load(root: Path) -> dict[str, Any]:
+    """Verify all pinned D1 + C1 coin TRAIN snapshots BEFORE deserializing any price array."""
+    summary, _captured = _verify_coin_inputs_and_capture(root)
+    return summary
+
+
+def _assemble_cr2_arrays_from_verified(
+    d1_archive: VerifiedNpzArchive,
+    c1_um_archive: VerifiedNpzArchive,
+    cohort_um: tuple[str, ...],
+    extra_um: tuple[str, ...],
+    root: Path,
+) -> tuple[dict[str, Any], pd.DataFrame, dict[str, str]]:
+    """Deserialize D1 + C1 UM strictly from verified in-memory bytes (reproduces CR2_panel with zero re-open)."""
+    meta = d1_archive.meta
+    if meta.get("last_price_date") != COIN_PANEL_LAST_CLOSE or meta.get("archive_month_max") != "2023-10":
+        raise ValueError("Unexpected D1 provenance")
+    provenance = c1_um_archive.meta
+    if (
+        provenance.get("symbols") != list(extra_um)
+        or provenance.get("last_open_ms") != C1.LAST_OPEN
+        or provenance.get("bridge_kline_gaps_with_mark")
+        or len(cohort_um) != 35
+    ):
+        raise ValueError("Unexpected local UM roster or C1 provenance")
+
+    dates = pd.date_range(CR2_panel.FIRST, CR2_panel.STOP, tz="UTC")
+    index = dates.as_unit("ms").asi8.copy()
+    n = len(index) - 1
+    with d1_archive.open_npz() as d, c1_um_archive.open_npz() as c:
+        if not np.array_equal(d["um_index_ms"], index):
+            raise ValueError("D1 grid mismatch")
+        symbols = tuple(str(s) for s in d["um_symbols"]) + tuple(extra_um)
+        if set(symbols) != set(cohort_um) | set(meta["cohorts"]["um"]) or len(set(symbols)) != len(symbols):
+            raise ValueError("Duplicate or missing UM contract")
+        arrays = {
+            key: np.concatenate((d[f"um_{key}"][:n], c[key][:n]), axis=-1)
+            for key in CR2_panel.FIELDS
+        }
+        final = np.where(arrays["tradable"][-1], arrays["closes"][-1], arrays["mark_closes"][-1])
+        for key in ("opens", "closes", "mark_opens", "mark_closes"):
+            arrays[key] = np.vstack((arrays[key], final))
+        arrays["settlements"] = np.concatenate((arrays["settlements"], np.zeros_like(arrays["settlements"][:1])))
+        valid = np.vstack((arrays.pop("tradable"), np.zeros((1, len(symbols)), dtype=bool)))
+        end_days = tuple(None if int(i) < 0 else int(i) for i in d["um_delist_day"]) + (None,) * len(extra_um)
+        mark_opens, mark_closes = arrays.pop("mark_opens"), arrays.pop("mark_closes")
+        spot_grid = d["spot_index_ms"]
+        offset = int(np.searchsorted(spot_grid, index[0]))
+        if not np.array_equal(spot_grid[offset : offset + n + 1], index):
+            raise ValueError("D1 spot grid does not cover the UM calendar")
+        spot = pd.DataFrame(d["spot_closes"][offset : offset + n], columns=d["spot_symbols"]).reindex(columns=symbols)
+
+    for prices in (mark_opens, mark_closes):
+        prices[:] = pd.DataFrame(prices).ffill().to_numpy()
+
+    assembled = {
+        "dates": dates,
+        "index_ms": index,
+        "symbols": symbols,
+        "arrays": arrays,
+        "tradable": valid,
+        "mark_opens": mark_opens,
+        "mark_closes": mark_closes,
+        "delist_day": end_days,
+        "injected": tuple(meta["cohorts"]["um"]),
+    }
+    sources = {
+        str(d1_archive.npz_path.relative_to(root)): d1_archive.npz_sha256,
+        str(d1_archive.meta_path.relative_to(root)): d1_archive.meta_sha256,
+        str(c1_um_archive.npz_path.relative_to(root)): c1_um_archive.npz_sha256,
+        str(c1_um_archive.meta_path.relative_to(root)): c1_um_archive.meta_sha256,
+    }
+    return assembled, spot, sources
 
 
 def _load_extended_spot_closes(
     um_symbols: tuple[str, ...],
     um_index_ms: np.ndarray,
     d1_spot_df: pd.DataFrame,
-    pre_verified_spot: dict[str, Any] | None = None,
+    pre_verified_spot: VerifiedNpzArchive | dict[str, Any] | None = None,
+    *,
+    extra_spot: tuple[str, ...] | None = None,
 ) -> tuple[np.ndarray, dict[str, str]]:
-    """Align D1 spot (64 syms) + C1 OOS spot (25 syms) strictly <= 2023-10-31 onto UM grid."""
+    """Align D1 spot (64 syms) + C1 OOS spot (25 syms) strictly <= 2023-10-31 onto UM grid (no re-open)."""
     n_complete = len(um_index_ms) - 1
     spot_df = d1_spot_df.copy()
     spot_df.index = um_index_ms[:-1]
     extra_sources: dict[str, str] = {}
 
-    cohort_spot = C1.discover_binance_universes()["all_spot"]
-    extra_spot = tuple(s for s in cohort_spot if s not in C1.USED_SPOT_SYMBOLS)
-    tag = C1._cache_key("spot", extra_spot, False)
-    c1_spot_npz = require_within_trading_data(C1.c1_cache_dir() / f"c1_panel_spot_{tag}.npz")
-    c1_spot_meta = require_within_trading_data(C1.c1_cache_dir() / f"c1_panel_spot_{tag}.meta.json")
-    if c1_spot_npz.is_file() and c1_spot_meta.is_file():
-        # Pre-load boundary verification BEFORE deserializing any price array
-        if pre_verified_spot is None:
-            pre_info = verify_npz_boundary_pre_load(
+    if extra_spot is None:
+        cohort_spot = C1.discover_binance_universes()["all_spot"]
+        extra_spot = tuple(s for s in cohort_spot if s not in C1.USED_SPOT_SYMBOLS)
+
+    verified_arch: VerifiedNpzArchive | None = None
+    if isinstance(pre_verified_spot, VerifiedNpzArchive):
+        verified_arch = pre_verified_spot
+    else:
+        tag = C1._cache_key("spot", extra_spot, False)
+        c1_spot_npz = require_within_trading_data(C1.c1_cache_dir() / f"c1_panel_spot_{tag}.npz")
+        c1_spot_meta = require_within_trading_data(C1.c1_cache_dir() / f"c1_panel_spot_{tag}.meta.json")
+        if c1_spot_npz.is_file() and c1_spot_meta.is_file():
+            verified_arch = verify_and_capture_npz(
                 npz_path=c1_spot_npz,
                 meta_path=c1_spot_meta,
                 cutoff_ms=COIN_TRAIN_CUTOFF_MS,
                 sealed_ms=SEALED_START_MS,
+                required_members=("opens.npy", "closes.npy", "tradable.npy"),
             )
-            pre_sha = pre_info["npz_sha256"]
-        else:
-            pre_sha = str(pre_verified_spot["npz_sha256"])
-        meta = json.loads(c1_spot_meta.read_text(encoding="utf-8"))
+
+    if verified_arch is not None:
+        meta = verified_arch.meta
         if meta.get("symbols") == list(extra_spot) and meta.get("last_open_ms") == C1.LAST_OPEN:
-            with np.load(c1_spot_npz, allow_pickle=False) as cspot:
+            with verified_arch.open_npz() as cspot:
                 sp_cl = cspot["closes"][:-1]
                 sp_tr = cspot["tradable"][:-1]
                 n_sp_total = int(cspot["closes"].shape[0])
@@ -521,22 +803,26 @@ def _load_extended_spot_closes(
                             )
                             spot_df[sym] = vals
             root = trading_data_root()
-            extra_sources[str(c1_spot_npz.relative_to(root))] = pre_sha
+            extra_sources[str(verified_arch.npz_path.relative_to(root))] = verified_arch.npz_sha256
 
     aligned = spot_df.reindex(columns=um_symbols).to_numpy(dtype=float)
     aligned = np.where(np.isfinite(aligned) & (aligned > 0.0), aligned, np.nan)
     return aligned, extra_sources
 
 
-def _verify_delisted_manifest(root: Path, d1_meta_path: Path) -> dict[str, Any]:
-    """Verify trading_data/external/crypto/binance_delisted/MANIFEST.csv matches D1 metadata."""
+def _verify_delisted_manifest(root: Path, d1_meta_or_path: dict[str, Any] | Path) -> dict[str, Any]:
+    """Verify trading_data/external/crypto/binance_delisted/MANIFEST.csv matches verified D1 metadata."""
     delist_manifest = require_within_trading_data(
         root / "external/crypto/binance_delisted/MANIFEST.csv"
     )
     if not delist_manifest.is_file():
         raise FileNotFoundError(f"Missing Binance delisted manifest: {delist_manifest}")
     actual_sha = sha256(delist_manifest.read_bytes()).hexdigest()
-    meta = json.loads(d1_meta_path.read_text(encoding="utf-8"))
+    meta = (
+        d1_meta_or_path
+        if isinstance(d1_meta_or_path, dict)
+        else json.loads(d1_meta_or_path.read_text(encoding="utf-8"))
+    )
     expected_sha = meta.get("manifest_sha256")
     if actual_sha != expected_sha:
         raise ValueError(
@@ -563,22 +849,35 @@ def load_coin_universe(
 
     Both modes share the exact same UTC calendar (2020-11-01..2023-10-31 complete days +
     2023-11-01 liquidation row), enabling exact apples-to-apples paired survivorship comparison.
+    Every snapshot is read and hash/boundary-verified ONCE and deserialized directly from the
+    verified byte buffer (zero TOCTOU re-opening).
     """
     if mode not in VALID_COIN_MODES:
         raise ValueError(f"Unsupported coin universe mode: {mode!r} (expected {VALID_COIN_MODES})")
     root = trading_data_root()
-    d1_meta_path = require_within_trading_data(root / "d1_panel_20261206.json")
-    manifest_info = _verify_delisted_manifest(root, d1_meta_path)
-    preload_info = verify_coin_inputs_pre_load(root)
+    preload_info, captured = _verify_coin_inputs_and_capture(root)
+    d1_archive: VerifiedNpzArchive = captured["d1"]
+    c1_um_archive: VerifiedNpzArchive = captured["c1_um"]
+    c1_spot_archive: VerifiedNpzArchive = captured["c1_spot"]
+    manifest_info = _verify_delisted_manifest(root, d1_archive.meta)
 
-    dynamic, spot_df, _btc_open, sources = CR2_panel.load_panel()
-    panel = dynamic.panel
-    assert_train_dates_coin(panel.dates)
+    assembled, spot_df, sources = _assemble_cr2_arrays_from_verified(
+        d1_archive,
+        c1_um_archive,
+        tuple(captured["universes"]["all_um"]),
+        captured["extras"]["um"],
+        root,
+    )
+    assert_train_dates_coin(assembled["dates"])
 
-    delisted_set = set(dynamic.injected)
-    all_symbols = tuple(panel.symbols)
+    delisted_set = set(assembled["injected"])
+    all_symbols = tuple(assembled["symbols"])
     spot_full, spot_sources = _load_extended_spot_closes(
-        all_symbols, panel.index_ms, spot_df, pre_verified_spot=preload_info["c1_spot"]
+        all_symbols,
+        assembled["index_ms"],
+        spot_df,
+        pre_verified_spot=c1_spot_archive,
+        extra_spot=captured["extras"]["spot"],
     )
     sources.update(spot_sources)
 
@@ -592,18 +891,19 @@ def load_coin_universe(
         raise ValueError("BTCUSDT missing from coin universe")
     btc_idx = symbols.index("BTCUSDT")
 
-    opens = panel.opens[:, keep_idx].copy()
-    highs = panel.highs[:, keep_idx].copy()
-    lows = panel.lows[:, keep_idx].copy()
-    closes = panel.closes[:, keep_idx].copy()
-    volume = panel.volume[:, keep_idx].copy()
-    qvol_eff = panel.qvol_eff[:, keep_idx].copy()
-    settlements = panel.settlements[:, :, keep_idx].copy()
-    funding = panel.funding[:, keep_idx].copy()
-    tradable = dynamic.tradable[:, keep_idx].copy()
-    mark_opens = dynamic.mark_opens[:, keep_idx].copy()
-    mark_closes = dynamic.mark_closes[:, keep_idx].copy()
-    delist_day = tuple(dynamic.delist_day[i] for i in keep_idx)
+    arr = assembled["arrays"]
+    opens = arr["opens"][:, keep_idx].copy()
+    highs = arr["highs"][:, keep_idx].copy()
+    lows = arr["lows"][:, keep_idx].copy()
+    closes = arr["closes"][:, keep_idx].copy()
+    volume = arr["volume"][:, keep_idx].copy()
+    qvol_eff = arr["qvol_eff"][:, keep_idx].copy()
+    settlements = arr["settlements"][:, :, keep_idx].copy()
+    funding = arr["funding"][:, keep_idx].copy()
+    tradable = assembled["tradable"][:, keep_idx].copy()
+    mark_opens = assembled["mark_opens"][:, keep_idx].copy()
+    mark_closes = assembled["mark_closes"][:, keep_idx].copy()
+    delist_day = tuple(assembled["delist_day"][i] for i in keep_idx)
     is_delisted_symbol = tuple(symbols[k] in delisted_set for k in range(len(symbols)))
     spot_closes = spot_full[:, keep_idx].copy()
 
@@ -617,14 +917,15 @@ def load_coin_universe(
         delist_day=delist_day,
     )
     spot_missing = [symbols[i] for i in range(len(symbols)) if not np.isfinite(spot_closes[:, i]).any()]
+    dates_out = assembled["dates"]
 
     provenance = {
         "interface_version": INTERFACE_VERSION,
         "mode": mode,
         "train_cutoff": COIN_TRAIN_CUTOFF,
-        "panel_start": str(panel.dates[0].date()),
-        "panel_last_complete_close": str(panel.dates[-2].date()),
-        "panel_liquidation_open": str(panel.dates[-1].date()),
+        "panel_start": str(dates_out[0].date()),
+        "panel_last_complete_close": str(dates_out[-2].date()),
+        "panel_liquidation_open": str(dates_out[-1].date()),
         "n_symbols": len(symbols),
         "n_survivor_symbols": sum(not x for x in is_delisted_symbol),
         "n_delisted_symbols": sum(is_delisted_symbol),
@@ -634,6 +935,7 @@ def load_coin_universe(
         "liq_window": int(liq_window),
         "min_obs_7d": int(min_obs_7d),
         "pre_load_verified": True,
+        "verified_bytes_bound_no_toctou": True,
         "pre_load_max_verified_date": preload_info["max_verified_date"],
         "population_scope": (
             "partial_delisted_cohort_not_full_exchange"
@@ -649,8 +951,8 @@ def load_coin_universe(
     return CoinUniversePanel(
         mode=mode,
         symbols=symbols,
-        index_ms=panel.index_ms.copy(),
-        dates=panel.dates.copy(),
+        index_ms=assembled["index_ms"].copy(),
+        dates=dates_out.copy(),
         opens=opens,
         highs=highs,
         lows=lows,

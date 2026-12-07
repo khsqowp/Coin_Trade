@@ -95,7 +95,19 @@ def _inv_vol_20(cl: np.ndarray) -> np.ndarray:
     return np.where(np.isfinite(rv) & (rv > 1e-8), 1.0 / rv, np.nan)
 
 
+def _require_valid_btc_idx(panel: CoinUniversePanel, context: str) -> int:
+    """Validate BTCUSDT reference column index and block negative-indexing altcoin aliasing."""
+    idx = int(panel.btc_idx)
+    if idx < 0 or idx >= panel.n_symbols or panel.symbols[idx] != "BTCUSDT":
+        raise ValueError(
+            f"{context} requires a valid BTCUSDT reference column (got btc_idx={idx})"
+        )
+    return idx
+
+
 def _rolling_btc_beta(log_ret: np.ndarray, btc_idx: int, win: int = 28) -> np.ndarray:
+    if btc_idx < 0 or btc_idx >= log_ret.shape[1]:
+        raise ValueError(f"_rolling_btc_beta requires valid btc_idx >= 0, got {btc_idx}")
     df = pd.DataFrame(log_ret)
     btc = df.iloc[:, btc_idx]
     var_btc = btc.rolling(win, min_periods=max(10, win // 2)).var(ddof=1)
@@ -119,7 +131,12 @@ def coin_funding_carry(panel: CoinUniversePanel, days: np.ndarray, params: dict[
     score = -_rolling_mean(fund, lb, min_periods=max(2, lb // 2))
     inv_vol = _inv_vol_20(cl) if weighting == "inv_vol" else None
     elig = panel.eligible.copy()
-    elig[:, panel.btc_idx] = False  # rank alts for cleaner carry cross-section
+    if panel.btc_idx == -1:
+        if "BTCUSDT" in panel.symbols:
+            raise ValueError("Inconsistent btc_idx=-1 when BTCUSDT is present in panel.symbols")
+    else:
+        btc_i = _require_valid_btc_idx(panel, "ba2_coin_funding_carry")
+        elig[:, btc_i] = False  # rank alts for cleaner carry cross-section
     out = np.zeros((len(days), panel.n_symbols), dtype=float)
     for row_i, d in enumerate(days):
         iv = inv_vol[d] if inv_vol is not None else None
@@ -334,13 +351,20 @@ def coin_time_seasonality(panel: CoinUniversePanel, days: np.ndarray, params: di
     dates = panel.dates[:-1]
     T, N = cl.shape
 
+    btc_i: int | None = None
+    if trend_win > 0 or pattern == "midweek_ls":
+        btc_i = _require_valid_btc_idx(panel, "ba2_coin_time_seasonality")
+    elif panel.btc_idx < -1 or panel.btc_idx >= N:
+        raise ValueError(f"Invalid btc_idx={panel.btc_idx} for ba2_coin_time_seasonality")
+
     btc_ok = np.ones(T, dtype=bool)
     if trend_win > 0:
-        btc_px = cl[:, panel.btc_idx]
+        assert btc_i is not None
+        btc_px = cl[:, btc_i]
         btc_ma = _rolling_mean(btc_px[:, None], trend_win, min_periods=trend_win)[:, 0]
         btc_ok = np.isfinite(btc_px) & np.isfinite(btc_ma) & (btc_px > btc_ma)
 
-    beta = _rolling_btc_beta(_log_returns(cl), panel.btc_idx, win=28) if pattern == "midweek_ls" else None
+    beta = _rolling_btc_beta(_log_returns(cl), btc_i, win=28) if (pattern == "midweek_ls" and btc_i is not None) else None
     out = np.zeros((len(days), N), dtype=float)
     for row_i, d in enumerate(days):
         ts = dates[d]
@@ -360,8 +384,9 @@ def coin_time_seasonality(panel: CoinUniversePanel, days: np.ndarray, params: di
             # Tue-Thu long high-beta / short low-beta; Sat-Mon reversed (dollar-neutral), gated by btc_ok
             if not btc_ok[d]:
                 continue
+            assert btc_i is not None and beta is not None
             elig_alt = elig_d.copy()
-            elig_alt[panel.btc_idx] = False
+            elig_alt[btc_i] = False
             b_row = beta[d]
             if dow in (1, 2, 3):
                 out[row_i] = _dollar_neutral_ls(b_row, elig_alt, 4, None, gross=gross)

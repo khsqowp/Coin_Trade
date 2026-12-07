@@ -377,14 +377,19 @@ def simulate_coin_weights(
     pf = float(wins / losses) if losses > 1e-12 else (99.0 if wins > 0 else 0.0)
     ev_bp = float(10_000.0 * np.mean([p / m for p, m, _ in trades])) if trades else 0.0
 
-    # 2022 BTC relative return
-    btc_cl = panel.mark_closes[:, panel.btc_idx]
-    btc_m = _nav_metrics(btc_cl / max(float(btc_cl[0]), 1e-12), panel.dates, ann_factor=365.0)
-    bear_2022_rel = (
-        float(base_metrics["yearly"][2022] - btc_m["yearly"][2022])
-        if 2022 in base_metrics["yearly"] and 2022 in btc_m["yearly"]
-        else None
-    )
+    # 2022 BTC relative return (guard against btc_idx == -1 altcoin aliasing)
+    if 0 <= panel.btc_idx < panel.n_symbols and panel.symbols[panel.btc_idx] == "BTCUSDT":
+        btc_cl = panel.mark_closes[:, panel.btc_idx]
+        btc_m = _nav_metrics(btc_cl / max(float(btc_cl[0]), 1e-12), panel.dates, ann_factor=365.0)
+        bear_2022_rel = (
+            float(base_metrics["yearly"][2022] - btc_m["yearly"][2022])
+            if 2022 in base_metrics["yearly"] and 2022 in btc_m["yearly"]
+            else None
+        )
+    elif panel.btc_idx == -1:
+        bear_2022_rel = None
+    else:
+        raise ValueError(f"Invalid btc_idx={panel.btc_idx} in simulate_coin_weights")
 
     years = max(final / 365.0, 1e-6)
     return {
@@ -742,8 +747,16 @@ def circular_shift_null_coin(
         }
 
     rng = np.random.default_rng(seed)
-    shifts = rng.integers(1, n_steps, size=n_shifts)
-    n_unique_sampled = int(len(np.unique(shifts)))
+    if n_unique_possible >= n_shifts:
+        shifts = rng.choice(np.arange(1, n_steps, dtype=int), size=n_shifts, replace=False)
+        n_unique_sampled = int(n_shifts)
+        min_achievable_p = float(1.0 / (n_shifts + 1))
+        resolution_warning = False
+    else:
+        shifts = rng.integers(1, n_steps, size=n_shifts)
+        n_unique_sampled = int(len(np.unique(shifts)))
+        min_achievable_p = float(1.0 / (n_unique_possible + 1))
+        resolution_warning = True
 
     # Build shifted target cube: (n_steps, n_shifts, n_syms)
     idx_grid = (np.arange(n_steps)[:, None] - shifts[None, :]) % n_steps
@@ -760,8 +773,11 @@ def circular_shift_null_coin(
     null_sh = np.divide(math.sqrt(365.0) * rets.mean(axis=0), sd, out=np.zeros_like(sd), where=sd > 1e-12)
     null_sh[failed] = -10.0
 
-    emp_p_net = float((int((null_nets >= obs_net - 1e-12).sum()) + 1) / (n_shifts + 1))
-    emp_p_sh = float((int((null_sh >= obs_sh - 1e-12).sum()) + 1) / (n_shifts + 1))
+    raw_emp_p_net = float((int((null_nets >= obs_net - 1e-12).sum()) + 1) / (n_shifts + 1))
+    raw_emp_p_sh = float((int((null_sh >= obs_sh - 1e-12).sum()) + 1) / (n_shifts + 1))
+    # Conservative exact-resolution floor: p-value cannot fall below 1 / (n_unique_possible + 1)
+    emp_p_net = float(max(raw_emp_p_net, min_achievable_p))
+    emp_p_sh = float(max(raw_emp_p_sh, min_achievable_p))
     sh_mean = float(null_sh.mean())
     sh_sd = float(null_sh.std(ddof=1)) if n_shifts > 1 else 0.0
     z_sh = float((obs_sh - sh_mean) / sh_sd) if sh_sd > 1e-12 else 0.0
@@ -769,8 +785,8 @@ def circular_shift_null_coin(
         "n_shifts": int(n_shifts),
         "n_unique_possible_shifts": int(n_unique_possible),
         "n_unique_sampled_shifts": n_unique_sampled,
-        "min_achievable_p": float(1.0 / (n_unique_possible + 1)),
-        "null_resolution_warning": bool(n_unique_possible < n_shifts),
+        "min_achievable_p": min_achievable_p,
+        "null_resolution_warning": resolution_warning,
         "null_skipped": False,
         "emp_p_net": emp_p_net,
         "emp_p_sharpe": emp_p_sh,
@@ -900,8 +916,16 @@ def circular_shift_null_us(
         }
 
     rng = np.random.default_rng(seed)
-    shifts = rng.integers(1, n_steps, size=n_shifts)
-    n_unique_sampled = int(len(np.unique(shifts)))
+    if n_unique_possible >= n_shifts:
+        shifts = rng.choice(np.arange(1, n_steps, dtype=int), size=n_shifts, replace=False)
+        n_unique_sampled = int(n_shifts)
+        min_achievable_p = float(1.0 / (n_shifts + 1))
+        resolution_warning = False
+    else:
+        shifts = rng.integers(1, n_steps, size=n_shifts)
+        n_unique_sampled = int(len(np.unique(shifts)))
+        min_achievable_p = float(1.0 / (n_unique_possible + 1))
+        resolution_warning = True
     idx_grid = (np.arange(n_steps)[:, None] - shifts[None, :]) % n_steps
     w_batch = targets[idx_grid]  # (n_steps, n_shifts, N)
 
@@ -914,8 +938,10 @@ def circular_shift_null_us(
     null_sh = np.divide(math.sqrt(252.0) * rets.mean(axis=0), sd, out=np.zeros_like(sd), where=sd > 1e-12)
     null_sh[failed] = -10.0
 
-    emp_p_net = float((int((null_nets >= obs_net - 1e-12).sum()) + 1) / (n_shifts + 1))
-    emp_p_sh = float((int((null_sh >= obs_sh - 1e-12).sum()) + 1) / (n_shifts + 1))
+    raw_emp_p_net = float((int((null_nets >= obs_net - 1e-12).sum()) + 1) / (n_shifts + 1))
+    raw_emp_p_sh = float((int((null_sh >= obs_sh - 1e-12).sum()) + 1) / (n_shifts + 1))
+    emp_p_net = float(max(raw_emp_p_net, min_achievable_p))
+    emp_p_sh = float(max(raw_emp_p_sh, min_achievable_p))
     sh_mean = float(null_sh.mean())
     sh_sd = float(null_sh.std(ddof=1)) if n_shifts > 1 else 0.0
     z_sh = float((obs_sh - sh_mean) / sh_sd) if sh_sd > 1e-12 else 0.0
@@ -923,8 +949,8 @@ def circular_shift_null_us(
         "n_shifts": int(n_shifts),
         "n_unique_possible_shifts": int(n_unique_possible),
         "n_unique_sampled_shifts": n_unique_sampled,
-        "min_achievable_p": float(1.0 / (n_unique_possible + 1)),
-        "null_resolution_warning": bool(n_unique_possible < n_shifts),
+        "min_achievable_p": min_achievable_p,
+        "null_resolution_warning": resolution_warning,
         "null_skipped": False,
         "emp_p_net": emp_p_net,
         "emp_p_sharpe": emp_p_sh,
@@ -1252,6 +1278,14 @@ def _verify_cell_contract(
         raise ValueError(f"Market mismatch for {cell.plugin}: {spec.market} != {cell.market}")
     if cell.universe_mode not in spec.supported_universe_modes:
         raise ValueError(f"Unsupported universe_mode {cell.universe_mode!r} for {cell.plugin}")
+    for _field_name, _field_val in (
+        ("cost_mult", cell.cost_mult),
+        ("lag", cell.lag),
+        ("min_qvol_usd", cell.min_qvol_usd),
+        ("delist_haircut", cell.delist_haircut),
+    ):
+        if isinstance(_field_val, bool):
+            raise TypeError(f"bool is not allowed for cell.{_field_name}: {_field_val!r}")
     if cell.cost_mult <= 0.0 or not math.isfinite(cell.cost_mult):
         raise ValueError(f"Invalid cost_mult={cell.cost_mult}")
     if cell.lag < 1:
@@ -1322,8 +1356,13 @@ def evaluate_cell(
         weights = spec.weights_fn(panel, days, cell.params)
         sim = simulate_coin_weights(panel, days, weights, fee=fee, lag=cell.lag, haircut=cell.delist_haircut)
         bench = simulate_coin_static_ew(panel, spec.warmup, fee=fee, lag=cell.lag, haircut=cell.delist_haircut)
-        btc_cl = panel.mark_closes[:, panel.btc_idx]
-        btc_net = float(btc_cl[-1] / btc_cl[0] - 1.0)
+        if 0 <= panel.btc_idx < panel.n_symbols and panel.symbols[panel.btc_idx] == "BTCUSDT":
+            btc_cl = panel.mark_closes[:, panel.btc_idx]
+            btc_net: float | None = float(btc_cl[-1] / btc_cl[0] - 1.0)
+        elif panel.btc_idx == -1:
+            btc_net = None
+        else:
+            raise ValueError(f"Invalid btc_idx={panel.btc_idx} in evaluate_cell")
         null_stats = (
             circular_shift_null_coin(
                 panel, days, weights, fee=fee, lag=cell.lag,
@@ -1428,6 +1467,71 @@ def evaluate_cell(
     return record
 
 
+def _build_error_record(
+    cell: CellSpec,
+    spec: BatchPluginSpec | None,
+    fee: float,
+    exc: Exception,
+    error_stage: str,
+) -> dict[str, Any]:
+    """Emit a canonical denominator-counted ERROR record for pre-validation or execution failure."""
+    return {
+        "interface_version": INTERFACE_VERSION,
+        "cell_id": cell.cell_id,
+        "pair_key": cell.pair_key,
+        "market": cell.market,
+        "plugin": cell.plugin,
+        "family_id": "" if spec is None else spec.family_id,
+        "category": "" if spec is None else spec.category,
+        "universe_mode": cell.universe_mode,
+        "scope_label": "TRAIN_ONLY_NOT_G",
+        "g_eligible": False,
+        "survivorship_warning": (
+            "SURVIVOR_ONLY_EXPLORATORY_ONLY" if cell.universe_mode == "survivor_only" else None
+        ),
+        "params": dict(cell.params),
+        "cost_mult": float(cell.cost_mult) if not isinstance(cell.cost_mult, bool) else 0.0,
+        "fee_bps": float(fee * 10_000.0),
+        "lag": int(cell.lag) if not isinstance(cell.lag, bool) else 0,
+        "min_qvol_usd": float(cell.min_qvol_usd) if not isinstance(cell.min_qvol_usd, bool) else 0.0,
+        "delist_haircut": float(cell.delist_haircut) if not isinstance(cell.delist_haircut, bool) else 0.0,
+        "status": "ERROR",
+        "error_stage": error_stage,
+        "error_type": type(exc).__name__,
+        "error": str(exc),
+        "metrics": {
+            "net_return": -1.0,
+            "cagr": -1.0,
+            "sharpe": 0.0,
+            "mdd": 1.0,
+            "calmar": 0.0,
+            "trades": 0,
+            "profit_factor": 0.0,
+            "ev_bp": 0.0,
+            "annual_turnover": 0.0,
+            "active_frac": 0.0,
+            "forced_delist_exits": 0,
+            "max_year_log_share": 1.0,
+            "skew": 0.0,
+            "ex_kurt": 0.0,
+            "n_obs": 0,
+        },
+        "benchmarks": {"beats_static_benchmark": False},
+        "oos_checks": {"time_oos_pass": False, "symbol_oos_pass": False, "concentration_pass": False},
+        "null_stats": {
+            "n_shifts": 0,
+            "n_unique_possible_shifts": 0,
+            "n_unique_sampled_shifts": 0,
+            "min_achievable_p": 1.0,
+            "null_resolution_warning": True,
+            "null_skipped": True,
+            "emp_p_net": 1.0,
+            "emp_p_sharpe": 1.0,
+        },
+        "counts_in_denominator": True,
+    }
+
+
 def evaluate_cell_safe(
     cell: CellSpec,
     panel: CoinUniversePanel | UsEtfUniversePanel,
@@ -1436,58 +1540,23 @@ def evaluate_cell_safe(
     seed: int = 20261207,
     run_oos_checks: bool = True,
 ) -> dict[str, Any]:
-    """Fail-closed contract check + denominator-preserving runtime error wrapper for batch/smoke runs."""
-    spec = get_plugin(cell.plugin)
-    # Contract/identity/liquidity mismatches MUST still fail closed (never silently masked)
-    _verify_cell_contract(cell, spec, panel)
-    fee = (COIN_BASE_FEE if cell.market == "coin" else US_BASE_FEE) * float(cell.cost_mult)
+    """Denominator-preserving cell wrapper capturing BOTH pre-validation and execution failures.
+
+    Direct evaluate_cell() remains strictly fail-closed (raises on contract mismatch).
+    Batch/smoke runs via evaluate_cell_safe() record every attempted cell in the denominator.
+    """
+    base_fee = COIN_BASE_FEE if cell.market == "coin" else US_BASE_FEE
+    fee = base_fee * (float(cell.cost_mult) if not isinstance(cell.cost_mult, bool) else 1.0)
+    spec: BatchPluginSpec | None = None
+    try:
+        spec = get_plugin(cell.plugin)
+        _verify_cell_contract(cell, spec, panel)
+    except (KeyError, TypeError, ValueError) as exc:
+        return _build_error_record(cell, spec, fee, exc, error_stage="pre_validation")
     try:
         return evaluate_cell(cell, panel, n_null_shifts=n_null_shifts, seed=seed, run_oos_checks=run_oos_checks)
     except (ValueError, ArithmeticError, FloatingPointError, RuntimeError) as exc:
-        return {
-            "interface_version": INTERFACE_VERSION,
-            "cell_id": cell.cell_id,
-            "pair_key": cell.pair_key,
-            "market": cell.market,
-            "plugin": cell.plugin,
-            "family_id": spec.family_id,
-            "category": spec.category,
-            "universe_mode": cell.universe_mode,
-            "scope_label": "TRAIN_ONLY_NOT_G",
-            "g_eligible": False,
-            "survivorship_warning": (
-                "SURVIVOR_ONLY_EXPLORATORY_ONLY" if cell.universe_mode == "survivor_only" else None
-            ),
-            "params": dict(cell.params),
-            "cost_mult": float(cell.cost_mult),
-            "fee_bps": float(fee * 10_000.0),
-            "lag": int(cell.lag),
-            "min_qvol_usd": float(cell.min_qvol_usd),
-            "delist_haircut": float(cell.delist_haircut),
-            "status": "ERROR",
-            "error": str(exc),
-            "metrics": {
-                "net_return": -1.0,
-                "cagr": -1.0,
-                "sharpe": 0.0,
-                "mdd": 1.0,
-                "calmar": 0.0,
-                "trades": 0,
-                "profit_factor": 0.0,
-                "ev_bp": 0.0,
-                "annual_turnover": 0.0,
-                "active_frac": 0.0,
-                "forced_delist_exits": 0,
-                "max_year_log_share": 1.0,
-                "skew": 0.0,
-                "ex_kurt": 0.0,
-                "n_obs": 0,
-            },
-            "benchmarks": {"beats_static_benchmark": False},
-            "oos_checks": {"time_oos_pass": False, "symbol_oos_pass": False, "concentration_pass": False},
-            "null_stats": {"n_shifts": 0, "null_skipped": True, "emp_p_net": 1.0, "emp_p_sharpe": 1.0},
-            "counts_in_denominator": True,
-        }
+        return _build_error_record(cell, spec, fee, exc, error_stage="execution")
 
 
 def evaluate_cell_with_stress(
