@@ -10,7 +10,7 @@ import sys
 import numpy as np
 import pandas as pd
 
-from ba1_batch import NULL_DRAWS, digest, require_within_trading_data
+from ba1_batch import NULL_DRAWS, digest, encode, require_within_trading_data
 
 HERE = Path(__file__).resolve().parent
 HARNESS = HERE.parent / "harness"
@@ -29,7 +29,8 @@ def checksum(path):
 def batch_identity(config):
     files = [HERE / name for name in ("ba1_batch.py", "ba1_panel.py", "i_crypto_lane_s.py",
                                       "i_crypto_lane_p_r2.py", "lane_t_us_etf.py")]
-    files += [HARNESS / name for name in ("hx_coin.py", "hx_us.py", "plugins_coin.py",
+    files += [HARNESS / name for name in ("ba2_registry.py", "ba2_loaders.py", "ba2_plugins_coin.py",
+                                         "ba2_plugins_us.py", "hx_coin.py", "hx_us.py", "plugins_coin.py",
                                          "plugins_us.py", "h5_coin_core.py")]
     return digest([config, {path.name: checksum(path) for path in files}])
 
@@ -70,13 +71,19 @@ def parquet_train(entry, cutoff):
         handle.seek(0)
         if file_digest(handle, "sha256").hexdigest() != entry["sha256"]:
             raise ValueError("TRAIN parquet checksum mismatch")
-        return parquet.read(columns=["date", "symbol", *BAR_FIELDS]).to_pandas()
+        columns = ["date", "symbol", *BAR_FIELDS]
+        if "spot_close" in parquet.schema_arrow.names:
+            columns.append("spot_close")
+        frame = parquet.read(columns=columns).to_pandas()
+        if frame["date"].isna().any() or (frame["date"] > limit).any():
+            raise ValueError("decoded dates exceed TRAIN boundary")
+        return frame
 
 
 def prepare_panel(config):
     entry = config["panel"]
     delisted = tuple(sorted(entry["delisted"]))
-    if not delisted or len(set(delisted)) != len(delisted):
+    if (not delisted and "with_delisted" in config["universe_modes"]) or len(set(delisted)) != len(delisted):
         raise ValueError("with_delisted requires distinct delisted symbols")
     if config["market"] == "crypto":
         for source in entry["delisted"].values():
@@ -84,10 +91,10 @@ def prepare_panel(config):
             if (src.is_absolute() or DELISTED_ROOT not in src.parents or ".." in src.parts):
                 raise ValueError("each crypto delisting must name Binance delisted provenance")
     frame = parquet_train(entry, config["train_end"])
-    wide = frame.pivot(index="date", columns="symbol", values=list(BAR_FIELDS)).sort_index()
+    wide = frame.pivot(index="date", columns="symbol", values=[key for key in frame if key not in ("date", "symbol")]).sort_index()
     dates = pd.DatetimeIndex(wide.index, tz="UTC")
     symbols = tuple(wide["open"].columns)
-    values = {key: wide[key].to_numpy(dtype=float) for key in BAR_FIELDS}
+    values = {key: wide[key].to_numpy(dtype=float) for key in wide.columns.unique(0)}
     if not set(delisted) <= set(symbols) or len(dates) < 12:
         raise ValueError("missing delisted data or too few sessions")
     validate_panel(symbols, values, delisted)
@@ -119,8 +126,10 @@ def validate_panel(symbols, values, delisted):
         raise ValueError("explicit settlement price must be positive")
 
 
-def get_targets(panel, plugin, params):
+def get_targets(panel, plugin, params, min_qvol_usd=0.):
     v = panel.values
+    if hasattr(plugin, "weights_fn"):
+        return registered_targets(panel, plugin, params, min_qvol_usd)
     if set(params) != set(plugin.axis_names):
         raise ValueError("plugin axes mismatch")
     a, b = (params[k] for k in plugin.axis_names)
@@ -132,11 +141,21 @@ def get_targets(panel, plugin, params):
         raise ValueError("insufficient plugin warmup")
     if hasattr(plugin, "fn"):
         import hx_coin as hx
-        arrays = [np.where(v["active"][:-1], v[k][:-1], np.nan)
+        active = v["active"][:-1].astype(bool)
+        if min_qvol_usd:
+            from ba2_loaders import compute_pit_liquidity_mask
+            active = compute_pit_liquidity_mask(v["qvol"][:-1], v["close"][:-1], active,
+                                                min_qvol_usd=min_qvol_usd)
+        arrays = [np.where(active, v[k][:-1], np.nan)
                   for k in BAR_FIELDS[:7]]
-        signal = hx.SignalFrame(panel.universe, panel.symbols, panel.dates[:-1], *arrays,
-                                panel.symbols.index(hx.BTC_SYMBOL) if hx.BTC_SYMBOL in panel.symbols else -1)
+        signal = hx.SignalFrame(panel.universe, panel.symbols, panel.dates[:-1],
+                                opens=arrays[0], closes=arrays[1], highs=arrays[2],
+                                lows=arrays[3], volume=arrays[4], qvol_eff=arrays[5],
+                                funding=arrays[6], btc_idx=panel.symbols.index(hx.BTC_SYMBOL)
+                                if hx.BTC_SYMBOL in panel.symbols else -1)
         weights = plugin.fn(signal, days, a, b)
+        if np.any(weights[~active[days]] != 0):
+            raise ValueError("plugin allocates outside the signal eligibility mask")
     else:
         from hx_us import SYMBOLS
         indices = [panel.symbols.index(s) for s in SYMBOLS]
@@ -154,12 +173,62 @@ def get_targets(panel, plugin, params):
     return days, weights
 
 
+def registered_targets(panel, plugin, params, min_qvol_usd):
+    from ba2_loaders import CoinUniversePanel, UsEtfUniversePanel, compute_pit_liquidity_mask
+
+    if (set(params) != set(plugin.axes) or
+            any(encode(v) not in {encode(x) for x in plugin.axes[k]} for k, v in params.items())):
+        raise ValueError("parameters outside the registered BA2 axes")
+    mode = "with_delisted" if panel.delisted else "survivor_only"
+    if mode not in plugin.supported_universe_modes:
+        raise ValueError("universe mode unsupported by registered BA2 plugin")
+    v = panel.values
+    n = len(panel.dates)
+    if plugin.market == "coin":
+        active = v["active"].astype(bool)
+        d = tuple(int(idx[0]) if len(idx := np.flatnonzero(v["exit"][:, j])) else None
+                  for j in range(len(panel.symbols)))
+        opens = np.where(active | v["exit"].astype(bool), v["open"], 1.)
+        close = np.where(active, v["close"], opens)
+        spot = v.get("spot_close")
+        if "spot_closes" in plugin.required_fields and spot is None:
+            raise ValueError("registered basis plugin requires a prepared spot_close column")
+        eligible = compute_pit_liquidity_mask(v["qvol"][:-1], v["close"][:-1], active[:-1],
+                                        min_qvol_usd=min_qvol_usd)
+        model = CoinUniversePanel(mode, panel.symbols, panel.dates.as_unit("ms").asi8,
+            panel.dates, opens, v["high"][:-1], v["low"][:-1], close, v["volume"][:-1],
+            v["qvol"][:-1], np.stack([v[k] for k in ("settle0", "settle8", "settle16")], axis=1),
+            v["funding"][:-1], active, opens, close, d, tuple(x is not None for x in d),
+            spot[:-1] if spot is not None else np.full_like(eligible, np.nan, dtype=float),
+            eligible, panel.symbols.index("BTCUSDT") if "BTCUSDT" in panel.symbols else -1,
+            min_qvol_usd, {"source": "BA1 prepared TRAIN"})
+    else:
+        def frame(key):
+            return pd.DataFrame(v[key], index=panel.dates, columns=panel.symbols)
+        op, cl = frame("open"), frame("close")
+        model = UsEtfUniversePanel(mode, panel.symbols, panel.dates, op, cl, op, cl, False, {})
+    step = plugin.step_fn(params)
+    if type(step) is not int or step < 1:
+        raise ValueError("invalid registered BA2 rebalance step")
+    days = np.arange(plugin.warmup, n-1, step)
+    if not len(days):
+        raise ValueError("insufficient plugin warmup")
+    weights = np.asarray(plugin.weights_fn(model, days, params), dtype=float)
+    active = v["active"][days].astype(bool)
+    if (weights.shape != active.shape or not np.isfinite(weights).all()
+            or np.any(weights[~active] != 0) or (np.abs(weights).sum(axis=1) > 1+1e-9).any()
+            or (plugin.long_only and (weights < 0).any())):
+        raise ValueError("invalid registered BA2 weights")
+    return days, weights
+
+
 class Execution:
-    def __init__(self, panel, market, fee, lag, allowed):
+    def __init__(self, panel, market, fee, lag, allowed, haircut=0.):
         self.panel = panel
         self.market = market
         self.fee = fee
         self.lag = lag
+        self.haircut = haircut
         v = panel.values
         self.active = v["active"].astype(bool)
         self.exits = v["exit"].astype(bool)
@@ -173,40 +242,74 @@ class Execution:
         self.final = len(panel.dates) - 1
 
     def orders(self, days, weights):
-        fills = dict(zip(days + self.lag, weights, strict=True))
-        events = sorted(set(fills) | set(np.flatnonzero(self.exits.any(axis=1))))
-        current = np.zeros(len(self.allowed))
-        valid, targets = [], []
-        for day in events:
-            if day >= self.final:
-                break
-            current = fills.get(day, current)
-            target = np.where(self.active[day] & self.allowed, current, 0.)
-            valid.append(day)
-            targets.append(target)
-        return np.asarray(valid, dtype=int), np.asarray(targets).reshape(-1, len(self.allowed))
+        fills = days + self.lag
+        keep = fills < self.final
+        fills = fills[keep]
+        targets = np.where(self.active[fills] & self.allowed, weights[keep], 0.)
+        return fills, targets
 
-    def run(self, days, weights, fast=False):
+    def run(self, days, weights, fast=False, details=False):
         fills, targets = self.orders(days, weights)
-        if fast:
+        if fast and not self.exits.any():
             from h5_coin_core import simulate_weights_fast
             failed, net, _, _ = simulate_weights_fast(
                 self.opens, self.closes, self.settlements, fills, targets, self.fee, 0)
             return -1.0 if failed else net
-        if (self.market == "us" and self.active.all() and len(fills)
-                and np.allclose(targets.sum(axis=1), 1.)):
-            from hx_us import L
-            return L.simulate(self.opens, self.closes, fills, targets, self.fee, 0)[0]
-        import hx_coin as hx
-        v = self.panel.values
-        model = hx.CryptoPanel(self.panel.universe, self.panel.symbols, self.panel.dates.asi8 // 10**6,
-                               self.panel.dates, self.opens, v["high"][:-1], v["low"][:-1],
-                               self.closes, v["volume"][:-1], v["qvol"][:-1], self.settlements,
-                               v["funding"][:-1], 0., None)
-        path, _, _ = hx.simulate_weights(model, fills, targets, self.fee, 0)
-        if path.failed or len(path.nav) != len(self.opens):
-            raise ValueError("observed NAV failed")
-        return np.asarray(path.nav)
+        try:
+            nav, forced = self.account(fills, targets)
+        except ValueError:
+            if fast:
+                return -1.0
+            raise
+        if fast:
+            return float(nav[-1] - 1.)
+        return (nav, forced) if details else nav
+
+    def account(self, fills, targets):
+        from hx_coin import _rebalance_fixed_point
+
+        def positive(value):
+            if not np.isfinite(value) or value <= 0:
+                raise ValueError("observed NAV failed")
+            return value
+
+        orders = dict(zip(fills, targets, strict=True))
+        qty = np.zeros(len(self.allowed))
+        cash = 1.
+        nav = np.empty(self.final+1)
+        forced_count = 0
+        for day in range(self.final+1):
+            opening = self.opens[day]
+            cash -= float(qty @ self.settlements[day, 0])
+            positive(cash + qty @ opening)
+            forced = self.exits[day] & (qty != 0.)
+            if forced.any():
+                notionals = qty[forced] * opening[forced]
+                notionals *= 1 - self.haircut * np.sign(notionals)
+                cash += float(notionals.sum() - self.fee*np.abs(notionals).sum())
+                qty[forced] = 0.
+                forced_count += int(forced.sum())
+            balance = positive(cash + qty @ opening)
+            if day == self.final:
+                nav[day] = positive(balance - self.fee*np.abs(qty*opening).sum())
+                break
+            if day in orders:
+                current = qty * opening
+                target = orders[day]
+                remaining = _rebalance_fixed_point(current / balance, target, self.fee)
+                desired = positive(remaining) * balance * target
+                delta = desired - current
+                cash -= float(delta.sum() + self.fee*np.abs(delta).sum())
+                qty = desired / opening
+            cash -= float(qty @ self.settlements[day, 1:].sum(axis=0))
+            nav[day] = positive(cash + qty @ self.closes[day])
+        return nav, forced_count
+
+    @staticmethod
+    def sharpe(nav, first_fill, ann):
+        daily = nav[first_fill:] / nav[first_fill-1:-1] - 1.
+        std = daily.std(ddof=1) if len(daily) > 1 else 0.
+        return float(daily.mean()/std*np.sqrt(ann)) if std > 0 else 0.
 
     def benchmark(self, start):
         """Static equal-weight buy-and-hold, then cash at explicit settlements."""
@@ -221,11 +324,11 @@ class Execution:
             funding = self.settlements[start:stop, :, j].copy()
             funding[0, 0] = 0.
             paid = funding.sum(axis=1).sum() + self.settlements[stop, 0, j]
-            sleeves.append(units * (self.opens[stop, j] * (1 - self.fee) - paid))
-        return float(np.mean(sleeves) - 1)
+            sleeves.append(units * (self.opens[stop, j] * (1 - self.haircut * bool(len(exits))) * (1 - self.fee) - paid))
+        return float(max(0., np.mean(sleeves)) - 1)
 
 
-def null_scores(engine, days, weights, observed, benchmark, seed, draws=NULL_DRAWS):
+def null_scores(engine, days, weights, observed, benchmark, seed, draws=NULL_DRAWS, ann=None):
     """Rotate targets and the order-event schedule together on a fixed signal clock."""
     first, end = int(days[0]), engine.final - engine.lag
     take = days < end
@@ -238,7 +341,18 @@ def null_scores(engine, days, weights, observed, benchmark, seed, draws=NULL_DRA
     for shift in sorted(set(offsets)):
         shifted = first + (days - first + shift) % span
         order = np.argsort(shifted)
-        scores[shift] = engine.run(shifted[order], weights[order], fast=True) - benchmark
+        shifted, targets = shifted[order], weights[order]
+        if shifted[0] != first:
+            shifted = np.r_[first, shifted]
+            targets = np.vstack((targets[-1], targets))
+        if ann is None:
+            scores[shift] = engine.run(shifted, targets, fast=True) - benchmark
+        else:
+            try:
+                nav = engine.run(shifted, targets)
+                scores[shift] = (float(nav[-1]-1.)-benchmark, engine.sharpe(nav, first+engine.lag, ann))
+            except ValueError:
+                scores[shift] = (-1.-benchmark, None)
     if not math.isclose(engine.run(days, weights, fast=True), observed, abs_tol=1e-10):
         raise ValueError("observed and null executors disagree")
     return [scores[shift] for shift in offsets]
@@ -247,8 +361,9 @@ def null_scores(engine, days, weights, observed, benchmark, seed, draws=NULL_DRA
 def evidence(panel, cell, plugin, allowed):
     market = cell["market"]
     fee = {"crypto": .0006, "us": .001}[market] * cell["cost"]
-    engine = Execution(panel, market, fee, 1 + cell["delay"], allowed)
-    return engine, *get_targets(panel, plugin, cell["params"])
+    contract = cell["contract"]
+    engine = Execution(panel, market, fee, 1 + cell["delay"], allowed, contract["delist_haircut"])
+    return engine, *get_targets(panel, plugin, cell["params"], contract["min_qvol_usd"])
 
 
 def time_excess(engine, days, weights, split):
@@ -257,7 +372,7 @@ def time_excess(engine, days, weights, split):
     allowed = np.asarray(panel.symbols)[engine.allowed]
     for start, stop in split:
         seg = panel.select(panel.symbols, start, stop)
-        sub = Execution(seg, engine.market, engine.fee, engine.lag, allowed)
+        sub = Execution(seg, engine.market, engine.fee, engine.lag, allowed, engine.haircut)
         keep = (days >= start) & (days + engine.lag < stop - 1)
         if not keep.any():
             raise ValueError("time split lacks actionable signals")
@@ -281,12 +396,16 @@ def build_evaluator(config):
     market = config["market"]
     if market == "kr":
         raise ValueError("KR asymmetric-cost execution adapter is unavailable")
+    if market == "us" and config.get("min_qvol_usd", 0) != 0:
+        raise ValueError("US execution has no quote-volume threshold")
     panel = prepare_panel(config)
     from plugins_coin import PLUGINS
 
     # These ranking plugins exclude missing history and have no fixed symbol indices.
     compatible = {"C01", "C02", "C03", "C04", "C05"}
-    plugins = {p.name: p for p in PLUGINS if p.prefix in compatible}
+    plugins = {p.name: p for p in PLUGINS if p.prefix in compatible} if market == "crypto" else {}
+    from ba2_registry import list_plugins
+    plugins.update({p.name: p for p in list_plugins({"crypto": "coin", "us": "us_etf"}[market])})
     if market == "crypto" and panel.universe != "um":
         raise ValueError("crypto cross-sectional families require a UM panel")
     if market == "us":
@@ -319,7 +438,7 @@ class Evaluator:
         halves = (names[::2], names[1::2])
         results = []
         for half in halves:
-            refs = () if hasattr(plugin, "fn") else SYMBOLS
+            refs = () if cell["market"] == "crypto" else SYMBOLS
             symbols = sorted(set(half) | set(refs))
             sub = panel.select(symbols)
             engine, days, targets = evidence(sub, cell, plugin, half)
@@ -331,7 +450,7 @@ class Evaluator:
         panel = self.mode_panel(cell["mode"])
         plugin = self.plugins[cell["family"]]
         engine, days, targets = evidence(panel, cell, plugin, panel.symbols)
-        nav = engine.run(days, targets)
+        nav, forced = engine.run(days, targets, details=True)
         start = int(days[0])
         net = float(nav[-1] - 1)
         benchmark = engine.benchmark(start + engine.lag)
@@ -343,14 +462,43 @@ class Evaluator:
             if not start < end <= middle:
                 raise ValueError("earlier_end must lie inside first half")
             windows.append((start, end))
+        ret = nav[1:] / nav[:-1] - 1
+        ann = 365 if cell["market"] == "crypto" else 252
+        reference = "BTCUSDT" if cell["market"] == "crypto" else "SPY"
+        annual = {}
+        excluded = {}
+        if reference in panel.symbols:
+            weights = np.zeros((1,len(panel.symbols)))
+            weights[0, panel.symbols.index(reference)] = 1.
+            ref = engine.run(days[:1], weights)
+            years = panel.dates[1:].year
+            ref_daily = ref[1:]/ref[:-1]
+            for year in (2008, 2018, 2021, 2022):
+                mask = years == year
+                if mask.any():
+                    annual[str(year)] = float(np.prod(1+ret[mask]) -
+                        np.prod(ref_daily[mask]))
+                    if year in (2008, 2021) and (~mask).any():
+                        excluded[str(year)] = float(np.prod(1+ret[~mask]) - np.prod(ref_daily[~mask]))
+        balanced = None
+        if cell["market"] == "us" and {"SPY", "IEF"} <= set(panel.symbols):
+            weights = np.zeros((1,len(panel.symbols)))
+            weights[0, panel.symbols.index("SPY")] = .6
+            weights[0, panel.symbols.index("IEF")] = .4
+            balanced = float(engine.run(days[:1], weights)[-1]-1.)
+        null = null_scores(engine, days, targets, net, benchmark,
+                           int(cell["pair_id"], 16), self.config.get("null_draws", NULL_DRAWS), ann)
+        sharpe = engine.sharpe(nav, start+engine.lag, ann)
         return dict(net=net, excess=net - benchmark, benchmark=benchmark,
+                    benchmark_60_40=balanced, annual_relative=annual, without_event_year=excluded,
+                    sharpe=sharpe,
+                    mdd=float(np.max(1-nav/np.maximum.accumulate(nav))), forced_delist_exits=forced,
                     time_windows=[[panel.dates[a].date().isoformat(),
                                    panel.dates[b - 1].date().isoformat()] for a, b in windows],
                     time=time_excess(engine, days, targets, windows),
                     symbols=self.symbol_excess(panel, cell, plugin),
-                    symbol_split_valid=hasattr(plugin, "fn"),
+                    symbol_split_valid=cell["market"] == "crypto",
                     concentration=concentration(nav[start:], panel.dates[start:]),
-                    returns=(nav[start+1:] / nav[start:-1] - 1).tolist(),
-                    null=null_scores(engine, days, targets, net, benchmark,
-                                     int(cell["pair_id"], 16),
-                                     self.config.get("null_draws", NULL_DRAWS)))
+                    returns=ret[start + engine.lag - 1:].tolist(),
+                    null=[value for value, _ in null],
+                    null_sharpe_exceed=sum(value is None or value >= sharpe for _, value in null))

@@ -132,7 +132,7 @@ class TestGrid(unittest.TestCase):
         buffer = pa.BufferOutputStream()
         with pq.ParquetWriter(buffer, ROW, compression="zstd") as writer:
             count, grid, _ = surface_scan(writer, dataset, "momentum",
-                fine_rules(axes, np.argwhere(flags), coarse), 0, "fine", 1)
+                fine_rules(axes, np.argwhere(flags), coarse), 0, "fine", 1, axes)
         result = pq.read_table(pa.BufferReader(buffer.getvalue()))
         self.assertEqual(count, 4)
         self.assertEqual(result.num_rows, count)
@@ -164,6 +164,10 @@ class TestGrid(unittest.TestCase):
         item = dict(gates=gates)
         self.assertEqual(corrections([], [(item, daily)], count, 1000)["raw_trials"], 1015)
         self.assertFalse(gates["corrected_null_pass"])
+        self.assertFalse(gates["all_pass"])
+        self.assertIn("survivorship_pass", gates)
+        self.assertIn(2018, gates["missing_bear_years"])
+        self.assertEqual(len({row["row_id"] for row in written.to_pylist()}), count)
         pairs = [r for r in written.to_pylist() if r["window"] == "time_second_full"]
         self.assertEqual(len({r["pair_key"] for r in pairs}), 3)
         self.assertTrue(all(r["counts_in_denominator"] and r["SURVIVORSHIP_FLAG"] is not None for r in pairs))

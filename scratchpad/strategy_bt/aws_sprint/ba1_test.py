@@ -15,9 +15,9 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from ba1_batch import (MODES, TRAIN_ONLY, aggregate, encode, holm, matrix,
+from ba1_batch import (MODES, TRAIN_ONLY, aggregate, chunks, encode, grid_size, holm, matrix,
                        require_trading_data_dir, require_within_trading_data, run_shard)
-from ba1_panel import checksum, evidence, parquet_train, prepare_panel
+from ba1_panel import Execution, checksum, evidence, null_scores, parquet_train, prepare_panel
 
 HERE = Path(__file__).resolve().parent
 
@@ -130,8 +130,75 @@ class BatchTest(unittest.TestCase):
                                    rtol=0, atol=1e-14)
         fills, targets = changed.orders(times, weights)
         j = panel.symbols.index("DEL")
-        self.assertIn(52, fills)
+        np.testing.assert_array_equal(fills, (times + changed.lag)[times + changed.lag < changed.final])
         self.assertTrue((targets[fills >= 52, j] == 0).all())
+
+    def test_signal_frame_price_columns_and_frozen_oracle(self):
+        from types import SimpleNamespace
+        import hx_coin as hx
+
+        panel = prepare_panel(self.config)
+        cell = next(c for c in matrix(self.config).values() if c["mode"] == "survivor_only")
+        panel = panel.select([s for s in panel.symbols if s not in panel.delisted])
+        def weights(signal, days, *_):
+            for field, key in (("highs", "high"), ("lows", "low"), ("closes", "close")):
+                np.testing.assert_array_equal(getattr(signal, field), panel.values[key][:-1])
+            targets = np.zeros((len(days), len(panel.symbols)))
+            targets[:, 0] = .5
+            return targets
+        plugin = SimpleNamespace(axis_names=tuple(cell["params"]), step=lambda *_: 5, warmup=4, fn=weights)
+        engine, days, targets = evidence(panel, cell, plugin, panel.symbols)
+        v = panel.values
+        model = hx.CryptoPanel(panel.universe, panel.symbols, panel.dates.as_unit("ms").asi8,
+            panel.dates, engine.opens, v["high"][:-1], v["low"][:-1], engine.closes,
+            v["volume"][:-1], v["qvol"][:-1], engine.settlements, v["funding"][:-1], 0., None)
+        oracle, _, _ = hx.simulate_weights(model, days, targets, engine.fee, engine.lag)
+        np.testing.assert_allclose(engine.run(days, targets), oracle.nav, atol=2e-12, rtol=0)
+
+    def test_delist_only_liquidates_held_symbol(self):
+        panel = prepare_panel(self.config)
+        sub = panel.select([s for s in panel.symbols if s not in panel.delisted])
+        days = np.array([1])
+        weights = np.full((1, len(sub.symbols)), 1/len(sub.symbols))
+        without = Execution(sub, "crypto", .0006, 1, sub.symbols)
+        engine = Execution(panel, "crypto", .0006, 1, panel.symbols, .5)
+        target = np.insert(weights, panel.symbols.index("DEL"), 0., axis=1)
+        observed, exits = engine.run(days, target, details=True)
+        np.testing.assert_allclose(observed, without.run(days, weights), atol=1e-14, rtol=0)
+        self.assertEqual(exits, 0)
+        target[:] = 0.
+        target[:, panel.symbols.index("DEL")] = .5
+        nav, exits = engine.run(days, target, details=True)
+        no_haircut = Execution(panel, "crypto", .0006, 1, panel.symbols)
+        self.assertLess(nav[-1], no_haircut.run(days, target)[-1])
+        self.assertEqual(exits, 1)
+
+    def test_sparse_null_starts_on_observed_clock(self):
+        class Clock:
+            final, lag = 31, 1
+
+            def run(self, dates, targets, fast):
+                np.testing.assert_equal(dates[0], 3)
+                self.weights = targets
+                return 0.
+
+        clock = Clock()
+        scores = null_scores(clock, np.array([3, 13, 23]), np.array([[1.], [2.], [3.]]),
+                             0., 0., 10, draws=1000)
+        self.assertEqual(scores, [0.]*1000)
+
+    def test_registered_coin_adapter_checks_pit(self):
+        from ba2_registry import list_plugins
+        from ba1_panel import get_targets
+
+        panel = prepare_panel(self.config)
+        plugin = next(p for p in list_plugins("coin") if p.warmup < len(panel.dates)-1
+                      and "spot_closes" not in p.required_fields)
+        days, weights = get_targets(panel, plugin, plugin.default_params, 0.)
+        _, rejected = get_targets(panel, plugin, plugin.default_params, 1e99)
+        self.assertTrue(np.any(weights))
+        self.assertFalse(np.any(rejected))
+        self.assertEqual(len(days), len(weights))
 
     def test_us_frozen_execution_parity(self):
         from ba1_panel import Execution
@@ -147,9 +214,18 @@ class BatchTest(unittest.TestCase):
         self.assertAlmostEqual(engine.run(days, weights, fast=True), nav[-1] - 1, places=12)
         np.testing.assert_array_equal(nav[:2], [1., 1.])
 
+    def test_100_million_grid_indexes_last_shard_without_materializing(self):
+        config = dict(self.config, checkpoint_groups=2,
+                      families={"synthetic": {"a": list(range(5000)), "b": list(range(5000))}})
+        self.assertEqual(grid_size(config), 100_000_000)
+        number, rows = next(chunks(config, 12_499_999, 12_500_000))
+        self.assertEqual(number, 12_499_999)
+        self.assertEqual(len(rows), 8)
+        self.assertEqual(rows[-1][1]["params"], {"a": 4999, "b": 4999})
+
     def test_100_cells_cli_single_vs_parallel_shards(self):
         config = require_within_trading_data(self.inputs / "ba1_grid.json")
-        config.write_text(encode(self.config))
+        config.write_text(encode(dict(self.config, checkpoint_groups=8)))
         single, parallel = (self.output / name for name in ("ba1_single", "ba1_parallel"))
         start = time.perf_counter()
         def command(command, output, shard):
@@ -162,24 +238,24 @@ class BatchTest(unittest.TestCase):
         jobs = [subprocess.Popen(command("run", parallel, f"{i}/4")) for i in range(4)]
         self.assertEqual([job.wait() for job in jobs], [0] * 4)
         parallel_seconds = time.perf_counter() - start
-        checkpoints = sorted(parallel.glob("ba1_shard_*/ba1_*.jsonl"))
-        self.assertEqual(len(checkpoints), 100)
+        checkpoints = sorted(parallel.glob("ba1_part_*.parquet"))
+        self.assertEqual(len(checkpoints), 4)
         before = {p: p.stat().st_mtime_ns for p in checkpoints}
-        subprocess.run(command("run", parallel, "0/4"), check=True)
+        subprocess.run(command("run", parallel, "0/1"), check=True)
         self.assertEqual(before, {p: p.stat().st_mtime_ns for p in checkpoints})
         subprocess.run(command("merge", single, "0/1"), check=True)
         subprocess.run(command("merge", parallel, "0/4"), check=True)
         first = require_within_trading_data(single / "ba1_merge.json").read_bytes()
         second = require_within_trading_data(parallel / "ba1_merge.json").read_bytes()
         self.assertEqual(sha256(first).digest(), sha256(second).digest())
-        raw = {p.name: p.read_bytes() for p in single.glob("ba1_shard_*/ba1_*.jsonl")}
+        raw = {p.name: p.read_bytes() for p in single.glob("ba1_part_*.parquet")}
         self.assertTrue(all(p.read_bytes() == raw[p.name] for p in checkpoints))
         report = json.loads(first)
         self.assertEqual(report["status_counts"], {"ok": 100})
         self.assertEqual(report["cells_counted_in_denominator"], 100)
         self.assertEqual(report["correction_denominator"], 120)
         self.assertTrue(all(row["label"] == TRAIN_ONLY for row in report["cells"]))
-        self.assertTrue(any(p["status"] == "SURVIVORSHIP_FLAG" for p in report["pairs"]))
+        self.assertTrue(all(row["g_eligible"] is False for row in report["cells"]))
         print(f"\nBA1 {self.output} sha256={sha256(first).hexdigest()} "
               f"single={single_seconds:.3f}s parallel={parallel_seconds:.3f}s", flush=True)
 

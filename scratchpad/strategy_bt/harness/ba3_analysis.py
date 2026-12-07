@@ -1,11 +1,9 @@
 """Terrain, error control, and validation for BA3 threshold grids."""
-from itertools import product
-
 import numpy as np
 from scipy.special import ndtr
 from scipy.stats import kurtosis, norm, skew
 
-from ba3_engine import FEE, fixed_weights, metrics, returns, thresholds
+from ba3_engine import fixed_weights, metrics, returns, thresholds
 
 
 def neighbors(index, shape):
@@ -18,39 +16,58 @@ def neighbors(index, shape):
 
 def terrain(scores):
     """Identify positive plateaus using only the supplied selection surface."""
-    medians = np.full(scores.shape, np.nan)
-    plateaus = np.zeros(scores.shape, dtype=bool)
-    for idx in np.ndindex(scores.shape):
-        adjacent = np.array([scores[j] for j in neighbors(idx, scores.shape)])
-        if not len(adjacent):
-            continue
-        adjacent = np.where(np.isfinite(adjacent), adjacent, -np.inf)
-        med = np.median(adjacent)
-        medians[idx] = med
-        interior = all(size == 1 or 0 < pos < size - 1
-                       for pos, size in zip(idx, scores.shape))
-        plateaus[idx] = (interior and scores[idx] > 0 and med > 0
-                         and np.mean(adjacent >= .5 * scores[idx]) >= .7)
-    return medians, plateaus
+    medians = np.full(scores.size, np.nan, dtype=scores.dtype)
+    plateaus = np.zeros(scores.size, dtype=bool)
+    axes = [i for i, n in enumerate(scores.shape) if n > 1]
+    if not axes:
+        return medians.reshape(scores.shape), plateaus.reshape(scores.shape)
+    for start in range(0, scores.size, 65536):
+        stop = min(start+65536, scores.size)
+        coords = np.unravel_index(np.arange(start, stop), scores.shape)
+        values = scores[coords]
+        adjacent = []
+        inside = np.ones(stop-start, dtype=bool)
+        for axis in axes:
+            pos = coords[axis]
+            inside &= (pos > 0) & (pos < scores.shape[axis]-1)
+            for shift in (-1, 1):
+                next_pos = pos + shift
+                index = list(coords)
+                index[axis] = next_pos.clip(0, scores.shape[axis]-1)
+                v = scores[tuple(index)]
+                v = np.where(np.isfinite(v), v, -np.inf)
+                adjacent.append(np.where(next_pos == index[axis], v, np.nan))
+        nearby = np.stack(adjacent)
+        with np.errstate(invalid="ignore"):
+            median = np.nanmedian(nearby, axis=0)
+        medians[start:stop] = median
+        plateaus[start:stop] = (inside & (values > 0) & (median > 0)
+                                & ((nearby >= .5*values).mean(axis=0) >= .7))
+    return medians.reshape(scores.shape), plateaus.reshape(scores.shape)
 
 
 def fine_rules(axes, centers, coarse_axes):
-    """Union of the fine-grid boxes adjoining qualifying coarse centers."""
-    if not len(centers):
-        return
-    coarse_positions = [{value: i for i, value in enumerate(axis)} for axis in coarse_axes]
-    seen = set()
+    """Union of fine boxes using one byte per coordinate for overlap tracking."""
+    positions = [{v: i for i, v in enumerate(axis)} for axis in axes]
+    shape = tuple(map(len, axes))
+    covered = np.zeros(shape, dtype=bool)
     for center in centers:
-        local = []
+        box = []
         for axis, pos in enumerate(center):
             coarse = coarse_axes[axis]
             lo, hi = coarse[max(0, pos-1)], coarse[min(len(coarse)-1, pos+1)]
-            local.append([v for v in axes[axis] if lo <= v <= hi])
-        for rule in product(*local):
-            if all(v in positions for v, positions in zip(rule, coarse_positions)) or rule in seen:
-                continue
-            seen.add(rule)
-            yield rule
+            box.append(slice(positions[axis][lo], positions[axis][hi]+1))
+        covered[tuple(box)] = True
+    covered[np.ix_(*[[positions[i][v] for v in a] for i, a in enumerate(coarse_axes)])] = False
+    for idx in true_indices(covered):
+        yield tuple(axis[i] for axis, i in zip(axes, idx))
+
+
+def true_indices(mask):
+    flat = mask.ravel()
+    for start in range(0, flat.size, 65536):
+        for idx in np.flatnonzero(flat[start:start+65536]):
+            yield np.unravel_index(start+idx, mask.shape)
 
 
 def estimate_trials(series, correlation=.70):
@@ -79,6 +96,7 @@ def dsr(daily, trials, sharpe_sigma):
     if len(daily) < 4 or daily.std(ddof=1) <= 1e-15:
         return 0.
     sr = daily.mean() / daily.std(ddof=1)
+    sharpe_sigma = max(sharpe_sigma, 1 / np.sqrt(len(daily)-1))
     gamma = np.euler_gamma
     hurdle = 0. if trials < 2 else sharpe_sigma * (
         (1-gamma)*norm.ppf(1-1/trials) + gamma*norm.ppf(1-1/(trials*np.e)))
@@ -122,7 +140,11 @@ def static_benchmarks(panel, fee, lag, ann):
              else np.zeros(len(ew)) for i, s in enumerate(panel.symbols)], axis=1)
     result = {}
     for name, tape in tapes.items():
-        nav, ep = fixed_weights(panel, tape[None, :, :], fee, lag)
+        hold = np.full_like(tape, np.nan)
+        actionable = np.flatnonzero(tape[:len(tape)-lag-1].sum(axis=1) > 0)
+        if len(actionable):
+            hold[actionable[0]] = tape[actionable[0]]
+        nav, ep = fixed_weights(panel, hold[None, :, :], fee, lag)
         result[name] = scalar_metrics(nav, ep, ann)
     return result
 

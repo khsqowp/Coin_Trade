@@ -78,6 +78,9 @@ def thresholds(panel, score, rules, fee, lag, shifts=None):
 
 def fixed_weights(panel, targets, fee, lag):
     """Dense target tape, including NaN rows for sessions with no order."""
+    targets = np.asarray(targets)
+    if np.any(targets < 0) or np.any(np.nansum(targets, axis=-1) > 1 + 1e-12):
+        raise ValueError("fixed weights must be long-only and unlevered")
     return _simulate(panel, np.zeros((len(targets), 4)), None, fee, lag, None, targets)
 
 
@@ -86,17 +89,17 @@ def _trade(qty, cash, price, target, frozen, fee):
     nav = cash + current.sum(axis=1)
     locked = np.where(frozen, current, 0.)
     available = nav - locked.sum(axis=1)
-    rem = available.copy()
+    rem = np.maximum(available, 0.)
     for _ in range(32):
         proposed = locked + target * rem[:, None]
-        updated = available - fee * np.abs(proposed - current).sum(axis=1)
+        updated = np.maximum(available - fee * np.abs(proposed - current).sum(axis=1), 0.)
         if np.all(np.abs(updated - rem) <= 1e-13 * np.maximum(1., np.abs(nav))):
             break
         rem = updated
     else:
         raise ArithmeticError("fee fixed point failed")
     delta = locked + target * updated[:, None] - current
-    return delta / price
+    return np.where(nav[:, None] > 0, delta / price, 0.)
 
 
 def _signal(panel, score, rules, day, shifts, intent, entry_px):
@@ -121,11 +124,14 @@ def _simulate(panel, rules, score, fee, lag, shifts, tape):
     cash = np.ones(b)
     intent = np.zeros_like(qty, dtype=bool)
     pending = np.zeros((lag, b, n))
+    insolvent = np.zeros(b, dtype=bool)
     for day in range(t):
         opening = panel.opens[day]
         pay = qty * panel.settlements[day, 0]
         cash -= pay.sum(axis=1)
         pnl -= pay
+        insolvent |= cash + (qty * opening).sum(axis=1) <= 0
+        qty[insolvent] = 0.
         forced = panel.retire[day]
         final = day == t - 1
         if forced.any() or final:
@@ -135,9 +141,11 @@ def _simulate(panel, rules, score, fee, lag, shifts, tape):
             entry_px[:, close] = np.inf
         if not final:
             slot = day % lag
+            failed_entry = np.zeros_like(intent)
             scheduled = day >= lag and (tape is None or np.isfinite(tape[:, day-lag]).all(axis=1))
             if np.any(scheduled):
                 target = pending[slot] if tape is None else tape[:, day-lag]
+                requested = target > 0
                 target = np.where(panel.tradable[day] & np.asarray(scheduled)[..., None], target, 0.)
                 if tape is None:
                     target = target / np.maximum(target.sum(axis=1, keepdims=True), 1.)
@@ -146,13 +154,19 @@ def _simulate(panel, rules, score, fee, lag, shifts, tape):
                 entry_px = np.where((qty == 0) & (delta != 0), opening, entry_px)
                 _book(qty, pnl, cash, delta, opening, fee, episodes[:, :, day], forced)
                 entry_px[qty == 0] = np.inf
+                failed_entry = requested & (qty == 0)
             if tape is None:
-                intent = _signal(panel, score, rules, day, shifts, intent, entry_px)
+                held = qty > 0
+                exiting = held & ~intent
+                intent = _signal(panel, score, rules, day, shifts, (held | intent) & ~failed_entry, entry_px)
+                intent &= ~exiting & ~insolvent[:, None]
                 pending[slot] = intent
             pay = qty * panel.settlements[day, 1:].sum(axis=0)
             cash -= pay.sum(axis=1)
             pnl -= pay
         nav[:, day] = cash + (qty * panel.closes[day]).sum(axis=1)
+        insolvent |= nav[:, day] <= 0
+        nav[insolvent, day] = np.nan
     return nav, episodes
 
 
@@ -177,7 +191,7 @@ def returns(nav):
 
 def metrics(nav, episodes, ann):
     daily = returns(nav)
-    sd = daily.std(axis=1, ddof=1)
+    sd = daily.std(axis=1, ddof=1) if daily.shape[1] > 1 else np.zeros(len(nav))
     sharpe = np.divide(daily.mean(axis=1) * np.sqrt(ann), sd,
                        out=np.zeros(len(nav)), where=sd > 1e-15)
     peak = np.maximum.accumulate(np.maximum(nav, 1.), axis=1)
