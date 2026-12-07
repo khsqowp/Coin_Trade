@@ -9,9 +9,9 @@ import sys
 import time
 
 from ba5_common import (HERE, MAX_PART, Store, atomic, aws_clients, data, digest,
-                        footer, train_cutoff, validate_run_id, verify_panel_dates)
+                        fetch_worker_approval, footer, repo_root, train_cutoff, validate_run_id,
+                        verify_panel_dates)
 from ba5_authority import Authority, verify_train_source
-from ba5_common import REPO
 from ba1_batch import chunks, read_chunk
 from ba1_panel import batch_identity
 
@@ -100,10 +100,11 @@ def work_shards(store, output, expected, plan, config_path, deadline):
 def main(argv):
     if len(argv) != 7:
         raise ValueError("missing signed BA5 worker envelope")
-    region, bucket, owner, run, raw_deadline, checksum, token = argv
+    region, bucket, owner, run, raw_deadline, checksum, pin = argv
     run = validate_run_id(run)
     deadline = int(raw_deadline)
-    authority = Authority(json.loads(token), phase="worker",
+    token = fetch_worker_approval(region, bucket, owner, run, pin)
+    authority = Authority(token, phase="worker",
                           envelope=(region, bucket, owner, run, deadline, checksum))
     work = data(f"cache/ba5_worker/{run}")
     if shutil.disk_usage(work).free < 40 * 1024**3:
@@ -118,7 +119,7 @@ def main(argv):
     authority.match_plan(plan)
     from research_paths import require_within_repository
     for name, sha in plan["sources"].items():
-        source = require_within_repository(REPO / name)
+        source = require_within_repository(repo_root() / name)
         if digest(source.read_bytes()) != sha:
             raise ValueError("AMI code differs from approved plan")
     config, config_path = install_inputs(store, plan, work)

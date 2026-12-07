@@ -1,27 +1,66 @@
-# BA5 AWS 실행 런북 · 2026-12-07
+# BA5 AWS 실행 런북 · 2026-12-07 (Y4 개정 2026-12-08)
 
-BA5는 스팟 인스턴스 한 대에서 BA1 샤드를 병렬 처리한다. 기본 실행은 서버의 오프라인 계획 출력이다. 실제 실행에는 사용자의 비용·데이터 반출 승인, `--execute`, 계획 해시와 유효기간이 맞는 로컬 승인 파일이 모두 필요하다.
+상태: **승인 요청 준비 안 됨 (NOT READY)**. 아래 명령은 모두 오프라인 테스트(`y4_test.py`)로 현재 코드의 argparse와 대조했다. 그러나 AMI, 서명 키, 외부 서명 TRAIN 소스 인벤토리, IAM, Lambda, 스케줄은 아직 존재하지 않으며 실측되지 않았다. 사용자의 명시 승인 없이는 아무 명령도 실행하지 않는다. 판정 근거는 `REPORT_Y4_20261208.md`에 있다.
 
-## 실행 전 인프라
+공통 접두사: `cd /home/noroot/CODE/Coin_Trade && TRADING_DATA_DIR=/home/noroot/CODE/Coin_Trade/trading_data .venv/bin/python -B`. `ba5_launch.py`의 스펙·플랜·승인·소스 인자 경로는 `trading_data` 기준 상대 경로다. `y4_signer.py approve`의 `--out`과 `--plan-out`도 같은 규칙이다. 키 파일과 AMI 루트는 절대 경로다.
 
-- 운영자가 준비한 동일 계정의 Linux x86_64 AMI, 사설 서브넷, 보안 그룹, 인스턴스 프로파일, 비공개 S3 버킷을 사용한다. AMI는 루트 EBS 매핑 한 개, `cloud-init`, `systemd`, `bash`, 고정 버전의 Python 의존성을 포함한다. `/home/noroot/CODE/Coin_Trade/.venv/bin/python`에 boto3, NumPy, pandas, PyArrow, exchange-calendars가 필요하다. AMI의 작업 코드 경로는 비워 둔다. 실행 중 패키지를 다운로드하지 않는다.
-- AMI는 `/home/noroot/CODE/Coin_Trade/trading_data → /mnt/hdd2tb/trading_data` 링크와 해당 디렉터리를 제공한다. 클라우드의 대상 디렉터리는 암호화된 루트 EBS에 두고, 파일 시스템을 디스크 크기까지 확장해 작업 시작 시 40 GiB 이상을 비워 둔다.
-- S3는 인스턴스와 동일 리전, 버전 관리 이력 없음, 외부 공개 차단, SSE-S3, `input/`과 `results/`에 보존 한도를 설정한다. 작업자는 S3 엔드포인트를 통해 접근한다. 워커의 S3 정책과 실행자 권한은 해당 실행 ID로 한정한다. `ba5_iam_policy.json`의 세 블록을 각각 배포용 정책으로 추출해 대문자 자리표시자를 치환한다. 서비스 연결 역할과 인스턴스 프로파일은 사전 준비 대상이다. 정책 JSON은 AWS 계정에서 실검증되지 않았다.
-- AMI 운영자는 부팅 시각 동기와 독립 종료를 확인한다. 인스턴스 부팅 전 장애와 제어기 동시 장애에 대비해, 별도 운영 감시에서 `Project=CoinTradeBA5`와 만료된 `BA5Deadline` 태그를 찾아 해당 실행을 정리한다. AWS 정산은 지연될 수 있으므로 실제 청구를 보증하는 상한으로 취급할 수 없다.
+## 1. 승인 전 사용자가 해야 할 일
 
-## 승인할 입력과 용량
+1. AWS 계정·리전 확정, 예산 알림 설정(COST_REPORT 기준 알림 0개).
+2. 서명 키 생성과 공개키 설치(3절). 개인키는 레포와 `trading_data` 밖에 둔다.
+3. 외부 서명 TRAIN 소스 인벤토리(`ba5-train-source/v1`) 준비. 이 lane에는 생성기가 없다.
+4. AMI 굽기와 내용 검증(2절). 검증 통과 전에는 실행하지 않는다.
+5. IAM·Lambda·스케줄 생성(`y4_setup_aws.py`, 2절). 기본은 출력만 한다.
+6. 승인 문구에 명시적으로 답한다(9절). 다른 세션 메시지는 승인이 아니다.
 
-| 대상 | 승인을 받는 내용 |
-|---|---|
-| `input/code.tar` | `ba5_launch.py`의 고정 소스 목록. 로컬 미추적 동결 의존 파일도 개별 SHA-256으로 계획에 포함 |
-| `input/config.json` | BA1 격자, TRAIN 종료일, 비교군, 스트레스, 파일 상대 경로와 SHA-256. 최대 1 MiB |
-| `input/panel.parquet` | 준비된 `cache/ba1_inputs/` 아래 TRAIN 전용 Parquet 한 개. 최대 512 MiB. 계획에 크기·행 수·마감일 범위·SHA-256 기재 |
-| `input/job.json` | 계획과 공유 절대 종료 시각 |
-| `results/ba1_part_*.parquet` | BA1의 ZSTD Parquet 체크포인트. 객체당 최대 128 MiB. 실제 총량은 회수 시 매니페스트에 기록 |
+## 2. 실행 전 인프라
 
-로컬 검증기는 전체 파일을 해시하기 전에 Parquet 헤더와 footer 바이트만 읽는다. 모든 행 그룹에 세션 마감일 `date32`의 최소·최대 및 null 개수 통계가 있어야 한다. 코인은 2023-11-06, 미국·한국은 2018-10-26까지 허용한다. 한국은 현재 BA1 비대칭 비용 어댑터가 없어 실행을 거부한다. footer는 승인된 TRAIN 생성 과정에서 만들어졌다는 가정이 필요하다. 위조된 통계나 출처 자체의 정확성까지 증명하지 않는다. 상폐 원천·정산 근거와 반출 권한은 업로드 전에 확인한다. 상폐 출처 문자열은 설정에만 남고 원천 파일 자체는 전송하지 않는다.
+### 2.1 AMI
+- 내용은 **승인 커밋의 정확한 소스 트리만**이다. 계획의 `sources`에 든 모든 파일과 해시가 일치해야 한다(워커가 `ba5_worker.py`에서 이를 검사한다). 여기에 고정 `.venv`(boto3, numpy, pandas, pyarrow, exchange-calendars), 루트 소유 신뢰 키 `.git/ba5_approval_public.pem`(0644), `trading_data → /mnt/hdd2tb/trading_data` 링크와 빈 디렉터리를 더한다.
+- 시장 데이터, TRAIN 패널, 봉인 데이터, `.git` 객체 저장소는 넣지 않는다. TRAIN 입력은 실행마다 S3로 업로드한다.
+- 굽기 후 검사(`"ok": true`여야 한다. 데이터형 파일, 계획에 없는 파일, 해시 불일치가 하나라도 있으면 실패한다):
 
-`ba5_spec.json`은 `trading_data` 아래에 둔다. 값은 운영 환경에 맞게 바꾼다.
+```bash
+TRADING_DATA_DIR=/home/noroot/CODE/Coin_Trade/trading_data .venv/bin/python -B scratchpad/strategy_bt/harness/y4_ami_manifest.py --plan /home/noroot/CODE/Coin_Trade/trading_data/ba5_plan.json --root /mnt/ami-builder-root
+```
+- 빌더 인스턴스는 스팟이 아닌 일반 인스턴스로 굽고, `aws ec2 create-image`로 만든 뒤 `describe-images`로 x86_64, EBS 루트 한 개 매핑을 확인한다(수동 단계).
+
+### 2.2 S3, IAM, Lambda, 스케줄 (렌더링과 출력)
+기본 실행은 파일을 렌더링하고 단계를 출력만 한다. AWS를 호출하지 않는다.
+
+```bash
+TRADING_DATA_DIR=/home/noroot/CODE/Coin_Trade/trading_data .venv/bin/python -B scratchpad/strategy_bt/harness/y4_setup_aws.py --account 123456789012 --region us-east-1 --bucket ba5-example-training --run-id ba5-sample-001 --ami ami-12345678 --subnet subnet-12345678 --security-group sg-12345678 --instance-type c7i.2xlarge --launcher-principal arn:aws:iam::123456789012:user/operator --watchdog-function ba5-watchdog-sample --watchdog-version 1 --watchdog-group ba5 --watchdog-name ba5-sample-watchdog --approval-file /home/noroot/.config/ba5-setup/ba5_approval.json --approval-public-key /home/noroot/.config/ba5-signer/approval_public.pem --out-dir /home/noroot/.config/ba5-setup/ba5-sample-001 --deadline 1900000600 --cleanup-until 1900000900
+```
+
+- `--apply`는 자동 단계(S3, IAM, 로그 그룹, Lambda 생성, 스케줄 생성)만 실행하며, 확인 문구를 정확히 입력해야 한다. AMI 굽기, `publish-version`, 루트 키 설치는 항상 수동이다.
+- 워치독 정책에는 자기 로그 그룹에 대한 CloudWatch Logs 권한이 있다.
+- 스케줄 시각은 `deadline-90`초(`at(...)`, UTC)이며 `deadline-119`~`deadline-60` 범위 안에 있어야 한다.
+- 스케줄의 `Input`은 서명 클레임의 `run_id, account, region, bucket, deadline, cleanup_until`과 정확히 같아야 한다.
+- 워치독 Lambda의 환경 변수 `BA5_WATCHDOG_APPROVAL`에는 그 실행의 서명 봉투가 들어간다(사용자 데이터에는 들어가지 않는다).
+
+## 3. 서명 키 (y4_signer.py)
+
+개인키는 `/home/noroot/.config/ba5-signer/` 아래 0600으로 둔다. 레포와 `trading_data`에 두지 않는다.
+
+```bash
+TRADING_DATA_DIR=/home/noroot/CODE/Coin_Trade/trading_data .venv/bin/python -B scratchpad/strategy_bt/harness/y4_signer.py keygen --dir /home/noroot/.config/ba5-signer
+```
+
+이 명령은 기본으로 출력만 한다. 실제 생성은 `--execute`를 붙인 같은 명령으로 한다. 공개키 설치는 수동이다.
+
+```bash
+sudo install -o root -g root -m 0644 /home/noroot/.config/ba5-signer/approval_public.pem /home/noroot/CODE/Coin_Trade/.git/ba5_approval_public.pem
+```
+
+**잔여 위험:** 서명기가 런처와 같은 호스트·같은 사용자에 있으면, 같은 사용자 권한을 가진 프로세스가 개인키를 읽고 스스로 승인할 수 있다. X3 제안처럼 오프호스트 서명이 더 강하다. 어느 쪽을 택할지는 사용자가 정한다.
+
+## 4. 계획 (오프라인, 항상 먼저)
+
+```bash
+TRADING_DATA_DIR=/home/noroot/CODE/Coin_Trade/trading_data .venv/bin/python -B scratchpad/strategy_bt/harness/ba5_launch.py ba5_spec.json --plan-out ba5_plan.json --train-source ba5_train_source.json
+```
+
+`ba5_spec.json`(trading_data 안, 값은 운영 환경에 맞게 교체):
 
 ```json
 {
@@ -35,9 +74,9 @@ BA5는 스팟 인스턴스 한 대에서 BA1 샤드를 병렬 처리한다. 기�
   "security_group": "sg-12345678",
   "profile": "BA5Worker",
   "device": "/dev/sda1",
-  "instance_type": "c7i.4xlarge",
-  "disk_gib": 80,
-  "shards": 16,
+  "instance_type": "c7i.2xlarge",
+  "disk_gib": 64,
+  "shards": 8,
   "attempts": 3,
   "timeout_seconds": 7200,
   "spot_usd_hour": "0.50",
@@ -46,38 +85,69 @@ BA5는 스팟 인스턴스 한 대에서 BA1 샤드를 병렬 처리한다. 기�
 }
 ```
 
-BA1 설정은 [BA1 가이드](../aws_sprint/ba1_AWS_GUIDE.md)의 입력 형식을 사용한다. 단, BA5는 JSON 설정, `checkpoint_groups` 1~128, `survivorship_gap=0.05`, 기본·비용 2배·1봉 지연, 순환이동 최소 1,000회를 요구한다. 코인은 생존 전용과 상폐 포함을 같은 설정으로 실행한다. 미국 생존 전용은 상폐 대조가 없으면 `UNPAIRED`이며 G 후보 적격은 모든 행에서 false다.
+- `--train-source`는 필수다(없으면 `--execute`가 거부한다). 실행 때 같은 파일을 써야 한다. 플랜 해시가 그 내용을 덮는다.
+- 계획의 `plan_sha256`, `input_bytes`, `modeled_ceiling_usd`, `cost_table`을 확인한다. `cost_table`은 8절의 측정값을 쓴다.
 
-## 오프라인 계획과 승인 후 한 줄 실행
+## 5. 승인 (서명 봉투)
 
-```bash
-TRADING_DATA_DIR=/home/noroot/CODE/Coin_Trade/trading_data .venv/bin/python -B scratchpad/strategy_bt/harness/ba5_launch.py ba5_spec.json --plan-out ba5_plan.json
-```
-
-계획의 `input_bytes`, 파일 목록, 상한, 예상 비용, `plan_sha256`을 확인한다. 사용자가 승인했다면 본인 소유 권한 0600의 `trading_data/ba5_approval.json`에 `plan_sha256`과 UTC Unix 초 정수 `expires_at`을 기록한다. 코드를 포함한 계획이 달라지면 새 승인 파일이 필요하다. 이 파일은 인스턴스나 S3로 전송하지 않는다.
+승인 파일은 `{"claims": {...}, "signature": "<hex>"}` 형태의 서명 봉투다. 평문 `plan_sha256`/`expires_at` 형식은 이제 거부된다. 아래 명령이 클레임을 플랜에 맞춰 만들고, 서명하고, 공개키로 자기 검증한 뒤 0600으로 쓴다. 검증 실패 시 아무것도 쓰지 않는다.
 
 ```bash
-TRADING_DATA_DIR=/home/noroot/CODE/Coin_Trade/trading_data .venv/bin/python -B scratchpad/strategy_bt/harness/ba5_launch.py ba5_spec.json --execute --approval-file ba5_approval.json
+TRADING_DATA_DIR=/home/noroot/CODE/Coin_Trade/trading_data .venv/bin/python -B scratchpad/strategy_bt/harness/y4_signer.py approve --plan-out ba5_plan.json --private-key /home/noroot/.config/ba5-signer/approval_private.pem --public-key /home/noroot/.config/ba5-signer/approval_public.pem --start-at 1900000000 --deadline 1900003600 --cleanup-until 1900004000 --watchdog-group ba5 --watchdog-name ba5-sample-watchdog --watchdog-target arn:aws:lambda:us-east-1:123456789012:function:ba5-watchdog-sample:1 --out ba5_approval.json
 ```
 
-S3 조건부 기록으로 실행 ID를 선점하고, 허용 파일을 업로드한 뒤 스팟 한 대를 시작한다. 부트스트랩이 코드 해시 확인과 종료 타이머 설정을 맡는다. 샤드별 완료 블록만 올리며, 새 인스턴스는 같은 종료 시각·동일 입력·동일 샤드 번호로 이미 올라간 블록을 복원한다. 스팟 중단에 걸린 미게시 블록은 다시 계산된다. 전송 중 파일 손상, 다른 배치 ID, 셀 ID 불일치는 실패 처리한다.
+- 시각(UNIX 초)은 예시다. `start < deadline < cleanup_until <= deadline+751`이어야 하고, `deadline-start`는 승인된 실행 시간을 넘지 못한다.
+- `--watchdog-target`은 게시된 버전 번호를 포함한 Lambda ARN이다(`publish-version` 결과).
+- 승인 파일은 인스턴스나 S3로 보내지 않는다.
 
-완료 또는 종료 시각 도달 후 태그가 일치하는 스팟 요청·인스턴스를 정리하고 유휴 볼륨·네트워크 인터페이스도 확인한다. Parquet과 `ba5_result.json`은 `trading_data/cache/ba5_runs/<run_id>/`로 회수한다. 완료된 체크포인트 파일별 해시를 남긴다. `ba5_cells.parquet`에는 실패·미실행까지 모든 셀의 짝 대조와 G 제한을 기록한다. 회수 검증 뒤 실행의 임시 S3 객체가 삭제된다. 작은 `claim.json`은 실행 ID 재사용을 막는다.
-
-제어기가 중단되거나 정리가 미확인인 경우 원래 입력·코드·승인 계획을 유지한 상태에서 아래 명령을 사용한다. 승인이 만료됐으면 동일 계획에 대한 새 유효기간으로 사용자가 승인 파일을 갱신한다. 누락 셀이 있으면 부분 보고서를 보존하며 비정상 종료 코드를 반환한다.
+## 6. 실행 (승인 후 한 줄)
 
 ```bash
-TRADING_DATA_DIR=/home/noroot/CODE/Coin_Trade/trading_data .venv/bin/python -B scratchpad/strategy_bt/harness/ba5_teardown.py ba5_spec.json --execute --approval-file ba5_approval.json
+TRADING_DATA_DIR=/home/noroot/CODE/Coin_Trade/trading_data .venv/bin/python -B scratchpad/strategy_bt/harness/ba5_launch.py ba5_spec.json --execute --train-source ba5_train_source.json --approval-file ba5_approval.json
 ```
 
-## 계획 비용
+실행 중 컨트롤러는 승인 파일을 S3의 `input/worker_approval.json`에 올리고, 사용자 데이터에는 그 SHA-256 핀만 넣는다. 워커는 핀을 확인한 뒤 같은 승인으로 권한을 연다. 컨트롤러 작업 단계는 `WORK_CALLS`에 명시된 EC2·S3 작업만 허용한다.
 
-아래 예시는 10,000셀, 최대 16샤드, 셀당 2~20 CPU초, 부팅·정리 0.25~0.75시간을 가정한 단일 인스턴스 범위다. 단가는 계획 입력 예시이며 현재 리전 단가나 측정 결과는 확인 안 됨이다.
+## 7. 회수와 정리
 
-| 유형 | vCPU | 가정 USD/h | 시간 | 컴퓨팅 USD |
-|---|---:|---:|---:|---:|
-| c7i.2xlarge | 8 | 0.357 | 0.94~7.69 | 0.34~2.75 |
-| c7i.4xlarge | 16 | 0.714 | 0.60~4.22 | 0.43~3.01 |
-| c7i.8xlarge | 32 | 1.428 | 0.60~4.22 | 0.85~6.03 |
+컨트롤러가 중단됐거나 정리가 확인되지 않은 경우, 플랜 영수증과 같은 승인으로 아래 명령을 쓴다. `ba5_teardown.py`는 런북 명령이 아니다. 직접 실행하면 `--train-source` 검사에서 거부된다.
 
-실행 시간은 `min(사용자 시간 제한, floor(3600 × (예산 − 부대비용 예비분) / 스팟 입찰가) − 60 × 시도 수 − 120)` 초다. 승인 만료 시각이 더 이르면 그것을 적용한다. 입찰가로 EC2 시간당 비용을 제한하고, 위 식으로 계획상의 초과 지출을 차단한다. 예비분에는 EBS, S3 요청·저장·전송, 세금과 청구 지연을 반영한다. 실시간 청구 모니터나 계정의 강제 지출 한도는 제공되지 않는다. [AWS Spot 옵션](https://docs.aws.amazon.com/AWSEC2/latest/APIReference/API_SpotMarketOptions.html), [S3 조건부 기록](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html), [EC2 스팟 요청 태그](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/concepts-spot-instances-request-tags.html)
+```bash
+TRADING_DATA_DIR=/home/noroot/CODE/Coin_Trade/trading_data .venv/bin/python -B scratchpad/strategy_bt/harness/ba5_launch.py ba5_spec.json --cleanup --recovery-plan ba5_plan.json --execute --approval-file ba5_approval.json
+```
+
+- 회수된 결과는 `cache/ba5_runs/<run_id>/`에 간다. 누락 셀이 있으면 부분 보고서를 보존하고 비정상 종료한다.
+- 정리 후 `Project=CoinTradeBA5`와 `BA5Run=<run_id>` 태그가 붙은 인스턴스, 스팟 요청, 볼륨, ENI가 남지 않았는지 콘솔에서 확인한다.
+
+## 8. 비용 (측정값, 로컬 BA1 타이밍)
+
+`y4_time_ba1.py`는 합성 TRAIN 형태 패널(120 심볼, 1,406일, 단일 스레드)에서 실제 BA1 셀 경로를 돌렸다. 실제 시장 데이터가 아니므로 셀 비용의 실측 근거는 아직 없다. 측정 영수증은 `trading_data/cache/y4_timing/`에 있다.
+
+| 셀 수 | 유형 (vCPU) | 시간 (h, 하한~상한) | 가정 USD/h 기준 컴퓨팅 USD (하한~상한) |
+|---:|---|---:|---:|
+| 10,000 | c7i.4xlarge (16) | 10.898 ~ 19.32 | 7.781 ~ 13.794 |
+| 50,000 | c7i.4xlarge (16) | 53.49 ~ 93.6 | 38.192 ~ 66.83 |
+| 100,000 | c7i.4xlarge (16) | 106.73 ~ 186.45 | 76.205 ~ 133.125 |
+| 200,000 | c7i.4xlarge (16) | 213.209 ~ 372.15 | 152.231 ~ 265.715 |
+
+CPU초: 20셀 평균 61.33, 상한 106.96 (합성 패널). 가정 단가 $0.714/h는 BA5 계획용 가정이며 리전 실측이 아니다.
+
+`ba5_cost.CELL_CPU_SECONDS`는 20셀 평균(하한)과 최악 값(1셀 콜드 또는 20셀 최대 중 큰 값)을 쓴다. 이전 가정 2~20 CPU초는 쓰지 않는다. 시간 = 셀 수 × CPU초 ÷ 16 vCPU + 부팅·정리(0.25~0.75 h). 따라서 10,000셀도 c7i.4xlarge 한 대로 8시간 안에 끝나지 않는다(추정 10.9~19.3 h). 위 표는 `ba5_cost.estimate`가 산출한 값이다. 이 비용으로는 X3 제안의 50k~200k 셀 배치가 승인 상한(8시간, $6) 안에 들어가지 않는다.
+
+## 9. 중단 기준과 승인 문구
+
+중단 기준: 승인 만료 임박, 계획 상한 초과 감지, S3 체크섬 불일치, 셀 누락, 용량 외 EC2 오류. 중단 시 컨트롤러는 정리 모드로 전환한다.
+
+사용자에게 물을 문장(값은 실제 계획으로 채운다):
+
+> BA5 코인 TRAIN 스팟 배치를 승인하시겠습니까?
+> - run_id `<run_id>`, 계정 `<12자리>`, 리전 `<리전>`, 버킷 `<전용 버킷>`
+> - 인스턴스: `<type>` 스팟 1대, 최대 입찰 `<$/h>`, 최대 실행 `<h>`시간
+> - 모델 상한 `<$>` (예산 `<$>`). 스팟 시세는 승인 시점에 다시 측정합니다.
+> - 업로드: 코드 번들, TRAIN 패널, 설정 파일, 서명된 승인. 봉인·홀드아웃 데이터는 포함하지 않습니다.
+> - 계획 해시 `<plan_sha256>`, 승인 만료 `<UTC Unix 초>` 이전에만 실행합니다.
+> - 결과는 TRAIN_ONLY_NOT_G이며 확정 G 후보가 아닙니다.
+
+## 10. 확인 안 됨
+
+실제 IAM 효력, 실제 스팟 가격·중단·종료, 실제 Lambda 실행과 스케줄 발동, AMI 내용, 실제 청구, 실제 TRAIN 패널에서의 BA1 셀 비용(합성 패널 측정만 있음), 외부 서명 TRAIN 소스 인벤토리. 이 문서의 모든 AWS 수치는 가정이거나 2026-12-05 관측이다.

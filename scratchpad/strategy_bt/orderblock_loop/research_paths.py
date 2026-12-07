@@ -3,7 +3,13 @@
 from pathlib import Path
 import os
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
+def _checkout_root():
+    parents = Path(__file__).resolve().parents
+    # Lambda ships this module flat under /var/task, where no checkout exists above it.
+    return parents[3] if len(parents) > 3 else None
+
+
+REPO_ROOT = _checkout_root()
 TRADING_DATA_ROOT = Path("/home/noroot/CODE/Coin_Trade/trading_data")
 TRADING_DATA_TARGET = Path("/mnt/hdd2tb/trading_data")
 
@@ -55,6 +61,8 @@ def require_within_trading_data(path: Path) -> Path:
 def require_within_repository(path: Path) -> Path:
     """Reject paths outside the checkout or crossing a symlink."""
     root = REPO_ROOT
+    if root is None:
+        raise RuntimeError("repository checkout is unavailable in this runtime")
     if root.is_symlink():
         raise RuntimeError("repository root must not be a symlink")
     candidate = Path(path)

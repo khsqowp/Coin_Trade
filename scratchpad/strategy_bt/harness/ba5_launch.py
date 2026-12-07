@@ -204,8 +204,9 @@ def request(plan, boot, deadline, attempt, token=None):
     argv = [plan[k] for k in ("region", "bucket", "account", "run_id")]
     argv += [str(deadline), plan["inputs"]["input/code.tar"]["sha256"]]
     shebang, body = boot.decode().split("\n", 1)
-    worker_approval = shlex.quote(encode(token).decode()) if token is not None else "''"
-    user_data = (shebang + "\nBA5_WORKER_APPROVAL=" + worker_approval
+    # The signed envelope lives in the run's S3 input prefix; user data carries only its pin.
+    pin = digest(encode(token)) if token is not None else ""
+    user_data = (shebang + "\nBA5_WORKER_APPROVAL_SHA256=" + shlex.quote(pin)
                  + "\nset -- " + shlex.join(argv) + "\n" + body)
     if len(user_data.encode()) > 16384:
         raise ValueError("bootstrap exceeds EC2 user-data limit")
@@ -356,6 +357,7 @@ def execute(plan, config, payloads, boot, token, *, cleanup=False):
         for key, blob in payloads.items():
             store.put(key, blob, exclusive=True)
         store.put("input/job.json", encode(dict(plan=plan, deadline=deadline)), exclusive=True)
+        store.put("input/worker_approval.json", encode(token), exclusive=True)
         supervise(ec2, store, plan, boot, deadline, known, token=token)
     finally:
         cleanup_auth = Authority(token, plan, phase="cleanup")
@@ -379,7 +381,7 @@ def locked_execute(plan, config, payloads, boot, token, *, cleanup):
         raise SystemExit("partial result saved; missing cells counted")
 
 
-def main(argv=None):
+def build_parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("spec", help="BA5 JSON spec inside trading_data")
     parser.add_argument("--execute", action="store_true")
@@ -388,14 +390,26 @@ def main(argv=None):
     parser.add_argument("--plan-out")
     parser.add_argument("--cleanup", action="store_true")
     parser.add_argument("--recovery-plan", help="saved --plan-out receipt for cleanup without reading panel")
-    args = parser.parse_args(argv)
+    return parser
+
+
+def check_args(parser, args):
+    """Cross-field gates shared by main() and the offline runbook tests."""
     if (args.cleanup or args.approval_file) and not args.execute:
         parser.error("--cleanup and --approval-file require --execute")
     if args.execute and not args.approval_file:
         parser.error("--execute requires --approval-file")
+    if args.recovery_plan and not args.cleanup:
+        parser.error("--recovery-plan requires --cleanup")
+    if args.execute and not args.train_source and not args.recovery_plan:
+        parser.error("--execute requires a signed --train-source inventory")
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    check_args(parser, args)
     if args.recovery_plan:
-        if not args.cleanup:
-            parser.error("--recovery-plan requires --cleanup")
         plan = json.loads(data(args.recovery_plan).read_bytes())["plan"]
         token = approved(args.approval_file, plan, cleanup=True)
         spec = json.loads(data(args.spec).read_bytes())
@@ -404,8 +418,6 @@ def main(argv=None):
         config = json.loads(data(plan["config"]).read_bytes())
         locked_execute(plan, config, {}, b"", token, cleanup=True)
         return
-    if args.execute and not args.train_source:
-        parser.error("--execute requires a signed --train-source inventory")
     source = None
     if args.train_source:
         with data(args.train_source).open("rb") as handle:

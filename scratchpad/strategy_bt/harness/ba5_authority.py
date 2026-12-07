@@ -16,7 +16,7 @@ from ba5_cost import WATCHDOG_CLEANUP_SECONDS, limits, number
 WATCHDOG_FIELDS = ("run_id", "account", "region", "bucket", "deadline", "cleanup_until")
 BUDGET_FIELDS = ("budget_usd", "spot_usd_hour", "overhead_reserve_usd", "attempts", "timeout_seconds")
 
-TRUST_KEY = REPO / ".git/ba5_approval_public.pem"
+TRUST_KEY = None if REPO is None else REPO / ".git/ba5_approval_public.pem"  # None in Lambda
 LAMBDA_TRUST_KEY = Path(__file__).resolve().with_name("ba5_watchdog_public.pem")
 WATCHDOG_CALLS = frozenset({"GetCallerIdentity", "DescribeInstances", "DescribeSpotInstanceRequests",
                            "CancelSpotInstanceRequests", "TerminateInstances", "DescribeVolumes",
@@ -25,6 +25,14 @@ CLEANUP_CALLS = WATCHDOG_CALLS | {"ListObjectsV2", "GetObject", "DeleteObject"}
 WATCHDOG_MUTATIONS = {"CancelSpotInstanceRequests", "TerminateInstances",
                       "DeleteVolume", "DeleteNetworkInterface"}
 WORKER_CALLS = frozenset({"ListObjectsV2", "GetObject", "PutObject"})
+# Controller work phase: explicit list instead of any operation the SDK can reach.
+WORK_CALLS = frozenset({
+    "RunInstances", "DescribeImages", "DescribeInstances", "DescribeSpotInstanceRequests",
+    "DescribeVolumes", "DescribeNetworkInterfaces", "TerminateInstances",
+    "CancelSpotInstanceRequests", "DeleteVolume", "DeleteNetworkInterface",
+    "GetCallerIdentity", "GetBucketLocation", "GetBucketVersioning",
+    "GetBucketLifecycleConfiguration", "GetSchedule",
+    "ListObjectsV2", "GetObject", "PutObject", "DeleteObject"})
 
 
 def _der(data, tag):
@@ -96,6 +104,8 @@ def signed(token, purpose, *, runtime="local"):
     if runtime == "lambda":
         _lambda_verify(claims, bytes.fromhex(signature))
         return json.loads(encode(claims))
+    if TRUST_KEY is None:
+        raise PermissionError("BA5 approval trust key is unavailable in this runtime")
     key = os.open(TRUST_KEY, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         st = os.fstat(key)
@@ -238,7 +248,7 @@ class Authority:
             end = min(end, self._cleanup_deadline)
         if not c["start_at"] <= now < end:
             raise TimeoutError("BA5 approval window expired or not yet open")
-        allowed = CLEANUP_CALLS if self.phase == "cleanup" else WORKER_CALLS if self.phase == "worker" else None
+        allowed = CLEANUP_CALLS if self.phase == "cleanup" else WORKER_CALLS if self.phase == "worker" else WORK_CALLS
         if self.runtime == "lambda":
             allowed = WATCHDOG_CALLS
             if operation in WATCHDOG_MUTATIONS and now < c["deadline"]:

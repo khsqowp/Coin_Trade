@@ -126,7 +126,7 @@ def purge(store):
         raise ValueError("store prefix does not match validated run_id")
     for key in list(store.keys()):
         if (key in {"input/code.tar", "input/config.json", "input/panel.parquet",
-                    "input/job.json", "results/done.json"}
+                    "input/job.json", "input/worker_approval.json", "results/done.json"}
                 or key.startswith("results/") and PART.fullmatch(key.removeprefix("results/"))):
             store.client.delete_object(**store.args(key))
 

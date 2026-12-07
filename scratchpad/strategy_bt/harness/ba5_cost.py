@@ -33,6 +33,12 @@ def limits(spec):
     return seconds, str(reserve + bid * Decimal(seconds + 60 * retries + CLEANUP_RESERVE_SECONDS) / 3600)
 
 
+# Measured by y4_time_ba1.py (synthetic 120-symbol, 1,406-day TRAIN-shaped panel, single thread).
+# Low = 20-cell steady-state mean; high = worst of the cold 1-cell run and the 20-cell maximum.
+# Receipts: trading_data/cache/y4_timing/y4_time_ba1_cells{1,20}_20261208.json. Not real market cells.
+CELL_CPU_SECONDS = (61.3323, 106.9632)
+
+
 def estimate(cells, workers):
     if type(workers) is not int or workers < 1:
         raise ValueError("workers must be a positive integer")
@@ -40,7 +46,7 @@ def estimate(cells, workers):
     for name, (cpus, price) in TYPES.items():
         parallel = min(cpus, workers)
         hours = [cells * cpu_seconds / parallel / 3600 + boot
-                 for cpu_seconds, boot in ((2, .25), (20, .75))]
+                 for cpu_seconds, boot in ((CELL_CPU_SECONDS[0], .25), (CELL_CPU_SECONDS[1], .75))]
         rows.append(dict(instance_type=name, vcpus=cpus, assumed_usd_hour=price,
                          hours=[round(h, 3) for h in hours],
                          compute_usd=[round(h * float(price), 3) for h in hours],

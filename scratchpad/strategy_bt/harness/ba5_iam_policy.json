@@ -11,9 +11,19 @@
       {
         "Sid": "RegionalDiscovery",
         "Effect": "Allow",
-        "Action": ["ec2:DescribeImages", "ec2:DescribeInstances", "ec2:DescribeSpotInstanceRequests", "ec2:DescribeVolumes", "ec2:DescribeNetworkInterfaces"],
+        "Action": [
+          "ec2:DescribeImages",
+          "ec2:DescribeInstances",
+          "ec2:DescribeSpotInstanceRequests",
+          "ec2:DescribeVolumes",
+          "ec2:DescribeNetworkInterfaces"
+        ],
         "Resource": "*",
-        "Condition": {"StringEquals": {"aws:RequestedRegion": "REGION"}}
+        "Condition": {
+          "StringEquals": {
+            "aws:RequestedRegion": "REGION"
+          }
+        }
       },
       {
         "Sid": "ApprovedLaunchInputs",
@@ -66,7 +76,12 @@
           "arn:aws:ec2:REGION:ACCOUNT:network-interface/*",
           "arn:aws:ec2:REGION:ACCOUNT:spot-instances-request/*"
         ],
-        "Condition": {"StringEquals": {"aws:RequestTag/Project": "CoinTradeBA5", "aws:RequestTag/BA5Run": "RUN_ID"}}
+        "Condition": {
+          "StringEquals": {
+            "aws:RequestTag/Project": "CoinTradeBA5",
+            "aws:RequestTag/BA5Run": "RUN_ID"
+          }
+        }
       },
       {
         "Sid": "TagOnlyOnLaunch",
@@ -78,42 +93,83 @@
           "arn:aws:ec2:REGION:ACCOUNT:network-interface/*",
           "arn:aws:ec2:REGION:ACCOUNT:spot-instances-request/*"
         ],
-        "Condition": {"StringEquals": {"ec2:CreateAction": "RunInstances", "aws:RequestTag/Project": "CoinTradeBA5", "aws:RequestTag/BA5Run": "RUN_ID"}, "ForAllValues:StringEquals": {"aws:TagKeys": ["Project", "BA5Run", "BA5Deadline"]}}
+        "Condition": {
+          "StringEquals": {
+            "ec2:CreateAction": "RunInstances",
+            "aws:RequestTag/Project": "CoinTradeBA5",
+            "aws:RequestTag/BA5Run": "RUN_ID"
+          },
+          "ForAllValues:StringEquals": {
+            "aws:TagKeys": [
+              "Project",
+              "BA5Run",
+              "BA5Deadline"
+            ]
+          }
+        }
       },
       {
         "Sid": "CleanupOwnedResources",
         "Effect": "Allow",
-        "Action": ["ec2:TerminateInstances", "ec2:CancelSpotInstanceRequests", "ec2:DeleteVolume", "ec2:DeleteNetworkInterface"],
+        "Action": [
+          "ec2:TerminateInstances",
+          "ec2:CancelSpotInstanceRequests",
+          "ec2:DeleteVolume",
+          "ec2:DeleteNetworkInterface"
+        ],
         "Resource": [
           "arn:aws:ec2:REGION:ACCOUNT:instance/*",
           "arn:aws:ec2:REGION:ACCOUNT:volume/*",
           "arn:aws:ec2:REGION:ACCOUNT:network-interface/*",
           "arn:aws:ec2:REGION:ACCOUNT:spot-instances-request/*"
         ],
-        "Condition": {"StringEquals": {"ec2:ResourceTag/Project": "CoinTradeBA5", "ec2:ResourceTag/BA5Run": "RUN_ID"}}
+        "Condition": {
+          "StringEquals": {
+            "ec2:ResourceTag/Project": "CoinTradeBA5",
+            "ec2:ResourceTag/BA5Run": "RUN_ID"
+          }
+        }
       },
       {
         "Sid": "PassOnlyApprovedWorker",
         "Effect": "Allow",
         "Action": "iam:PassRole",
         "Resource": "arn:aws:iam::ACCOUNT:role/WORKER_ROLE_NAME",
-        "Condition": {"StringEquals": {"iam:PassedToService": "ec2.amazonaws.com"}}
+        "Condition": {
+          "StringEquals": {
+            "iam:PassedToService": "ec2.amazonaws.com"
+          }
+        }
       },
       {
         "Effect": "Allow",
-        "Action": ["s3:GetBucketLocation", "s3:GetBucketVersioning", "s3:GetLifecycleConfiguration"],
+        "Action": [
+          "s3:GetBucketLocation",
+          "s3:GetBucketVersioning",
+          "s3:GetLifecycleConfiguration"
+        ],
         "Resource": "arn:aws:s3:::BUCKET"
       },
       {
         "Effect": "Allow",
         "Action": "s3:ListBucket",
         "Resource": "arn:aws:s3:::BUCKET",
-        "Condition": {"StringLike": {"s3:prefix": "ba5/RUN_ID/*"}}
+        "Condition": {
+          "StringLike": {
+            "s3:prefix": "ba5/RUN_ID/*"
+          }
+        }
       },
       {
         "Effect": "Allow",
-        "Action": ["s3:GetObject", "s3:PutObject"],
-        "Resource": ["arn:aws:s3:::BUCKET/ba5/RUN_ID/claim.json", "arn:aws:s3:::BUCKET/ba5/RUN_ID/input/*"]
+        "Action": [
+          "s3:GetObject",
+          "s3:PutObject"
+        ],
+        "Resource": [
+          "arn:aws:s3:::BUCKET/ba5/RUN_ID/claim.json",
+          "arn:aws:s3:::BUCKET/ba5/RUN_ID/input/*"
+        ]
       },
       {
         "Effect": "Allow",
@@ -123,7 +179,10 @@
       {
         "Effect": "Allow",
         "Action": "s3:DeleteObject",
-        "Resource": ["arn:aws:s3:::BUCKET/ba5/RUN_ID/input/*", "arn:aws:s3:::BUCKET/ba5/RUN_ID/results/*"]
+        "Resource": [
+          "arn:aws:s3:::BUCKET/ba5/RUN_ID/input/*",
+          "arn:aws:s3:::BUCKET/ba5/RUN_ID/results/*"
+        ]
       }
     ]
   },
@@ -134,12 +193,19 @@
         "Effect": "Allow",
         "Action": "s3:ListBucket",
         "Resource": "arn:aws:s3:::BUCKET",
-        "Condition": {"StringLike": {"s3:prefix": "ba5/RUN_ID/results/*"}}
+        "Condition": {
+          "StringLike": {
+            "s3:prefix": "ba5/RUN_ID/results/*"
+          }
+        }
       },
       {
         "Effect": "Allow",
         "Action": "s3:GetObject",
-        "Resource": ["arn:aws:s3:::BUCKET/ba5/RUN_ID/input/*", "arn:aws:s3:::BUCKET/ba5/RUN_ID/results/*"]
+        "Resource": [
+          "arn:aws:s3:::BUCKET/ba5/RUN_ID/input/*",
+          "arn:aws:s3:::BUCKET/ba5/RUN_ID/results/*"
+        ]
       },
       {
         "Effect": "Allow",
@@ -153,9 +219,15 @@
     "Statement": [
       {
         "Effect": "Allow",
-        "Principal": {"Service": "ec2.amazonaws.com"},
+        "Principal": {
+          "Service": "ec2.amazonaws.com"
+        },
         "Action": "sts:AssumeRole",
-        "Condition": {"StringEquals": {"aws:SourceAccount": "ACCOUNT"}}
+        "Condition": {
+          "StringEquals": {
+            "aws:SourceAccount": "ACCOUNT"
+          }
+        }
       }
     ]
   },
@@ -199,6 +271,21 @@
             "ec2:ResourceTag/BA5Run": "RUN_ID"
           }
         }
+      },
+      {
+        "Sid": "WatchdogLogs",
+        "Effect": "Allow",
+        "Action": "logs:CreateLogGroup",
+        "Resource": "arn:aws:logs:REGION:ACCOUNT:log-group:/aws/lambda/WATCHDOG_FUNCTION"
+      },
+      {
+        "Sid": "WatchdogLogStreams",
+        "Effect": "Allow",
+        "Action": [
+          "logs:CreateLogStream",
+          "logs:PutLogEvents"
+        ],
+        "Resource": "arn:aws:logs:REGION:ACCOUNT:log-group:/aws/lambda/WATCHDOG_FUNCTION:*"
       }
     ]
   },

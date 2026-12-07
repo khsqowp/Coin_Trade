@@ -10,7 +10,8 @@ import sys
 import struct
 
 HERE = Path(__file__).resolve().parent
-REPO = HERE.parents[2]
+# None when flat-packaged for Lambda (/var/task); code that needs the checkout calls repo_root().
+REPO = HERE.parents[2] if len(HERE.parents) > 2 else None
 SPRINT = HERE.parent / "aws_sprint"
 sys.path[:0] = [str(HERE.parent / "orderblock_loop"), str(SPRINT)]
 from research_paths import require_trading_data_dir, require_within_trading_data
@@ -28,6 +29,12 @@ NUMERIC_PANEL_COLUMNS = frozenset({
 })
 REQUIRED_PANEL_COLUMNS = frozenset({"date", "symbol"}) | (NUMERIC_PANEL_COLUMNS - {"spot_close"})
 ALLOWED_PANEL_COLUMNS = frozenset({"date", "symbol"}) | NUMERIC_PANEL_COLUMNS
+
+
+def repo_root():
+    if REPO is None:
+        raise RuntimeError("repository checkout is unavailable in this runtime")
+    return REPO
 
 
 def validate_run_id(run_id):
@@ -262,3 +269,25 @@ def atomic(path, blob):
         handle.flush()
         os.fsync(handle.fileno())
     pending.replace(path)
+
+
+def fetch_worker_approval(region, bucket, owner, run_id, pin):
+    """Read the signed worker envelope object whose SHA-256 is pinned in user data.
+
+    The pin is not a secret and the envelope is still verified by Authority, so this
+    one raw read happens before an authority exists; it is restricted to a single key.
+    """
+    import boto3
+    from botocore.config import Config
+
+    if not isinstance(pin, str) or not re.fullmatch(r"[0-9a-f]{64}", pin):
+        raise ValueError("worker approval pin must be a SHA-256 hex digest")
+    client = boto3.session.Session(region_name=region).client(
+        "s3", config=Config(connect_timeout=5, read_timeout=15, retries={"total_max_attempts": 1}))
+    key = f"ba5/{validate_run_id(run_id)}/input/worker_approval.json"
+    response = client.get_object(Bucket=bucket, Key=key, ExpectedBucketOwner=owner)
+    with response["Body"] as body:
+        blob = body.read(8193)
+    if len(blob) > 8192 or digest(blob) != pin:
+        raise ValueError("worker approval object differs from launch pin")
+    return json.loads(blob)
