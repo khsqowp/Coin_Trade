@@ -156,6 +156,7 @@ def _simulate(panel, rules, score, fee, lag, shifts, tape):
                 entry_px[qty == 0] = np.inf
                 failed_entry = requested & (qty == 0)
             if tape is None:
+                pending[:, failed_entry] = 0.
                 held = qty > 0
                 exiting = held & ~intent
                 intent = _signal(panel, score, rules, day, shifts, (held | intent) & ~failed_entry, entry_px)

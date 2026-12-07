@@ -53,7 +53,8 @@ def grid_spec(config):
     if type(prior) is not int or prior < 0:
         raise ValueError("prior_trials must be a nonnegative integer")
     scenarios = [(s["cost"], s["delay"]) for s in config["scenarios"]]
-    if (1, 0) not in scenarios or not set(scenarios) <= set(product((1, 2), (0, 1))):
+    if (any(type(value) is not int for pair in scenarios for value in pair)
+            or (1, 0) not in scenarios or not set(scenarios) <= set(product((1, 2), (0, 1)))):
         raise ValueError("scenarios require base and allow cost 1/2, extra delay 0/1")
     if not config["families"] or len(set(scenarios)) != len(scenarios):
         raise ValueError("empty families or duplicate scenarios")
@@ -302,7 +303,7 @@ def aggregate(config, output, count, batch):
                 surv, full = (lookup.get((cost, lag, key)) for key in MODES)
                 gap = abs(surv["net"] - full["net"]) if surv and full else None
                 pair_status = "UNPAIRED" if gap is None else "PAIRED"
-                if gap is not None and (gap >= .05 or
+                if gap is not None and (gap >= config["survivorship_gap"] or
                         abs(surv.get("sharpe", 0.) - full.get("sharpe", 0.)) >= .15 or
                         abs(surv.get("mdd", 0.) - full.get("mdd", 0.)) >= .05 or
                         (full.get("forced_delist_exits", 0) > 0 and surv["net"] - full["net"] > .02)):
@@ -317,7 +318,11 @@ def aggregate(config, output, count, batch):
                     gates["static_60_40"] = reference is not None and m["net"] > reference
                 for name, scenario in (("cost_2x", (2, 0)), ("delay_1bar", (1, 1))):
                     other = lookup.get((*scenario, mode))
-                    gates[name] = other is not None and all(gates_for(other, config["market"]).values())
+                    stress = gates_for(other, config["market"])
+                    if other is not None and config["market"] == "us" and not other.get("symbol_split_valid", True):
+                        # Independent symbol evidence remains a separate required gate.
+                        del stress["symbols"]
+                    gates[name] = all(stress.values())
                 p = (1 + m["null_exceed"]) / (draws + 1) if m else 1.
                 b = min(1., p * trials)
                 h = adjusted[m["null_exceed"]] if m else 1.

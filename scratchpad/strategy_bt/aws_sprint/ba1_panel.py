@@ -18,6 +18,7 @@ sys.path.insert(0, str(HARNESS))
 
 BAR_FIELDS = ("open", "close", "high", "low", "volume", "qvol",
               "funding", "settle0", "settle8", "settle16", "active", "exit")
+BTC_REFERENCE_PLUGINS = {"ba2_coin_funding_carry", "ba2_coin_time_seasonality"}
 DELISTED_ROOT = Path("external/crypto/binance_delisted")
 
 
@@ -29,7 +30,7 @@ def checksum(path):
 def batch_identity(config):
     files = [HERE / name for name in ("ba1_batch.py", "ba1_panel.py", "i_crypto_lane_s.py",
                                       "i_crypto_lane_p_r2.py", "lane_t_us_etf.py")]
-    files += [HARNESS / name for name in ("ba2_registry.py", "ba2_loaders.py", "ba2_plugins_coin.py",
+    files += [HARNESS / name for name in ("ba2_registry.py", "ba2_loaders.py", "ba2_adapters.py", "ba2_plugins_coin.py",
                                          "ba2_plugins_us.py", "hx_coin.py", "hx_us.py", "plugins_coin.py",
                                          "plugins_us.py", "h5_coin_core.py")]
     return digest([config, {path.name: checksum(path) for path in files}])
@@ -48,6 +49,16 @@ class Panel:
         return Panel(self.dates[start:stop], tuple(symbols),
                      {k: v[start:stop, indices] for k, v in self.values.items()},
                      tuple(s for s in symbols if s in self.delisted), self.universe)
+
+
+def from_ba2_coin_panel(source):
+    """Preserve the basis input when importing a prepared BA2 coin panel."""
+    from ba2_adapters import ba2_coin_panel_to_ba1_panel
+
+    panel = ba2_coin_panel_to_ba1_panel(source)
+    final = np.full((1, len(source.symbols)), np.nan)
+    values = dict(panel.values, spot_close=np.vstack((source.spot_closes, final)))
+    return Panel(panel.dates, panel.symbols, values, panel.delisted, panel.universe)
 
 
 def parquet_train(entry, cutoff):
@@ -126,10 +137,10 @@ def validate_panel(symbols, values, delisted):
         raise ValueError("explicit settlement price must be positive")
 
 
-def get_targets(panel, plugin, params, min_qvol_usd=0.):
+def get_targets(panel, plugin, params, min_qvol_usd=0., allowed=None):
     v = panel.values
     if hasattr(plugin, "weights_fn"):
-        return registered_targets(panel, plugin, params, min_qvol_usd)
+        return registered_targets(panel, plugin, params, min_qvol_usd, allowed)
     if set(params) != set(plugin.axis_names):
         raise ValueError("plugin axes mismatch")
     a, b = (params[k] for k in plugin.axis_names)
@@ -173,7 +184,7 @@ def get_targets(panel, plugin, params, min_qvol_usd=0.):
     return days, weights
 
 
-def registered_targets(panel, plugin, params, min_qvol_usd):
+def registered_targets(panel, plugin, params, min_qvol_usd, allowed=None):
     from ba2_loaders import CoinUniversePanel, UsEtfUniversePanel, compute_pit_liquidity_mask
 
     if (set(params) != set(plugin.axes) or
@@ -186,7 +197,11 @@ def registered_targets(panel, plugin, params, min_qvol_usd):
     n = len(panel.dates)
     if plugin.market == "coin":
         active = v["active"].astype(bool)
-        d = tuple(int(idx[0]) if len(idx := np.flatnonzero(v["exit"][:, j])) else None
+        btc_idx = panel.symbols.index("BTCUSDT") if "BTCUSDT" in panel.symbols else -1
+        if btc_idx < 0 and plugin.name in BTC_REFERENCE_PLUGINS:
+            raise ValueError("registered coin plugin requires BTCUSDT as a signal reference")
+        # BA1 exit is the settlement row after BA2's last trading day.
+        d = tuple(int(idx[0]) - 1 if len(idx := np.flatnonzero(v["exit"][:, j])) else None
                   for j in range(len(panel.symbols)))
         opens = np.where(active | v["exit"].astype(bool), v["open"], 1.)
         close = np.where(active, v["close"], opens)
@@ -194,13 +209,15 @@ def registered_targets(panel, plugin, params, min_qvol_usd):
         if "spot_closes" in plugin.required_fields and spot is None:
             raise ValueError("registered basis plugin requires a prepared spot_close column")
         eligible = compute_pit_liquidity_mask(v["qvol"][:-1], v["close"][:-1], active[:-1],
-                                        min_qvol_usd=min_qvol_usd)
+                                        min_qvol_usd=min_qvol_usd, delist_day=d)
+        if allowed is not None:
+            eligible &= np.isin(panel.symbols, allowed)
         model = CoinUniversePanel(mode, panel.symbols, panel.dates.as_unit("ms").asi8,
             panel.dates, opens, v["high"][:-1], v["low"][:-1], close, v["volume"][:-1],
             v["qvol"][:-1], np.stack([v[k] for k in ("settle0", "settle8", "settle16")], axis=1),
             v["funding"][:-1], active, opens, close, d, tuple(x is not None for x in d),
             spot[:-1] if spot is not None else np.full_like(eligible, np.nan, dtype=float),
-            eligible, panel.symbols.index("BTCUSDT") if "BTCUSDT" in panel.symbols else -1,
+            eligible, btc_idx,
             min_qvol_usd, {"source": "BA1 prepared TRAIN"})
     else:
         def frame(key):
@@ -214,7 +231,7 @@ def registered_targets(panel, plugin, params, min_qvol_usd):
     if not len(days):
         raise ValueError("insufficient plugin warmup")
     weights = np.asarray(plugin.weights_fn(model, days, params), dtype=float)
-    active = v["active"][days].astype(bool)
+    active = eligible[days] if plugin.market == "coin" else v["active"][days].astype(bool)
     if (weights.shape != active.shape or not np.isfinite(weights).all()
             or np.any(weights[~active] != 0) or (np.abs(weights).sum(axis=1) > 1+1e-9).any()
             or (plugin.long_only and (weights < 0).any())):
@@ -363,7 +380,7 @@ def evidence(panel, cell, plugin, allowed):
     fee = {"crypto": .0006, "us": .001}[market] * cell["cost"]
     contract = cell["contract"]
     engine = Execution(panel, market, fee, 1 + cell["delay"], allowed, contract["delist_haircut"])
-    return engine, *get_targets(panel, plugin, cell["params"], contract["min_qvol_usd"])
+    return engine, *get_targets(panel, plugin, cell["params"], contract["min_qvol_usd"], allowed)
 
 
 def time_excess(engine, days, weights, split):
@@ -437,8 +454,13 @@ class Evaluator:
                        key=lambda s: digest(["BA1-symbol-split", s]))
         halves = (names[::2], names[1::2])
         results = []
+        if not all(halves):
+            return results
+        if cell["market"] == "us":
+            refs = set(SYMBOLS) & set(panel.symbols)
+        else:
+            refs = ("BTCUSDT",) if getattr(plugin, "name", None) in BTC_REFERENCE_PLUGINS else ()
         for half in halves:
-            refs = () if cell["market"] == "crypto" else SYMBOLS
             symbols = sorted(set(half) | set(refs))
             sub = panel.select(symbols)
             engine, days, targets = evidence(sub, cell, plugin, half)
@@ -489,6 +511,7 @@ class Evaluator:
         null = null_scores(engine, days, targets, net, benchmark,
                            int(cell["pair_id"], 16), self.config.get("null_draws", NULL_DRAWS), ann)
         sharpe = engine.sharpe(nav, start+engine.lag, ann)
+        symbols = self.symbol_excess(panel, cell, plugin)
         return dict(net=net, excess=net - benchmark, benchmark=benchmark,
                     benchmark_60_40=balanced, annual_relative=annual, without_event_year=excluded,
                     sharpe=sharpe,
@@ -496,8 +519,8 @@ class Evaluator:
                     time_windows=[[panel.dates[a].date().isoformat(),
                                    panel.dates[b - 1].date().isoformat()] for a, b in windows],
                     time=time_excess(engine, days, targets, windows),
-                    symbols=self.symbol_excess(panel, cell, plugin),
-                    symbol_split_valid=cell["market"] == "crypto",
+                    symbols=symbols,
+                    symbol_split_valid=cell["market"] == "crypto" and len(symbols) == 2,
                     concentration=concentration(nav[start:], panel.dates[start:]),
                     returns=ret[start + engine.lag - 1:].tolist(),
                     null=[value for value, _ in null],
