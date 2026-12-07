@@ -1,0 +1,28 @@
+{
+  "schema": "sp1/synthetic-v1",
+  "market": "us",
+  "dataset": "sp1-us-320-seed-71",
+  "through": "2018-10-26",
+  "slots": {
+    "signal": [
+      {"implementation": "ba2_us_trend_regime", "params": {}},
+      {"implementation": "ba2_us_vol_scaling", "params": {}},
+      {"implementation": "ba4_us_etf_dual_momentum", "params": {}}
+    ],
+    "universe": ["point_in_time_mask"],
+    "entry": ["legacy_target"],
+    "exit": ["disabled"],
+    "sizing": ["passthrough"],
+    "risk": ["unit_gross_cap"],
+    "cost": ["standard"],
+    "execution": [
+      {"lag": 1, "cost_multiplier": 1},
+      {"lag": 1, "cost_multiplier": 2},
+      {"lag": 2, "cost_multiplier": 1}
+    ],
+    "validation": ["legacy_parity"],
+    "correction": ["bonferroni"],
+    "reporting": ["exclusive_json"],
+    "infrastructure": ["local_serial"]
+  }
+}
