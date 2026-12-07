@@ -88,4 +88,3 @@ class Checkpoints:
             atomic_json(checkpoint, phase)
         self.artifacts.update(phase["artifacts"])
         return phase["result"]
-
