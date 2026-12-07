@@ -518,3 +518,4 @@
 2026-12-07T22:41:20+09:00 | Codex FX10 | [확인] 한 것 — SA10 MAJOR 6·MINOR 3 수정, 합성 pytest 145·하위검사 156·unittest 79 통과, 돌연변이 23/23 검출, BA1–BA4 스모크 877셀·단일/4샤드 101/101 바이트 일치, FIXLOG와 REPORT 경로지정 커밋 43eaac5 / 못 한 것 — 실자료·홀드아웃·봉인 열람 0바이트, 지출 0원, 실연구 분모 +0 / 위험 — 658셀 보정 귀무 0/658은 1000이동 해상도 한계, BA1과 BA2의 상폐 청산 비용 인식일 차이는 남음
 2026-12-07T22:41:22+09:00 | RM1b | RM1B done: US 60/40, US ETF EW, coin alt EW NAV paths + regime re-score; KR TR still DATA_INSUFFICIENT (see REPORT_RM1B_20261207.md)
 2026-12-07T22:42:23+09:00 | K2 | K2 done: atomic indicators+atoms+composites+tree executor (to_weights adapter) committed; 21 synthetic tests OK incl. sign/lookahead/warmup mutants; not run vs K1 or real data (REPORT_K2_20261207.md)
+2026-12-07T22:45:01+09:00 | Claude S1 | S1 탐색·분석 계층 커밋 9a37378: s1_search/ablation/interaction/sensitivity/recompose + 테스트 32/32, 결함 주입 13/13 탐지. 합성 자료만, 실성과·G 0건. 보고서 scratchpad/strategy_bt/harness/REPORT_S1_20261207.md
