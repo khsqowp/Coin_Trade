@@ -37,17 +37,20 @@ def null_p(row):
         return 1.0
     n = null.get("n_shifts")
     unique = null.get("n_unique_sampled_shifts")
-    if (type(n) is not int or n < 1000 or null.get("null_skipped") is True
+    if (type(n) is not int or n < 1000 or null.get("null_skipped") is not False
             or null.get("null_resolution_warning") is not False
             or type(unique) is not int or unique != n):
         return 1.0
     ps = [null.get(key) for key in ("emp_p_net", "emp_p_sharpe")]
-    floor = null.get("min_achievable_p", 1 / (n + 1))
-    if (not number(floor) or floor > 0.05
-            or not all(number(p) and max(floor, 1 / (n + 1)) - 1e-12 <= p <= 1 for p in ps)):
+    floor = null.get("min_achievable_p")
+    if not number(floor) or not math.isclose(floor, 1 / (n + 1), rel_tol=0, abs_tol=1e-12):
         return 1.0
+    for p, key in zip(ps, ("net_exceed", "sharpe_exceed"), strict=True):
+        k = null.get(key)
+        if (type(k) is not int or not 0 <= k <= n or not number(p) or not 0 < p <= 1
+                or not math.isclose(p, (k + 1) / (n + 1), rel_tol=0, abs_tol=1e-12)):
+            return 1.0
     return max(ps)
-
 
 def earlier_period_pass(earlier, row):
     if earlier is None:

@@ -55,7 +55,7 @@ def row(slot, mode, cost=1, lag=1, plugin="example", evidence=True):
                 oos_checks=checks if evidence else None,
                 null_stats=dict(n_shifts=1000, n_unique_sampled_shifts=1000,
                                 null_resolution_warning=False, null_skipped=False,
-                                min_achievable_p=1/1001, emp_p_net=1/1001,
+                                min_achievable_p=1/1001, net_exceed=0, sharpe_exceed=0, emp_p_net=1/1001,
                                 emp_p_sharpe=1/1001) if evidence else None,
                 return_calendar_id="synthetic/common" if evidence else None,
                 daily_returns=tape if evidence else None)
@@ -241,6 +241,7 @@ class BA6Tests(unittest.TestCase):
         entry["null_stats"]["n_shifts"] = 999
         entry["null_stats"]["n_unique_sampled_shifts"] = 999
         entry["null_stats"]["emp_p_net"] = entry["null_stats"]["emp_p_sharpe"] = 0.001
+        entry["null_stats"]["min_achievable_p"] = 0.001
         mutant = mutate(gates.null_p, "n < 1000", "n < 999")
         self.assertEqual(gates.null_p(entry), 1)
         self.assertLess(mutant(entry), .05)

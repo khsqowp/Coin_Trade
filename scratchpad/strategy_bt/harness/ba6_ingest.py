@@ -65,20 +65,38 @@ def verify_identity(row):
 
 
 class Batch:
-    """A verified manifest is the provenance boundary, even for undated legacy rows."""
+    """Validate trusted TRAIN provenance before reading checkpoint bodies."""
 
-    def __init__(self, manifest):
+    def __init__(self, manifest, *, _generated=None):
         require_trading_data_dir(os.environ.get("TRADING_DATA_DIR"))
         self.path = require_within_trading_data(Path(manifest))
-        self.manifest = json.loads(self.path.read_text())
+        self.manifest = json.loads(self.path.read_text()) if _generated is None else dict(_generated)
         spec = self.manifest
         self.market = spec["market"]
         self.start, self.end = iso(spec["train_start"]), iso(spec["train_end"])
         if (spec["interface_version"] != VERSION or spec["scope"] != "TRAIN"
                 or self.market not in CUTOFFS or not self.start < self.end <= CUTOFFS[self.market]):
             raise ValueError("manifest outside approved TRAIN scope")
-        self.key = spec.get("id_column", "cell_id")
         self.ba1_grid = spec.get("ba1_grid")
+        if self.ba1_grid is not None:
+            from ba5_authority import verify_train_source
+
+            source = verify_train_source(spec.get("train_source"), self.ba1_grid)
+            if iso(source["min_close"]) != self.start or not self.start < iso(source["max_close"]) <= self.end:
+                raise ValueError("BA5 TRAIN source differs from manifest range")
+            self.source_end = iso(source["max_close"])
+        elif _generated is None:
+            from ba5_authority import signed
+            from ba5_common import digest as sha256, encode as canonical
+
+            claims = signed(spec.get("train_source"), "ba6-train-results/v1")
+            unsigned = {key: value for key, value in spec.items() if key != "train_source"}
+            if claims.get("manifest_sha256") != sha256(canonical(unsigned)) or claims.get("point_in_time") is not True:
+                raise ValueError("BA6 result provenance does not bind manifest")
+        elif spec.get("synthetic") is not True:
+            raise ValueError("in-process generated batch must be synthetic")
+        self.require_dates = True
+        self.key = spec.get("id_column", "cell_id")
         self.prior = spec.get("prior_trials", 0)
         if self.key not in ("cell_id", "row_id") or type(self.prior) is not int or self.prior < 0:
             raise ValueError("invalid identity column or prior count")
@@ -134,19 +152,42 @@ class Batch:
             if (record["status"] == "ok") != isinstance(evidence, dict):
                 raise ValueError("BA1 checkpoint status disagrees with evidence")
             metrics = evidence or {}
-            flags = metrics.get("concentration") or []
-            buffer.append(dict(cell["contract"], family_id=cell["family"],
-                               status=record["status"].upper(), counts_in_denominator=True,
-                               metrics=dict(net_return=metrics.get("net"), sharpe=metrics.get("sharpe"),
-                                            mdd=metrics.get("mdd"), max_year_log_share=max(flags, default=None),
-                                            forced_delist_exits=metrics.get("forced_delist_exits")),
-                               benchmarks=dict(static_ew_net=metrics.get("benchmark"),
-                                               static_60_40_net=metrics.get("benchmark_60_40"))))
+            result = self._normalize_ba1(cell, record["status"], metrics)
+            buffer.append(result)
             if len(buffer) == 8192:
                 yield from pa.Table.from_pylist(buffer).to_batches()
                 buffer.clear()
         if buffer:
             yield from pa.Table.from_pylist(buffer).to_batches()
+
+    def _normalize_ba1(self, cell, status, metrics):
+        flags = metrics.get("concentration") or []
+        extra = metrics.get("ba6")
+        if extra is not None and extra.get("version") != "ba5-ba6/v1":
+            raise ValueError("unknown BA5 checkpoint evidence version")
+        if self.manifest.get("train_source") and status == "ok":
+            if extra is None or iso(extra["start"]) != self.start or iso(extra["end"]) != self.source_end:
+                raise ValueError("BA5 checkpoint lacks signed TRAIN date envelope")
+        extra = extra or {}
+        n = self.ba1_grid.get("null_draws", 1000)
+        net, sharpe = (metrics.get(key) for key in ("null_net_exceed", "null_sharpe_exceed"))
+        return dict(cell["contract"], family_id=cell["family"], status=status.upper(),
+                    counts_in_denominator=True, start=extra.get("start", self.start),
+                    end=extra.get("end", getattr(self, "source_end", self.end)),
+                    metrics=dict(net_return=metrics.get("net"), sharpe=metrics.get("sharpe"),
+                                 mdd=metrics.get("mdd"), max_year_log_share=max(flags, default=None),
+                                 forced_delist_exits=metrics.get("forced_delist_exits")),
+                    benchmarks=extra.get("benchmarks") or dict(static_ew_net=metrics.get("benchmark"),
+                                              static_60_40_net=metrics.get("benchmark_60_40")),
+                    oos_checks=extra.get("oos_checks"), earlier_period=extra.get("earlier_period"),
+                    return_calendar_id=extra.get("return_calendar_id"),
+                    daily_returns=extra.get("daily_returns"),
+                    null_stats=dict(n_shifts=n, n_unique_sampled_shifts=metrics.get("null_unique_shifts"),
+                                    null_resolution_warning=metrics.get("null_resolution_warning"),
+                                    null_skipped=False if extra and type(net) is int and type(sharpe) is int else None,
+                                    min_achievable_p=metrics.get("null_min_p"), net_exceed=net, sharpe_exceed=sharpe,
+                                    emp_p_net=(net + 1) / (n + 1) if type(net) is int else None,
+                                    emp_p_sharpe=(sharpe + 1) / (n + 1) if type(sharpe) is int else None))
 
     def _batches(self):
         for path, checksum, rows in self.parts:
@@ -164,6 +205,8 @@ class Batch:
                 names = shard.schema_arrow.names
                 if len(names) != len(set(names)) or not required <= set(names):
                     raise ValueError(f"missing BA columns: {path.name}")
+                if self.require_dates and not {"start", "end"} <= set(names):
+                    raise ValueError("trusted BA6 rows require explicit TRAIN dates")
                 yield from shard.iter_batches(batch_size=8192, use_threads=False)
 
     def rows(self):

@@ -10,6 +10,8 @@ import time
 
 from ba5_common import (HERE, MAX_PART, Store, atomic, aws_clients, data, digest,
                         footer, train_cutoff, validate_run_id, verify_panel_dates)
+from ba5_authority import Authority, verify_train_source
+from ba5_common import REPO
 from ba1_batch import chunks, read_chunk
 from ba1_panel import batch_identity
 
@@ -20,11 +22,13 @@ def install_inputs(store, plan, work):
         raise ValueError("config differs from approved plan")
     config = json.loads(config_blob)
     cutoff = train_cutoff(config)
+    verify_train_source(plan.get("train_source"), config, plan["inputs"]["input/panel.parquet"])
     panel = store.get("input/panel.parquet")
     if digest(panel) != config["panel"]["sha256"]:
         raise ValueError("panel differs from approved config")
     footer(BytesIO(panel), cutoff, require_all=True)
-    verify_panel_dates(panel, cutoff, require_all=True)
+    metadata = verify_panel_dates(panel, cutoff, require_all=True)
+    verify_train_source(plan["train_source"], config, metadata)
     path = data(config["panel"]["path"])
     path.parent.mkdir(parents=True, exist_ok=True)
     atomic(path, panel)
@@ -94,21 +98,29 @@ def work_shards(store, output, expected, plan, config_path, deadline):
 
 
 def main(argv):
-    region, bucket, owner, run, raw_deadline, checksum = argv
+    if len(argv) != 7:
+        raise ValueError("missing signed BA5 worker envelope")
+    region, bucket, owner, run, raw_deadline, checksum, token = argv
     run = validate_run_id(run)
     deadline = int(raw_deadline)
-    if time.time() >= deadline:
-        raise TimeoutError("expired worker")
+    authority = Authority(json.loads(token), phase="worker",
+                          envelope=(region, bucket, owner, run, deadline, checksum))
     work = data(f"cache/ba5_worker/{run}")
     if shutil.disk_usage(work).free < 40 * 1024**3:
         raise RuntimeError("requires at least 40 GiB free")
-    s3, = aws_clients(region, "s3")
+    s3, = aws_clients(region, "s3", authority=authority)
     store = Store(s3, dict(bucket=bucket, account=owner, run_id=run))
     job = json.loads(store.get("input/job.json", 1024**2))
     plan = job["plan"]
     if (job["deadline"] != deadline or plan["run_id"] != run
             or plan["inputs"]["input/code.tar"]["sha256"] != checksum):
         raise ValueError("worker job differs from launch envelope")
+    authority.match_plan(plan)
+    from research_paths import require_within_repository
+    for name, sha in plan["sources"].items():
+        source = require_within_repository(REPO / name)
+        if digest(source.read_bytes()) != sha:
+            raise ValueError("AMI code differs from approved plan")
     config, config_path = install_inputs(store, plan, work)
     # BA1's chunk writer uses a fixed ba1_ output namespace inside this BA5 run.
     output = data(work / "ba1_checkpoints")

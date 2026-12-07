@@ -179,13 +179,41 @@ def panel_snapshot(config, *, require_all=False):
     return blob, row_meta
 
 
-def aws_clients(region, *services):
+def verify_train_source(token, config, metadata=None):
+    from ba5_authority import verify_train_source as verify
+    return verify(token, config, metadata)
+
+
+def aws_clients(region, *services, authority=None):
+    from ba5_authority import Authority
+
+    if type(authority) is not Authority or region != authority.claims["region"]:
+        raise ValueError("AWS client requires validated BA5 approval")
+    if authority.phase == "worker" and services != ("s3",):
+        raise PermissionError("BA5 worker is restricted to S3")
+    data(".")
+    authority.revalidate()
     import boto3
     from botocore.config import Config
 
-    session = boto3.session.Session(region_name=region)
-    options = Config(connect_timeout=5, read_timeout=15, retries={"total_max_attempts": 2})
-    return tuple(session.client(service, config=options) for service in services)
+    credentials = {}
+    if authority.phase != "worker":
+        credentials = {name: os.environ.get(var) for name, var in (
+            ("aws_access_key_id", "AWS_ACCESS_KEY_ID"),
+            ("aws_secret_access_key", "AWS_SECRET_ACCESS_KEY"),
+            ("aws_session_token", "AWS_SESSION_TOKEN"))}
+        if not all(credentials.values()):
+            raise ValueError("BA5 controller requires explicit short-lived AWS session credentials")
+    session = boto3.session.Session(region_name=region, **credentials)
+    options = Config(connect_timeout=5, read_timeout=15, retries={"total_max_attempts": 1})
+    clients = []
+    for service in services:
+        authority.check()
+        client = session.client(service, config=options)
+        client.meta.events.register("before-parameter-build.*.*", authority.before_parameters)
+        client.meta.events.register("before-send.*.*", authority.before_send)
+        clients.append(client)
+    return tuple(clients)
 
 
 class Store:

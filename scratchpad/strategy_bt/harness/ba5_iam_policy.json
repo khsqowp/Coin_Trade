@@ -3,6 +3,12 @@
     "Version": "2012-10-17",
     "Statement": [
       {
+        "Sid": "InspectIndependentExpiry",
+        "Effect": "Allow",
+        "Action": "scheduler:GetSchedule",
+        "Resource": "arn:aws:scheduler:REGION:ACCOUNT:schedule/WATCHDOG_GROUP/WATCHDOG_NAME"
+      },
+      {
         "Sid": "RegionalDiscovery",
         "Effect": "Allow",
         "Action": ["ec2:DescribeImages", "ec2:DescribeInstances", "ec2:DescribeSpotInstanceRequests", "ec2:DescribeVolumes", "ec2:DescribeNetworkInterfaces"],
@@ -95,7 +101,7 @@
       },
       {
         "Effect": "Allow",
-        "Action": ["s3:GetBucketLocation", "s3:GetBucketVersioning"],
+        "Action": ["s3:GetBucketLocation", "s3:GetBucketVersioning", "s3:GetLifecycleConfiguration"],
         "Resource": "arn:aws:s3:::BUCKET"
       },
       {

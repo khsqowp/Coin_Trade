@@ -2,6 +2,8 @@
 import re
 import time
 
+from botocore.exceptions import ClientError
+
 from ba5_common import PART, validate_run_id
 
 INSTANCE_ID = re.compile(r"i-[0-9a-f]{8,17}")
@@ -22,8 +24,10 @@ def _has_exact_tags(item, run_id):
     tags = item.get("TagSet") if "TagSet" in item else item.get("Tags")
     if not isinstance(tags, list) or not tags:
         return False
-    mapping = {t["Key"]: t["Value"] for t in tags if isinstance(t, dict) and "Key" in t and "Value" in t}
-    return mapping.get("Project") == "CoinTradeBA5" and mapping.get("BA5Run") == run_id
+    for key, expected in (("Project", "CoinTradeBA5"), ("BA5Run", run_id)):
+        if [tag.get("Value") for tag in tags if isinstance(tag, dict) and tag.get("Key") == key] != [expected]:
+            return False
+    return True
 
 
 def _validate_id(value, pattern, label):
@@ -52,10 +56,28 @@ def tagged(ec2, run_id):
     ]
 
 
-def terminate(ec2, run_id, known=(), *, sleep=time.sleep):
+def terminate(ec2, run_id, known=(), *, sleep=time.sleep, cleanup_deadline=None):
     run_id = validate_run_id(run_id)
     known = {_validate_id(iid, INSTANCE_ID, "instance") for iid in known}
     for attempt in range(16):
+        if cleanup_deadline is not None and time.time() >= cleanup_deadline:
+            break
+        known_active = []
+        if known:
+            try:
+                response = ec2.describe_instances(InstanceIds=sorted(known))
+            except ClientError as exc:
+                if exc.response["Error"]["Code"] != "InvalidInstanceID.NotFound":
+                    raise
+                response = {}
+            for group in response.get("Reservations", ()):
+                for item in group["Instances"]:
+                    if item["InstanceId"] not in known or not _has_exact_tags(item, run_id):
+                        continue
+                    if item["State"]["Name"] == "terminated":
+                        known.remove(item["InstanceId"])
+                    else:
+                        known_active.append(item)
         raw_requests = resources(ec2, "describe_spot_instance_requests", "SpotInstanceRequests",
                                  run_id, {"Name": "state", "Values": ["open", "active"]})
         requests = [
@@ -65,16 +87,17 @@ def terminate(ec2, run_id, known=(), *, sleep=time.sleep):
         if requests:
             ec2.cancel_spot_instance_requests(
                 SpotInstanceRequestIds=[r["SpotInstanceRequestId"] for r in requests])
-        active = tagged(ec2, run_id)
-        ids = known | {item["InstanceId"] for item in active
-                       if item["State"]["Name"] != "shutting-down"}
+        active = tagged(ec2, run_id) + known_active
+        visible = {item["InstanceId"] for item in active}
+        ids = {item["InstanceId"] for item in active if item["State"]["Name"] != "shutting-down"}
         if ids:
             ec2.terminate_instances(InstanceIds=sorted(ids))
-        known.clear()
-        if not ids and not active and not requests and attempt >= 2:
+        known.difference_update(visible)
+        if not known and not active and not requests and attempt >= 2:
             if drop_orphans(ec2, run_id):
                 return
-        sleep(5)
+        delay = 5 if cleanup_deadline is None else max(0, min(5, cleanup_deadline - time.time()))
+        sleep(delay)
     raise RuntimeError("termination unconfirmed; use the scoped recovery command")
 
 

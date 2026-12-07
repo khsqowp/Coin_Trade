@@ -1,6 +1,6 @@
 """Offline plan by default. Explicit plan-bound approval enables S3 and EC2."""
 import argparse
-from datetime import date
+from datetime import date, datetime, timezone
 import fcntl
 from io import BytesIO
 import json
@@ -15,9 +15,11 @@ import time
 
 from ba5_common import (REPO, SCOPE, SEALED_DATE, Store, atomic, aws_clients, data, digest,
                         encode, panel_snapshot, train_cutoff)
+from ba5_authority import Authority, WATCHDOG_FIELDS
+from ba5_common import verify_train_source
 from ba5_cost import TYPES, estimate, limits, number
 from ba5_collect import collect
-from ba5_teardown import purge, tagged, terminate
+from ba5_teardown import purge, resources, tagged, terminate
 
 BASE = "scratchpad/strategy_bt/"
 CODE = tuple(BASE + name for name in (
@@ -28,7 +30,7 @@ CODE = tuple(BASE + name for name in (
         "ba2_registry", "ba2_loaders", "ba2_adapters", "ba2_eval", "ba2_plugins_coin",
         "ba2_plugins_us", "ba4_registry", "ba4_signals", "hx_coin", "hx_us", "h5_coin_core",
         "h10_delisted_panel", "CR2_panel", "c1_universe", "plugins_coin", "plugins_coin_r3",
-        "plugins_us", "ba5_common", "ba5_worker")),
+        "plugins_us", "ba5_common", "ba5_authority", "ba5_cost", "ba5_evidence", "ba5_worker")),
     "harness/ba5_run_shards.sh", "harness/ba5_bootstrap.sh",
 ))
 PATTERNS = {
@@ -135,7 +137,7 @@ def _validate_execution_contract(config, limit):
                     raise ValueError("each crypto delisting must name Binance delisted provenance")
 
 
-def prepare(spec):
+def prepare(spec, source=None):
     from ba1_batch import grid_size
     from ba1_panel import batch_identity
 
@@ -160,6 +162,8 @@ def prepare(spec):
         raise ValueError("set checkpoint_groups to 1..128 for interruption recovery")
     _validate_execution_contract(config, limit)
     cells = grid_size(config)
+    if source is not None:
+        verify_train_source(source, config)
     panel, metadata = panel_snapshot(config, require_all=True)
     code, boot, sources = code_bundle()
     batch = batch_identity(config)
@@ -174,32 +178,35 @@ def prepare(spec):
                 planned_cells=cells, cells_counted_in_denominator=0,
                 input_bytes=sum(len(blob) for blob in payloads.values()),
                 batch=batch, sources=sources, cost_table=estimate(cells, spec["shards"]))
+    if source is not None:
+        verify_train_source(source, config, metadata)
+        plan["train_source"] = source
     return plan, config, payloads, boot
 
 
-def approved(path, plan):
+def approved(path, plan, *, cleanup=False):
     if path is None:
         raise ValueError("--execute requires an approval file")
-    token = data(path)
-    with os.fdopen(os.open(token, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
-        st = os.fstat(handle.fileno())
-        if not stat.S_ISREG(st.st_mode):
-            raise ValueError("approval file must be a regular file")
-        if st.st_mode & 0o077 or st.st_uid != os.geteuid() or st.st_size > 4096:
-            raise ValueError("approval file must be private (0600)")
-        obj = json.load(handle)
-    if obj["plan_sha256"] != digest(encode(plan)) or type(obj["expires_at"]) is not int:
-        raise ValueError("approval does not match this plan")
-    if not time.time() < obj["expires_at"]:
-        raise ValueError("approval expired")
-    return obj["expires_at"]
+    path = data(path)
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
+        metadata = os.fstat(handle.fileno())
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid() or metadata.st_mode & 0o077:
+            raise ValueError("approval file must be a regular private file")
+        raw = handle.read(8193)
+    if len(raw) > 8192:
+        raise ValueError("approval file exceeds 8 KiB")
+    token = json.loads(raw)
+    Authority(token, plan, phase="cleanup" if cleanup else "work")
+    return token
 
 
-def request(plan, boot, deadline, attempt):
+def request(plan, boot, deadline, attempt, token=None):
     argv = [plan[k] for k in ("region", "bucket", "account", "run_id")]
     argv += [str(deadline), plan["inputs"]["input/code.tar"]["sha256"]]
     shebang, body = boot.decode().split("\n", 1)
-    user_data = shebang + "\nset -- " + shlex.join(argv) + "\n" + body
+    worker_approval = shlex.quote(encode(token).decode()) if token is not None else "''"
+    user_data = (shebang + "\nBA5_WORKER_APPROVAL=" + worker_approval
+                 + "\nset -- " + shlex.join(argv) + "\n" + body)
     if len(user_data.encode()) > 16384:
         raise ValueError("bootstrap exceeds EC2 user-data limit")
     tags = [{"Key": "Project", "Value": "CoinTradeBA5"},
@@ -222,6 +229,24 @@ def request(plan, boot, deadline, attempt):
                                    for kind in ("instance", "volume", "network-interface", "spot-instances-request")])
 
 
+def check_watchdog(scheduler, authority):
+    c = authority.claims
+    watchdog = c["watchdog"]
+    schedule = scheduler.get_schedule(GroupName=watchdog["group"], Name=watchdog["name"])
+    target = schedule["Target"]
+    expression = schedule["ScheduleExpression"]
+    match = re.fullmatch(r"at\(([^)]+)\)", expression)
+    scheduled = (datetime.strptime(match[1], "%Y-%m-%dT%H:%M:%S")
+                 .replace(tzinfo=timezone.utc).timestamp() if match else -1)
+    cutoff = c["deadline"]
+    expected = {key: c[key] for key in WATCHDOG_FIELDS}
+    if (schedule["State"] != "ENABLED" or schedule["FlexibleTimeWindow"]["Mode"] != "OFF"
+            or schedule.get("ScheduleExpressionTimezone", "UTC") != "UTC"
+            or not cutoff - 119 <= scheduled <= cutoff - 60
+            or target["Arn"] != watchdog["target"] or json.loads(target["Input"]) != expected):
+        raise ValueError("independent BA5 watchdog does not match signed run and deadline")
+
+
 def check_infrastructure(ec2, s3, plan):
     own = dict(Bucket=plan["bucket"], ExpectedBucketOwner=plan["account"])
     if s3.get_bucket_versioning(**own).get("Status"):
@@ -229,6 +254,12 @@ def check_infrastructure(ec2, s3, plan):
     location = s3.get_bucket_location(**own).get("LocationConstraint") or "us-east-1"
     if location != plan["region"]:
         raise ValueError("S3 and EC2 must share the approved region")
+    rules = s3.get_bucket_lifecycle_configuration(**own)["Rules"]
+    expiring = {rule.get("Filter", {}).get("Prefix") for rule in rules
+                if rule.get("Status") == "Enabled" and rule.get("Expiration") == {"Days": 1}}
+    prefix = f'ba5/{plan["run_id"]}/'
+    if not {prefix + "input/", prefix + "results/"} <= expiring:
+        raise ValueError("BA5 requires external lifecycle expiry for abandoned run objects")
     images = ec2.describe_images(ImageIds=[plan["ami"]], Owners=[plan["account"]])["Images"]
     if len(images) != 1:
         raise ValueError("AMI must be owned by the approved account")
@@ -240,22 +271,32 @@ def check_infrastructure(ec2, s3, plan):
         raise ValueError("requires an x86_64 EBS AMI with exactly one root mapping")
 
 
-def supervise(ec2, store, plan, boot, deadline, known, *, clock=time.time, sleep=time.sleep):
+def supervise(ec2, store, plan, boot, deadline, known, *, token=None,
+              clock=time.time, sleep=time.sleep):
     for attempt in range(plan["attempts"]):
         if deadline - clock() < 120:
-            break
-        if attempt and "results/done.json" in set(store.keys("results/done.json")):
             return
-        if attempt and tagged(ec2, plan["run_id"]):
-            raise RuntimeError("previous instance still active")
+        if attempt:
+            if "results/done.json" in set(store.keys("results/done.json")):
+                return
+            if tagged(ec2, plan["run_id"]):
+                raise RuntimeError("previous instance still active")
+            if deadline - clock() < 120:
+                return
+            if resources(ec2, "describe_spot_instance_requests", "SpotInstanceRequests",
+                         plan["run_id"], {"Name": "state", "Values": ["open", "active"]}):
+                raise RuntimeError("previous Spot request still pending or active")
+        params = request(plan, boot, deadline, attempt, token)
+        if deadline - clock() < 120:
+            return
         try:
-            response = ec2.run_instances(**request(plan, boot, deadline, attempt))
+            response = ec2.run_instances(**params)
         except ec2.exceptions.ClientError as exc:
             if exc.response["Error"]["Code"] not in {
                 "InsufficientInstanceCapacity", "SpotMaxPriceTooLow", "InsufficientCapacity"
             }:
                 raise
-            sleep(15)
+            sleep(min(15, max(0, deadline - clock())))
             continue
         instance_id = response["Instances"][0]["InstanceId"]
         known.add(instance_id)
@@ -263,30 +304,47 @@ def supervise(ec2, store, plan, boot, deadline, known, *, clock=time.time, sleep
             if "results/done.json" in set(store.keys("results/done.json")):
                 return
             instance = ec2.describe_instances(InstanceIds=[instance_id])["Reservations"][0]["Instances"][0]
-            if instance["State"]["Name"] in ("stopped", "terminated"):
+            if instance["State"]["Name"] == "terminated":
                 known.discard(instance_id)
-                break
+                return
+            if instance["State"]["Name"] == "stopped":
+                return
             sleep(min(15, max(0, deadline - clock())))
+        return
 
 
-def execute(plan, config, payloads, boot, expires, *, cleanup=False):
-    ec2, s3, sts = aws_clients(plan["region"], "ec2", "s3", "sts")
+def recover(ec2, store, plan, config, output, known=(), *, cleanup_deadline):
+    terminate(ec2, plan["run_id"], known, cleanup_deadline=cleanup_deadline)
+    if json.loads(store.get("claim.json"))["plan_sha256"] != digest(encode(plan)):
+        raise ValueError("stored run claim differs from approved plan")
+    report = collect(store, config, output, plan["batch"], plan["shards"],
+                     source=plan["train_source"])
+    purge(store)
+    return report
+
+
+def execute(plan, config, payloads, boot, token, *, cleanup=False):
+    authority = Authority(token, plan, phase="cleanup" if cleanup else "work")
+    verify_train_source(plan.get("train_source"), config, plan["inputs"]["input/panel.parquet"])
+    if (digest(encode(config)) != plan["inputs"]["input/config.json"]["sha256"]
+            or not cleanup and (set(payloads) != set(plan["inputs"]) or any(
+                digest(blob) != plan["inputs"][key]["sha256"] for key, blob in payloads.items())
+                or digest(boot) != plan["sources"][BASE + "harness/ba5_bootstrap.sh"])):
+        raise ValueError("BA5 execution inputs differ from approved plan")
+    deadline = authority.claims["deadline"]
+    if not cleanup and deadline - time.time() < 180:
+        raise ValueError("approval expires too soon")
+    ec2, s3, sts = aws_clients(plan["region"], "ec2", "s3", "sts", authority=authority)
     if sts.get_caller_identity()["Account"] != plan["account"]:
         raise ValueError("AWS account differs from approved plan")
     store = Store(s3, plan)
     output = data(f'cache/ba5_runs/{plan["run_id"]}')
     if cleanup:
-        if json.loads(store.get("claim.json"))["plan_sha256"] != digest(encode(plan)):
-            raise ValueError("stored run claim differs from approved plan")
-        terminate(ec2, plan["run_id"])
-        report = collect(store, config, output, plan["batch"], plan["shards"])
-        purge(store)
-        return report
+        return recover(ec2, store, plan, config, output, cleanup_deadline=authority.claims["cleanup_until"])
 
+    scheduler, = aws_clients(plan["region"], "scheduler", authority=authority)
+    check_watchdog(scheduler, authority)
     check_infrastructure(ec2, s3, plan)
-    deadline = min(int(time.time()) + plan["approved_runtime_seconds"], expires)
-    if deadline - time.time() < 180:
-        raise ValueError("approval expires too soon")
     if next(store.keys(), None) is not None:
         raise ValueError("run prefix already contains objects")
     store.put("claim.json", encode(dict(plan_sha256=digest(encode(plan)), deadline=deadline)),
@@ -296,12 +354,27 @@ def execute(plan, config, payloads, boot, expires, *, cleanup=False):
         for key, blob in payloads.items():
             store.put(key, blob, exclusive=True)
         store.put("input/job.json", encode(dict(plan=plan, deadline=deadline)), exclusive=True)
-        supervise(ec2, store, plan, boot, deadline, known)
+        supervise(ec2, store, plan, boot, deadline, known, token=token)
     finally:
-        terminate(ec2, plan["run_id"], known)
-        report = collect(store, config, output, plan["batch"], plan["shards"])
-        purge(store)
+        cleanup_auth = Authority(token, plan, phase="cleanup")
+        ec2, s3 = aws_clients(plan["region"], "ec2", "s3", authority=cleanup_auth)
+        report = recover(ec2, Store(s3, plan), plan, config, output, known,
+                         cleanup_deadline=cleanup_auth.claims["cleanup_until"])
     return report
+
+
+def locked_execute(plan, config, payloads, boot, token, *, cleanup):
+    def interrupted(_signum, _frame):
+        raise SystemExit("termination requested")
+
+    signal.signal(signal.SIGTERM, interrupted)
+    locks = data("cache/ba5_locks")
+    locks.mkdir(parents=True, exist_ok=True)
+    with data(locks / (plan["run_id"] + ".lock")).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        result = execute(plan, config, payloads, boot, token, cleanup=cleanup)
+    if not result["complete"]:
+        raise SystemExit("partial result saved; missing cells counted")
 
 
 def main(argv=None):
@@ -309,32 +382,44 @@ def main(argv=None):
     parser.add_argument("spec", help="BA5 JSON spec inside trading_data")
     parser.add_argument("--execute", action="store_true")
     parser.add_argument("--approval-file")
+    parser.add_argument("--train-source")
     parser.add_argument("--plan-out")
     parser.add_argument("--cleanup", action="store_true")
+    parser.add_argument("--recovery-plan", help="saved --plan-out receipt for cleanup without reading panel")
     args = parser.parse_args(argv)
     if (args.cleanup or args.approval_file) and not args.execute:
         parser.error("--cleanup and --approval-file require --execute")
     if args.execute and not args.approval_file:
         parser.error("--execute requires --approval-file")
-    plan, config, payloads, boot = prepare(json.loads(data(args.spec).read_bytes()))
+    if args.recovery_plan:
+        if not args.cleanup:
+            parser.error("--recovery-plan requires --cleanup")
+        plan = json.loads(data(args.recovery_plan).read_bytes())["plan"]
+        token = approved(args.approval_file, plan, cleanup=True)
+        spec = json.loads(data(args.spec).read_bytes())
+        if any(plan.get(key) != value for key, value in spec.items()) or "config" not in spec:
+            raise ValueError("recovery spec differs from signed plan")
+        config = json.loads(data(plan["config"]).read_bytes())
+        locked_execute(plan, config, {}, b"", token, cleanup=True)
+        return
+    if args.execute and not args.train_source:
+        parser.error("--execute requires a signed --train-source inventory")
+    source = None
+    if args.train_source:
+        with data(args.train_source).open("rb") as handle:
+            raw_source = handle.read(1024**2 + 1)
+        if len(raw_source) > 1024**2:
+            raise ValueError("TRAIN source inventory exceeds 1 MiB")
+        source = json.loads(raw_source)
+    plan, config, payloads, boot = prepare(json.loads(data(args.spec).read_bytes()), source)
     report = dict(plan=plan, plan_sha256=digest(encode(plan)),
                   mode="dry-run" if not args.execute else "execute")
     if args.plan_out:
         atomic(data(args.plan_out), encode(report))
     print(json.dumps(report, indent=2), flush=True)
     if args.execute:
-        expiry = approved(args.approval_file, plan)
-
-        def interrupted(_signum, _frame):
-            raise SystemExit("termination requested")
-        signal.signal(signal.SIGTERM, interrupted)
-        locks = data("cache/ba5_locks")
-        locks.mkdir(parents=True, exist_ok=True)
-        with data(locks / (plan["run_id"] + ".lock")).open("a") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            result = execute(plan, config, payloads, boot, expiry, cleanup=args.cleanup)
-        if not result["complete"]:
-            raise SystemExit("partial result saved; missing cells counted")
+        token = approved(args.approval_file, plan, cleanup=args.cleanup)
+        locked_execute(plan, config, payloads, boot, token, cleanup=args.cleanup)
 
 
 if __name__ == "__main__":

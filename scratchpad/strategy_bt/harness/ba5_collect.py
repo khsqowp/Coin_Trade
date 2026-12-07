@@ -1,6 +1,7 @@
 """Collect complete BA1 chunks and count planned, failed and missing cells."""
 import json
 
+from ba5_authority import verify_train_source
 from ba5_common import MAX_PART, SCOPE, atomic, data, digest, encode
 from ba1_batch import aggregate, chunks, read_chunk
 
@@ -51,7 +52,25 @@ def write_catalog(config, output, batch):
     return out.name
 
 
-def collect(store, config, output, batch, shards):
+def write_ba6_manifest(config, output, batch, inventory, source):
+    claims = verify_train_source(source, config)
+    ids, parts = [], []
+    for number, expected in chunks(config):
+        name = f"ba1_part_{number:08d}.parquet"
+        ids.extend(cell_id for cell_id, _ in expected)
+        parts.append(dict(file=name, rows=len(expected), sha256=inventory[name]["sha256"]))
+    manifest = dict(interface_version="ba_interface/v1", scope="TRAIN",
+                    market={"crypto": "coin", "us": "us_etf"}[config["market"]],
+                    train_start=claims["min_close"], train_end=config["train_end"],
+                    ba1_batch=batch, ba1_grid=config, train_source=source,
+                    prior_trials=config.get("prior_trials", 0), axes=config["families"],
+                    expected_ids=ids, shards=parts)
+    name = "ba5_ba6_manifest.json"
+    atomic(output / name, encode(manifest))
+    return name
+
+
+def collect(store, config, output, batch, shards, *, source=None):
     output = data(output)
     output.mkdir(parents=True, exist_ok=True)
     published = set(store.keys("results/"))
@@ -86,5 +105,7 @@ def collect(store, config, output, batch, shards):
     report = aggregate(config, output, shards, batch)
     report.update(interface_version="ba_interface/v1", scope_label=SCOPE, g_eligible=False, checkpoint_manifest=inventory, cell_catalog=write_catalog(config, output, batch),
                   complete=not report["status_counts"].get("missing", 0))
+    if source is not None and report["complete"]:
+        report["ba6_manifest"] = write_ba6_manifest(config, output, batch, inventory, source)
     atomic(output / "ba5_result.json", encode(report))
     return report

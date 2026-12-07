@@ -1,6 +1,8 @@
 """Planning assumptions only; execute uses an approved explicit spot bid ceiling."""
 from decimal import Decimal, InvalidOperation, ROUND_FLOOR
 
+CLEANUP_RESERVE_SECONDS = 900
+
 TYPES = {"c7i.2xlarge": (8, "0.357"), "c7i.4xlarge": (16, "0.714"),
          "c7i.8xlarge": (32, "1.428")}
 
@@ -19,12 +21,12 @@ def limits(spec):
     bid, budget, reserve = map(number, (spec["spot_usd_hour"], spec["budget_usd"],
                                         spec["overhead_reserve_usd"]))
     retries = spec["attempts"]
-    # Reserve a minute per attempt and two minutes for termination/control-plane lag.
+    # Charge a minute per attempt and the entire authorized cleanup window.
     affordable = int(((budget - reserve) * 3600 / bid).to_integral_value(rounding=ROUND_FLOOR))
-    seconds = min(spec["timeout_seconds"], affordable - 60 * retries - 120)
+    seconds = min(spec["timeout_seconds"], affordable - 60 * retries - CLEANUP_RESERVE_SECONDS)
     if seconds < 180:
         raise ValueError("budget cannot cover minimum runtime and reserves")
-    return seconds, str(reserve + bid * Decimal(seconds + 60 * retries + 120) / 3600)
+    return seconds, str(reserve + bid * Decimal(seconds + 60 * retries + CLEANUP_RESERVE_SECONDS) / 3600)
 
 
 def estimate(cells, workers):
@@ -35,5 +37,7 @@ def estimate(cells, workers):
                  for cpu_seconds, boot in ((2, .25), (20, .75))]
         rows.append(dict(instance_type=name, vcpus=cpus, assumed_usd_hour=price,
                          hours=[round(h, 3) for h in hours],
-                         compute_usd=[round(h * float(price), 3) for h in hours]))
+                         compute_usd=[round(h * float(price), 3) for h in hours],
+                         estimate_scope="compute_only", estimated_total_usd=None,
+                         excluded_costs=["EBS", "S3", "network", "watchdog"]))
     return rows

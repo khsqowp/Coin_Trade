@@ -114,7 +114,7 @@ class BA5Tests(unittest.TestCase):
             approval = self.root / "ba5_approval.json"
             approval.write_text('{"plan_sha256":"bad","expires_at":9999999999}')
             approval.chmod(0o600)
-            with redirect_stdout(StringIO()), self.assertRaisesRegex(ValueError, "match"):
+            with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                 launch.main([str(self.spec_file), "--execute", "--approval-file", str(approval)])
             client.assert_not_called()
 
@@ -128,12 +128,8 @@ class BA5Tests(unittest.TestCase):
         approval.write_bytes(common.encode(dict(plan_sha256=common.digest(common.encode(plan)),
                                                expires_at=9999999999)))
         approval.chmod(0o600)
-        self.assertEqual(launch.approved(approval, plan), 9999999999)
-        with self.assertRaisesRegex(ValueError, "match"):
-            launch.approved(approval, dict(plan, bucket="another-bucket"))
-        with patch.object(launch.time, "time", return_value=9999999999):
-            with self.assertRaisesRegex(ValueError, "expired"):
-                launch.approved(approval, plan)
+        with self.assertRaisesRegex(ValueError, "signed"):
+            launch.approved(approval, plan)
         req = launch.request(plan, boot, 9999, 0)
         self.assertEqual(req, launch.request(plan, boot, 9999, 0))
         self.assertNotEqual(req["ClientToken"], launch.request(plan, boot, 9999, 1)["ClientToken"])
@@ -272,7 +268,7 @@ class BA5Tests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "checksum"):
             collect(store, self.config, local, plan["batch"], 2)
 
-    def test_spot_restart_keeps_deadline_and_bid(self):
+    def test_spot_accepted_worker_is_not_restarted(self):
         ec2, store = Mock(), Mock()
         ids = iter(["i-first", "i-second"])
         ec2.run_instances.side_effect = lambda **_: {"Instances": [{"InstanceId": next(ids)}]}
@@ -284,19 +280,18 @@ class BA5Tests(unittest.TestCase):
         with patch.object(launch, "tagged", return_value=[]):
             launch.supervise(ec2, store, plan, boot, 1000, known, clock=lambda: 800, sleep=Mock())
         calls = [call.kwargs for call in ec2.run_instances.call_args_list]
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[0]["UserData"], calls[1]["UserData"])
-        self.assertEqual(calls[1]["InstanceMarketOptions"]["SpotOptions"]["MaxPrice"], "0.30")
-        self.assertEqual(known, {"i-second"})
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["InstanceMarketOptions"]["SpotOptions"]["MaxPrice"], "0.30")
+        self.assertEqual(known, set())
         ec2.reset_mock()
         launch.supervise(ec2, store, plan, boot, 1000, known, clock=lambda: 900, sleep=Mock())
         ec2.run_instances.assert_not_called()
 
     def test_budget_reduces_deadline_and_rejects_infeasible_specs(self):
-        spec = dict(self.spec, budget_usd="0.15")
+        spec = dict(self.spec, budget_usd="0.215")
         seconds, cost = limits(spec)
         self.assertEqual(seconds, 360)
-        self.assertLessEqual(float(cost), .15)
+        self.assertLessEqual(float(cost), .215)
         with self.assertRaises(ValueError):
             limits(dict(spec, budget_usd="0.11"))
         with self.assertRaises(ValueError):
@@ -307,8 +302,10 @@ class BA5Tests(unittest.TestCase):
         s3, ec2, sts = MemoryS3(), Mock(), Mock()
         sts.get_caller_identity.return_value = {"Account": plan["account"]}
         from time import time
+        plan["train_source"] = {"synthetic": True}
+        authority = Mock(claims={"deadline": int(time()) + 3600, "cleanup_until": int(time()) + 3900})
 
-        def mock_work(_ec2, store, *_):
+        def mock_work(_ec2, store, *_, **__):
             for number, expected in chunks(config):
                 filename = f"ba1_part_{number:08d}.parquet"
                 local = self.root / filename
@@ -323,9 +320,16 @@ class BA5Tests(unittest.TestCase):
                 return real_data(self.root / "ba5_results")
             return real_data(path)
 
-        with patch.object(launch, "aws_clients", return_value=(ec2, s3, sts)), \
+        def clients(_region, *names, **kwargs):
+            return tuple({"ec2": ec2, "s3": s3, "sts": sts, "scheduler": Mock()}[name] for name in names)
+
+        with patch.object(launch, "aws_clients", side_effect=clients), \
+             patch.object(launch, "Authority", return_value=authority), \
+             patch.object(launch, "verify_train_source"), \
+             patch("ba5_collect.verify_train_source", return_value={"min_close": "2023-11-05"}), \
              patch.object(launch, "data", side_effect=under_fixture), \
              patch.object(launch, "check_infrastructure"), \
+             patch.object(launch, "check_watchdog"), \
              patch.object(launch, "supervise", side_effect=mock_work), \
              patch.object(launch, "terminate") as stopped:
             report = launch.execute(plan, config, payloads, boot, int(time()) + 3600)

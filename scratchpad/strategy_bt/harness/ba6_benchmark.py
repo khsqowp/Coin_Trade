@@ -10,7 +10,7 @@ from time import perf_counter
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from ba6_ingest import VERSION, digest, file_hash
+from ba6_ingest import Batch, VERSION, digest, file_hash
 from ba6_report import main as report
 from ba6_test import END, START, fixture, row
 from research_paths import create_exclusive_data_file, require_trading_data_dir, require_within_trading_data
@@ -64,9 +64,10 @@ def main():
     with os.fdopen(create_exclusive_data_file(path), "w") as handle:
         json.dump(manifest, handle, separators=(",", ":"))
     generation_seconds = perf_counter() - start
+    generated = Batch(path, _generated=manifest)
     del expected, manifest
     start = perf_counter()
-    result = report([str(path), "--out", str(output / "ba6_execution.json")])
+    result = report([str(path), "--out", str(output / "ba6_execution.json")], generated_batch=generated)
     pipeline_seconds = perf_counter() - start
     assert result["cells_counted_in_denominator"] == args.size
     assert sum(f["cells"] for f in result["families"].values()) == args.size
