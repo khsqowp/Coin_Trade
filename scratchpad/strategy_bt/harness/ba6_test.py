@@ -1,11 +1,13 @@
 """Synthetic invariants and executed source mutations for all BA6 modules."""
 import inspect
 import json
+import math
 from pathlib import Path
 import textwrap
 import unittest
 from unittest.mock import patch
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 
@@ -18,13 +20,29 @@ from ba6_surface import Surface, representatives
 START, END = "2019-01-01", "2023-10-31"
 
 
+def _make_consistent_tape(target_sharpe=3.0, n_obs=1500, ann=365):
+    pattern = np.array([1.0 if i % 3 else -0.5 for i in range(n_obs)], dtype=float)
+    z = (pattern - pattern.mean()) / pattern.std(ddof=1)
+    sd = 0.005
+    mu = (target_sharpe / math.sqrt(ann)) * sd
+    r = mu + z * sd
+    z_act = (r - r.mean()) / r.std(ddof=1)
+    return (
+        r.tolist(),
+        float(math.sqrt(ann) * r.mean() / r.std(ddof=1)),
+        float((z_act ** 3).mean()),
+        float((z_act ** 4).mean() - 3.0),
+    )
+
+
 def row(slot, mode, cost=1, lag=1, plugin="example", evidence=True):
     core = dict(interface_version=VERSION, market="coin", plugin=plugin, params={"slot": slot},
                 lag=lag, cost_mult=float(cost), delist_haircut=0.0, min_qvol_usd=0.0)
     payload = dict(core, universe_mode=mode)
     ids = dict(cell_id=digest(payload), pair_key=digest(core))
-    metrics = dict(net_return=0.8, sharpe=3.0, mdd=0.12, forced_delist_exits=0,
-                   max_year_log_share=0.4, n_obs=1750, skew=0.1, ex_kurt=0.2)
+    tape, sh, sk, ku = _make_consistent_tape(target_sharpe=3.0, n_obs=1500, ann=365)
+    metrics = dict(net_return=0.8, sharpe=sh, mdd=0.12, forced_delist_exits=0,
+                   max_year_log_share=0.4, n_obs=len(tape), skew=sk, ex_kurt=ku)
     checks = dict(time_oos_pass=True, symbol_oos_pass=True, ex_event_year=2021,
                   ex_event_year_in_panel=True, ex_event_pass=True, ex_event_net=0.25,
                   ex_event_sharpe=1.1, symbol_half_a_symbols=["A", "B"],
@@ -35,9 +53,12 @@ def row(slot, mode, cost=1, lag=1, plugin="example", evidence=True):
                 start=START, end=END, metrics=metrics if evidence else None,
                 benchmarks=dict(static_ew_net=0.2, static_ew_sharpe=0.5) if evidence else None,
                 oos_checks=checks if evidence else None,
-                null_stats=dict(n_shifts=1000, emp_p_net=1/1001, emp_p_sharpe=1/1001) if evidence else None,
+                null_stats=dict(n_shifts=1000, n_unique_sampled_shifts=1000,
+                                null_resolution_warning=False, null_skipped=False,
+                                min_achievable_p=1/1001, emp_p_net=1/1001,
+                                emp_p_sharpe=1/1001) if evidence else None,
                 return_calendar_id="synthetic/common" if evidence else None,
-                daily_returns=[0.002 if i % 3 else -0.001 for i in range(45)] if evidence else None)
+                daily_returns=tape if evidence else None)
 
 
 def fixture():
@@ -67,9 +88,13 @@ class BA6Tests(unittest.TestCase):
     def test_pipeline_selection_and_order_invariance(self):
         rows = fixture()
         # The edge can be stronger than the interior. It cannot win by peak score.
+        tape45, sh45, sk45, ku45 = _make_consistent_tape(target_sharpe=4.5, n_obs=1500, ann=365)
         for entry in rows:
             if entry["params"]["slot"] == 0:
-                entry["metrics"]["sharpe"] = 4.5
+                entry["metrics"]["sharpe"] = sh45
+                entry["metrics"]["skew"] = sk45
+                entry["metrics"]["ex_kurt"] = ku45
+                entry["daily_returns"] = tape45
         result = Analysis(in_memory(rows)).run()
         reversed_result = Analysis(in_memory(rows[::-1])).run()
         self.assertEqual(encode(result), encode(reversed_result))
@@ -214,6 +239,7 @@ class BA6Tests(unittest.TestCase):
     def test_mutation_gates_accept_shallow_null(self):
         entry = row(1, "with_delisted")
         entry["null_stats"]["n_shifts"] = 999
+        entry["null_stats"]["n_unique_sampled_shifts"] = 999
         entry["null_stats"]["emp_p_net"] = entry["null_stats"]["emp_p_sharpe"] = 0.001
         mutant = mutate(gates.null_p, "n < 1000", "n < 999")
         self.assertEqual(gates.null_p(entry), 1)

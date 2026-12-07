@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # EC2 user data. The launcher prepends arguments from its validated plan.
 set -euo pipefail
-[[ $# == 6 && "$4" =~ ^ba5-[a-z0-9-]{1,48}$ && "$5" =~ ^[0-9]+$ ]]
 trap '/sbin/shutdown -P now' EXIT
+[[ $# == 6 && "$4" =~ ^ba5-[a-z0-9-]{1,48}$ && "$5" =~ ^[0-9]+$ ]]
 repo=/home/noroot/CODE/Coin_Trade
 export TRADING_DATA_DIR="$repo/trading_data"
 [[ $(readlink "$TRADING_DATA_DIR") == /mnt/hdd2tb/trading_data ]]

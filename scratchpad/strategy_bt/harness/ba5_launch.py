@@ -1,16 +1,20 @@
 """Offline plan by default. Explicit plan-bound approval enables S3 and EC2."""
 import argparse
+from datetime import date
 import fcntl
 from io import BytesIO
 import json
 import os
+from pathlib import Path
 import re
 import shlex
 import signal
+import stat
 import tarfile
 import time
 
-from ba5_common import REPO, SCOPE, Store, atomic, aws_clients, data, digest, encode, panel_snapshot, train_cutoff
+from ba5_common import (REPO, SCOPE, SEALED_DATE, Store, atomic, aws_clients, data, digest,
+                        encode, panel_snapshot, train_cutoff)
 from ba5_cost import TYPES, estimate, limits, number
 from ba5_collect import collect
 from ba5_teardown import purge, tagged, terminate
@@ -22,8 +26,9 @@ CODE = tuple(BASE + name for name in (
         "ba1_batch", "ba1_panel", "i_crypto_lane_s", "i_crypto_lane_p_r2", "lane_t_us_etf")),
     *("harness/" + n + ".py" for n in (
         "ba2_registry", "ba2_loaders", "ba2_adapters", "ba2_eval", "ba2_plugins_coin",
-        "ba2_plugins_us", "hx_coin", "hx_us", "h5_coin_core", "h10_delisted_panel",
-        "CR2_panel", "c1_universe", "plugins_coin", "plugins_coin_r3", "plugins_us", "ba5_common", "ba5_worker")),
+        "ba2_plugins_us", "ba4_registry", "ba4_signals", "hx_coin", "hx_us", "h5_coin_core",
+        "h10_delisted_panel", "CR2_panel", "c1_universe", "plugins_coin", "plugins_coin_r3",
+        "plugins_us", "ba5_common", "ba5_worker")),
     "harness/ba5_run_shards.sh", "harness/ba5_bootstrap.sh",
 ))
 PATTERNS = {
@@ -47,7 +52,7 @@ def settings(spec):
             raise ValueError(f"invalid {key}")
     cpus, _ = TYPES[spec["instance_type"]]
     for key, lo, hi in (("shards", 1, cpus), ("attempts", 1, 6),
-                        ("timeout_seconds", 180, 86400), ("disk_gib", 50, 256)):
+                        ("timeout_seconds", 180, 86400), ("disk_gib", 64, 256)):
         if type(spec[key]) is not int or not lo <= spec[key] <= hi:
             raise ValueError(f"invalid {key}")
     if number(spec["spot_usd_hour"]) < number("0.001"):
@@ -78,6 +83,58 @@ def code_bundle():
     return buffer.getvalue(), boot, snapshots
 
 
+def _supported_plugins(market):
+    from ba2_registry import list_plugins
+    import ba4_registry
+
+    ba2_market = {"crypto": "coin", "us": "us_etf"}[market]
+    plugins = {p.name: p for p in list_plugins(ba2_market)}
+    plugins.update({p.name: p for p in ba4_registry.NEW_PLUGINS if p.market == ba2_market})
+    if market == "crypto":
+        from plugins_coin import PLUGINS
+        compatible = {"C01", "C02", "C03", "C04", "C05"}
+        plugins.update({p.name: p for p in PLUGINS if p.prefix in compatible})
+    elif market == "us":
+        from hx_us import load_plugins
+        plugins.update({p.name: p for p in load_plugins()})
+    return plugins
+
+
+def _validate_execution_contract(config, limit):
+    earlier = config.get("earlier_end")
+    if earlier is not None:
+        if (not isinstance(earlier, str) or date.fromisoformat(earlier).isoformat() != earlier
+                or earlier > str(limit) or date.fromisoformat(earlier) >= SEALED_DATE):
+            raise ValueError("earlier diagnostic must be a canonical ISO date inside TRAIN")
+    market = config["market"]
+    if market == "us" and config.get("min_qvol_usd", 0) != 0:
+        raise ValueError("US execution has no quote-volume threshold")
+    plugins = _supported_plugins(market)
+    missing = set(config["families"]) - set(plugins)
+    if missing:
+        raise ValueError(f"unsupported strategy families: {sorted(missing)}")
+    for fam, axes in config["families"].items():
+        plugin = plugins[fam]
+        declared = getattr(plugin, "axes", None)
+        if isinstance(declared, dict) and set(axes) != set(declared):
+            raise ValueError(f"parameter axes mismatch for {fam}")
+    entry = config["panel"]
+    if "with_delisted" in config["universe_modes"]:
+        delisted = entry.get("delisted")
+        if not isinstance(delisted, dict) or not delisted:
+            raise ValueError("with_delisted requires non-empty delisted provenance map")
+        if market == "crypto":
+            if entry.get("universe") != "um":
+                raise ValueError("crypto cross-sectional families require a UM panel")
+            delist_root = Path("external/crypto/binance_delisted")
+            for source in delisted.values():
+                if not isinstance(source, str):
+                    raise ValueError("delisted provenance must be a relative path string")
+                src = Path(source)
+                if src.is_absolute() or delist_root not in src.parents or ".." in src.parts:
+                    raise ValueError("each crypto delisting must name Binance delisted provenance")
+
+
 def prepare(spec):
     from ba1_batch import grid_size
     from ba1_panel import batch_identity
@@ -94,8 +151,6 @@ def prepare(spec):
     if set(config) - allowed or set(config["panel"]) - {"path", "sha256", "universe", "delisted"}:
         raise ValueError("unknown BA1 configuration field")
     limit = train_cutoff(config)
-    if config.get("earlier_end") and config["earlier_end"] > str(limit):
-        raise ValueError("earlier diagnostic must stay inside TRAIN")
     if config["market"] == "kr":
         raise ValueError("BA1 has no Korean execution adapter")
     actual = {(s["cost"], s["delay"]) for s in config["scenarios"]}
@@ -103,8 +158,9 @@ def prepare(spec):
         raise ValueError("baseline, 2x cost, delayed fill and BA survivorship threshold required")
     if not 0 < config.get("checkpoint_groups", 0) <= 128:
         raise ValueError("set checkpoint_groups to 1..128 for interruption recovery")
+    _validate_execution_contract(config, limit)
     cells = grid_size(config)
-    panel, metadata = panel_snapshot(config)
+    panel, metadata = panel_snapshot(config, require_all=True)
     code, boot, sources = code_bundle()
     batch = batch_identity(config)
     if any(digest((REPO / name).read_bytes()) != value for name, value in sources.items()):
@@ -125,8 +181,10 @@ def approved(path, plan):
     if path is None:
         raise ValueError("--execute requires an approval file")
     token = data(path)
-    with os.fdopen(os.open(token, os.O_RDONLY | os.O_NOFOLLOW), "rb") as handle:
+    with os.fdopen(os.open(token, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
         st = os.fstat(handle.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("approval file must be a regular file")
         if st.st_mode & 0o077 or st.st_uid != os.geteuid() or st.st_size > 4096:
             raise ValueError("approval file must be private (0600)")
         obj = json.load(handle)

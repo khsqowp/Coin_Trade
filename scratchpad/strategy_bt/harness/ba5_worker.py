@@ -8,7 +8,8 @@ import subprocess
 import sys
 import time
 
-from ba5_common import HERE, MAX_PART, Store, atomic, aws_clients, data, digest, footer, train_cutoff
+from ba5_common import (HERE, MAX_PART, Store, atomic, aws_clients, data, digest,
+                        footer, train_cutoff, validate_run_id, verify_panel_dates)
 from ba1_batch import chunks, read_chunk
 from ba1_panel import batch_identity
 
@@ -22,7 +23,8 @@ def install_inputs(store, plan, work):
     panel = store.get("input/panel.parquet")
     if digest(panel) != config["panel"]["sha256"]:
         raise ValueError("panel differs from approved config")
-    footer(BytesIO(panel), cutoff)
+    footer(BytesIO(panel), cutoff, require_all=True)
+    verify_panel_dates(panel, cutoff, require_all=True)
     path = data(config["panel"]["path"])
     path.parent.mkdir(parents=True, exist_ok=True)
     atomic(path, panel)
@@ -93,6 +95,7 @@ def work_shards(store, output, expected, plan, config_path, deadline):
 
 def main(argv):
     region, bucket, owner, run, raw_deadline, checksum = argv
+    run = validate_run_id(run)
     deadline = int(raw_deadline)
     if time.time() >= deadline:
         raise TimeoutError("expired worker")

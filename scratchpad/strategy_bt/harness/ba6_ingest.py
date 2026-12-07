@@ -1,6 +1,7 @@
 """Verify and logically merge a scoped, independently inventoried Parquet batch."""
 import hashlib
 import json
+import math
 import os
 import sys
 from datetime import date
@@ -46,9 +47,11 @@ def verify_identity(row):
         raise ValueError("missing parameter map")
     row["params"] = {key: val for key, val in row["params"].items() if val is not None}
     payload = {key: row[key] for key in IDENTITY}
-    payload["cost_mult"] = float(payload["cost_mult"])
-    payload["min_qvol_usd"] = float(payload["min_qvol_usd"])
-    payload["delist_haircut"] = float(payload["delist_haircut"])
+    for num_key in ("cost_mult", "min_qvol_usd", "delist_haircut"):
+        val = payload[num_key]
+        if type(val) not in (int, float) or not math.isfinite(val):
+            raise ValueError(f"invalid BA numeric identity field: {num_key}")
+        payload[num_key] = float(val)
     if (payload["interface_version"] != VERSION
             or payload["universe_mode"] not in ("survivor_only", "with_delisted")
             or payload["cost_mult"] not in (1, 2) or type(payload["lag"]) is not int

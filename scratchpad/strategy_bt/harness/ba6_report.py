@@ -67,8 +67,6 @@ class Analysis:
                 continue
             family["base"] += 1
             p = null_p(row)
-            if p <= 0.05:
-                self.p_values[cid] = p
             checks = local_gates(row, p)
             self.tally(checks)
             if row["universe_mode"] == "survivor_only":
@@ -78,10 +76,13 @@ class Analysis:
                 self.survivor_keys[key] = (cid, row["family_id"])
                 family["survivor_base"] += 1
                 self.reasons["survivor_only"] += 1
-            elif all(checks.values()):
-                group = cohort(row)
-                surface = self.surfaces[row["plugin"]]
-                self.anchors[cid] = (group, coordinate_key(row), surface.coordinate(row["params"]))
+            else:
+                if p <= 0.05:
+                    self.p_values[cid] = p
+                if all(checks.values()):
+                    group = cohort(row)
+                    surface = self.surfaces[row["plugin"]]
+                    self.anchors[cid] = (group, coordinate_key(row), surface.coordinate(row["params"]))
 
     def evidence(self):
         wanted = {(group, key) for group, key, _ in self.anchors.values()}
@@ -203,7 +204,7 @@ class Analysis:
             "pair_counts": self.pair_counts, "survivorship_examples": self.pair_examples,
             "candidate_count": len(selected), "candidates": selected,
             "multiple_testing_rejections": review,
-            "heatmaps": [{"cohort": group, "axes": self.batch.manifest["axes"][group[1]],
+            "heatmaps": [{"cohort": group, "axes": self.surfaces[group[1]].declared_axes,
                           "points": self.surfaces[group[1]].heatmap(s)}
                          for group, s in sorted(scores.items(), key=lambda item: encode(item[0]))],
         }

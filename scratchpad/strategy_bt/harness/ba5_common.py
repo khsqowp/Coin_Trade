@@ -16,10 +16,24 @@ sys.path[:0] = [str(HERE.parent / "orderblock_loop"), str(SPRINT)]
 from research_paths import require_trading_data_dir, require_within_trading_data
 
 CUTOFF = {"crypto": "2023-11-06", "us": "2018-10-26", "kr": "2018-10-26"}
+SEALED_DATE = date(2026, 6, 1)
 SCOPE = "TRAIN_ONLY_NOT_G"
+RUN_ID = re.compile(r"ba5-[a-z0-9-]{1,48}")
 PART = re.compile(r"ba1_part_[0-9]{8}\.parquet")
 MAX_INPUT = 512 * 1024**2
 MAX_PART = 128 * 1024**2
+NUMERIC_PANEL_COLUMNS = frozenset({
+    "open", "close", "high", "low", "volume", "qvol",
+    "funding", "settle0", "settle8", "settle16", "active", "exit", "spot_close",
+})
+REQUIRED_PANEL_COLUMNS = frozenset({"date", "symbol"}) | (NUMERIC_PANEL_COLUMNS - {"spot_close"})
+ALLOWED_PANEL_COLUMNS = frozenset({"date", "symbol"}) | NUMERIC_PANEL_COLUMNS
+
+
+def validate_run_id(run_id):
+    if not isinstance(run_id, str) or not RUN_ID.fullmatch(run_id):
+        raise ValueError(f"invalid BA5 run_id: {run_id!r}")
+    return run_id
 
 
 def data(path):
@@ -37,16 +51,50 @@ def digest(blob):
 
 def train_cutoff(config):
     end = config["train_end"]
-    if date.fromisoformat(end).isoformat() != end or end > CUTOFF[config["market"]]:
+    if not isinstance(end, str) or date.fromisoformat(end).isoformat() != end or end > CUTOFF[config["market"]]:
         raise ValueError("TRAIN cutoff exceeded")
-    return date.fromisoformat(end)
+    parsed = date.fromisoformat(end)
+    if parsed >= SEALED_DATE:
+        raise ValueError("sealed date cutoff forbidden")
+    return parsed
 
 
-def footer(source, limit):
-    """Read Parquet metadata only. Reject ambiguous date columns/statistics."""
+def _validate_panel_schema(parquet, *, require_all=False):
     import pyarrow as pa
+
+    schema = parquet.schema_arrow
+    names = list(schema.names)
+    if len(names) != len(set(names)) or list(parquet.schema.names) != names:
+        raise ValueError("panel schema has duplicate or nested columns")
+    name_set = set(names)
+    extra = name_set - ALLOWED_PANEL_COLUMNS
+    if extra:
+        raise ValueError(f"panel contains disallowed columns: {sorted(extra)}")
+    if require_all:
+        missing = REQUIRED_PANEL_COLUMNS - name_set
+        if missing:
+            raise ValueError(f"panel missing required BA1 columns: {sorted(missing)}")
+    if names.count("date") != 1 or schema.field("date").type != pa.date32():
+        raise ValueError("panel requires one date32 close-day column")
+    for col_name in names:
+        if col_name == "date":
+            continue
+        col_type = schema.field(col_name).type
+        if col_name == "symbol":
+            if not (pa.types.is_string(col_type) or pa.types.is_large_string(col_type)):
+                raise ValueError("panel symbol column must be string")
+        elif not (pa.types.is_floating(col_type) or pa.types.is_integer(col_type)
+                  or pa.types.is_boolean(col_type)):
+            raise ValueError(f"panel column {col_name!r} has non-numeric type: {col_type}")
+    return names
+
+
+def footer(source, limit, *, require_all=False):
+    """Read Parquet metadata only. Reject disallowed columns and ambiguous/out-of-bounds dates."""
     import pyarrow.parquet as pq
 
+    if not isinstance(limit, date) or limit >= SEALED_DATE:
+        raise ValueError("invalid or sealed TRAIN cutoff")
     size = source.seek(0, os.SEEK_END)
     if size < 12:
         raise ValueError("truncated Parquet")
@@ -61,9 +109,7 @@ def footer(source, limit):
     source.seek(-8 - length, os.SEEK_END)
     # ParquetFile normally prefetches the tail, which can include row pages.
     parquet = pq.ParquetFile(BytesIO(b"PAR1" + source.read(length) + trailer))
-    schema = parquet.schema_arrow
-    if schema.names.count("date") != 1 or schema.field("date").type != pa.date32():
-        raise ValueError("panel requires one date32 close-day column")
+    names = _validate_panel_schema(parquet, require_all=require_all)
     if parquet.schema.names.count("date") != 1 or not parquet.metadata.num_rows:
         raise ValueError("panel has an ambiguous date leaf or no rows")
     index = parquet.schema.names.index("date")
@@ -72,28 +118,65 @@ def footer(source, limit):
         col = parquet.metadata.row_group(group).column(index)
         stats = col.statistics
         if (col.path_in_schema != "date" or stats is None or not stats.has_min_max
-                or stats.null_count != 0 or stats.min > stats.max or stats.max > limit):
+                or stats.null_count != 0 or stats.min > stats.max
+                or stats.max > limit or stats.max >= SEALED_DATE):
             raise ValueError("panel TRAIN date statistics missing or out of bounds")
         earliest, latest = min(earliest, stats.min), max(latest, stats.max)
-    return dict(rows=parquet.metadata.num_rows, min_close=str(earliest), max_close=str(latest))
+    return dict(rows=parquet.metadata.num_rows, min_close=str(earliest), max_close=str(latest),
+                columns=names)
 
 
-def panel_snapshot(config):
+def verify_panel_dates(blob, limit, *, require_all=False):
+    """Verify allowlisted schema and every decoded row date against TRAIN/sealed bounds."""
+    import pyarrow.parquet as pq
+
+    if not isinstance(limit, date) or limit >= SEALED_DATE:
+        raise ValueError("invalid or sealed TRAIN cutoff")
+    parquet = pq.ParquetFile(BytesIO(blob))
+    names = _validate_panel_schema(parquet, require_all=require_all)
+    if not parquet.metadata.num_rows:
+        raise ValueError("panel has no rows")
+    total_rows = 0
+    earliest, latest = limit, date.min
+    for batch in parquet.iter_batches(batch_size=65536, columns=["date"]):
+        col = batch.column(0)
+        if col.null_count != 0:
+            raise ValueError("panel contains null close dates")
+        for val in col.to_pylist():
+            if not isinstance(val, date) or val > limit or val >= SEALED_DATE:
+                raise ValueError("panel decoded date out of bounds")
+            earliest = min(earliest, val)
+            latest = max(latest, val)
+            total_rows += 1
+    if total_rows != parquet.metadata.num_rows:
+        raise ValueError("panel decoded row count mismatch")
+    return dict(rows=total_rows, min_close=str(earliest), max_close=str(latest), columns=names)
+
+
+def panel_snapshot(config, *, require_all=False):
     limit = train_cutoff(config)
     entry = config["panel"]
     rel = Path(entry["path"])
-    if rel.is_absolute() or Path("cache/ba1_inputs") not in rel.parents or rel.suffix != ".parquet":
+    if (rel.is_absolute() or ".." in rel.parts
+            or Path("cache/ba1_inputs") not in rel.parents or rel.suffix != ".parquet"):
         raise ValueError("only a prepared relative BA1 TRAIN Parquet is accepted")
     path = data(rel)
+    if data("cache/ba1_inputs") not in path.parents:
+        raise ValueError("resolved panel path escaped cache/ba1_inputs")
     with path.open("rb", buffering=0) as handle:
         if not 0 < os.fstat(handle.fileno()).st_size <= MAX_INPUT:
             raise ValueError("panel exceeds single-object staging limit")
-        footer(handle, limit)
+        footer(handle, limit, require_all=require_all)
         handle.seek(0)
         blob = handle.read(MAX_INPUT + 1)
     if len(blob) > MAX_INPUT or digest(blob) != entry["sha256"]:
         raise ValueError("panel size or SHA-256 mismatch")
-    return blob, footer(BytesIO(blob), limit)
+    meta = footer(BytesIO(blob), limit, require_all=require_all)
+    row_meta = verify_panel_dates(blob, limit, require_all=require_all)
+    if (meta.get("rows") != row_meta["rows"] or meta.get("min_close") != row_meta["min_close"]
+            or meta.get("max_close") != row_meta["max_close"]):
+        raise ValueError("panel footer statistics disagree with decoded row dates")
+    return blob, row_meta
 
 
 def aws_clients(region, *services):
@@ -110,7 +193,8 @@ class Store:
         self.client = client
         self.bucket = plan["bucket"]
         self.owner = plan["account"]
-        self.prefix = f'ba5/{plan["run_id"]}/'
+        self.run_id = validate_run_id(plan["run_id"])
+        self.prefix = f"ba5/{self.run_id}/"
 
     def args(self, key):
         return dict(Bucket=self.bucket, Key=self.prefix + key, ExpectedBucketOwner=self.owner)

@@ -22,10 +22,24 @@ from ba1_batch import chunks, write_chunk
 
 
 def parquet(days, *, stats=True):
+    n = len(days)
     buffer = BytesIO()
-    pq.write_table(pa.table({"date": pa.array(days, type=pa.date32()),
-                             "sentinel": list(range(len(days)))}),
-                   buffer, compression="zstd", write_statistics=stats, row_group_size=1)
+    pq.write_table(pa.table({
+        "date": pa.array(days, type=pa.date32()),
+        "symbol": pa.array(["BTCUSDT"] * n, type=pa.string()),
+        "open": pa.array([100.0 + i for i in range(n)], type=pa.float64()),
+        "close": pa.array([101.0 + i for i in range(n)], type=pa.float64()),
+        "high": pa.array([102.0 + i for i in range(n)], type=pa.float64()),
+        "low": pa.array([99.0 + i for i in range(n)], type=pa.float64()),
+        "volume": pa.array([1000.0] * n, type=pa.float64()),
+        "qvol": pa.array([100000.0] * n, type=pa.float64()),
+        "funding": pa.array([0.0] * n, type=pa.float64()),
+        "settle0": pa.array([0.0] * n, type=pa.float64()),
+        "settle8": pa.array([0.0] * n, type=pa.float64()),
+        "settle16": pa.array([0.0] * n, type=pa.float64()),
+        "active": pa.array([1] * n, type=pa.int64()),
+        "exit": pa.array([0] * n, type=pa.int64()),
+    }), buffer, compression="zstd", write_statistics=stats, row_group_size=1)
     return buffer.getvalue()
 
 
@@ -60,9 +74,12 @@ def fixture(root, panel_root):
     panel.write_bytes(blob)
     config = dict(market="crypto", train_end="2023-11-06",
                   universe_modes=["survivor_only", "with_delisted"], survivorship_gap=.05,
-                  null_draws=1000, checkpoint_groups=1, families={"demo": {"lb": [2, 3]}},
+                  null_draws=1000, checkpoint_groups=1,
+                  families={"ba2_coin_funding_carry": {"lb": [7, 14], "k": [5], "rebal_step": [2], "weighting": ["inv_vol"]}},
                   scenarios=[dict(cost=c, delay=d) for c, d in [(1, 0), (2, 0), (1, 1)]],
-                  panel=dict(path=str(panel.relative_to(common.data("."))), sha256=common.digest(blob)))
+                  panel=dict(path=str(panel.relative_to(common.data("."))), sha256=common.digest(blob),
+                             universe="um",
+                             delisted={"SYN_DELIST": "external/crypto/binance_delisted/syn_delist.parquet"}))
     config_file = root / "ba5_config.json"
     config_file.write_bytes(common.encode(config))
     spec = dict(config=str(config_file), run_id="ba5-smoke", account="123456789012",
@@ -137,8 +154,14 @@ class BA5Tests(unittest.TestCase):
                  patch.object(launch, "aws_clients", side_effect=AssertionError("AWS reached")):
                 with self.assertRaisesRegex(ValueError, "out of bounds"):
                     launch.prepare(self.spec)
-        # A mutant which lies about footer validation admits the exact sentinel.
-        with patch.object(common, "footer", return_value={}):
+        # Bypassing footer alone is still stopped by row-level date verification.
+        with patch.object(common, "footer", return_value={"rows": 2, "min_close": "2023-11-05", "max_close": "2023-11-06"}):
+            with self.assertRaisesRegex(ValueError, "out of bounds"):
+                common.panel_snapshot(self.config)
+        # Only bypassing both footer and row-level checks admits the exact sentinel.
+        fake_meta = {"rows": 2, "min_close": "2023-11-05", "max_close": "2023-11-06"}
+        with patch.object(common, "footer", return_value=fake_meta), \
+             patch.object(common, "verify_panel_dates", return_value=fake_meta):
             self.assertEqual(common.panel_snapshot(self.config)[0], bad)
 
     def test_unknown_dates_null_dates_wrong_root_and_market_cutoffs(self):
@@ -326,22 +349,24 @@ class BA5Tests(unittest.TestCase):
                 target.write_bytes(archive.extractfile(member).read())
         runner = self.root / "scratchpad/strategy_bt/harness"
         subprocess.run([str(common.REPO / ".venv/bin/python"), "-B", "-c",
-                        "import ba5_worker, ba2_registry, ba2_adapters; assert ba2_registry.list_plugins()"],
+                        "import ba5_worker, ba2_registry, ba2_adapters, ba4_registry, ba4_signals; "
+                        "assert ba2_registry.list_plugins() and ba4_registry.NEW_PLUGINS"],
                        cwd=runner, check=True)
 
     def test_teardown_tags_and_orphans(self):
         ec2 = Mock()
+        tags = [{"Key": "Project", "Value": "CoinTradeBA5"}, {"Key": "BA5Run", "Value": "ba5-smoke"}]
         pages = {
             "describe_instances": iter([[{"Reservations": [{"Instances": [
-                {"InstanceId": "i-own", "State": {"Name": "running"}}]}]}],
+                {"InstanceId": "i-0123456789abcdef0", "State": {"Name": "running"}, "Tags": tags}]}]}],
                 *([[{"Reservations": []}]] * 5)]),
             "describe_spot_instance_requests": iter([[{"SpotInstanceRequests": [
-                {"SpotInstanceRequestId": "sir-own"}]}], *([[{"SpotInstanceRequests": []}]] * 5)]),
+                {"SpotInstanceRequestId": "sir-0123abcd", "Tags": tags}]}], *([[{"SpotInstanceRequests": []}]] * 5)]),
             "describe_volumes": iter([[{"Volumes": [
-                {"VolumeId": "vol-own", "State": "available", "Attachments": []}]}],
+                {"VolumeId": "vol-0123456789abcdef0", "State": "available", "Attachments": [], "Tags": tags}]}],
                 [{"Volumes": []}]]),
             "describe_network_interfaces": iter([[{"NetworkInterfaces": [
-                {"NetworkInterfaceId": "eni-own", "Status": "available"}]}],
+                {"NetworkInterfaceId": "eni-0123456789abcdef0", "Status": "available", "TagSet": tags}]}],
                 [{"NetworkInterfaces": []}]]),
         }
 
@@ -354,10 +379,10 @@ class BA5Tests(unittest.TestCase):
 
         ec2.get_paginator.side_effect = paginator
         terminate(ec2, "ba5-smoke", sleep=Mock())
-        ec2.cancel_spot_instance_requests.assert_called_once_with(SpotInstanceRequestIds=["sir-own"])
-        ec2.terminate_instances.assert_called_once_with(InstanceIds=["i-own"])
-        ec2.delete_volume.assert_called_once_with(VolumeId="vol-own")
-        ec2.delete_network_interface.assert_called_once_with(NetworkInterfaceId="eni-own")
+        ec2.cancel_spot_instance_requests.assert_called_once_with(SpotInstanceRequestIds=["sir-0123abcd"])
+        ec2.terminate_instances.assert_called_once_with(InstanceIds=["i-0123456789abcdef0"])
+        ec2.delete_volume.assert_called_once_with(VolumeId="vol-0123456789abcdef0")
+        ec2.delete_network_interface.assert_called_once_with(NetworkInterfaceId="eni-0123456789abcdef0")
 
 
 if __name__ == "__main__":

@@ -1,10 +1,40 @@
 """Run-scoped teardown. The CLI shares the launcher's explicit approval gate."""
+import re
 import time
 
-from ba5_common import PART
+from ba5_common import PART, validate_run_id
+
+INSTANCE_ID = re.compile(r"i-[0-9a-f]{8,17}")
+SPOT_REQ_ID = re.compile(r"sir-[0-9a-zA-Z]{4,32}")
+VOLUME_ID = re.compile(r"vol-[0-9a-f]{8,17}")
+ENI_ID = re.compile(r"eni-[0-9a-f]{8,17}")
+
+
+def _validate_filters(extra):
+    for flt in extra:
+        values = flt.get("Values", ()) if isinstance(flt, dict) else ()
+        for val in values:
+            if not isinstance(val, str) or "*" in val or "?" in val:
+                raise ValueError(f"wildcard or non-string EC2 filter value rejected: {val!r}")
+
+
+def _has_exact_tags(item, run_id):
+    tags = item.get("TagSet") if "TagSet" in item else item.get("Tags")
+    if not isinstance(tags, list) or not tags:
+        return False
+    mapping = {t["Key"]: t["Value"] for t in tags if isinstance(t, dict) and "Key" in t and "Value" in t}
+    return mapping.get("Project") == "CoinTradeBA5" and mapping.get("BA5Run") == run_id
+
+
+def _validate_id(value, pattern, label):
+    if not isinstance(value, str) or "*" in value or "?" in value or not pattern.fullmatch(value):
+        raise ValueError(f"invalid {label} identifier: {value!r}")
+    return value
 
 
 def resources(ec2, operation, collection, run_id, *extra):
+    run_id = validate_run_id(run_id)
+    _validate_filters(extra)
     filters = [{"Name": "tag:BA5Run", "Values": [run_id]},
                {"Name": "tag:Project", "Values": ["CoinTradeBA5"]}, *extra]
     pages = ec2.get_paginator(operation).paginate(Filters=filters)
@@ -12,17 +42,26 @@ def resources(ec2, operation, collection, run_id, *extra):
 
 
 def tagged(ec2, run_id):
+    run_id = validate_run_id(run_id)
     reservations = resources(ec2, "describe_instances", "Reservations", run_id, {
         "Name": "instance-state-name",
         "Values": ["pending", "running", "shutting-down", "stopping", "stopped"]})
-    return [item for reservation in reservations for item in reservation["Instances"]]
+    return [
+        item for reservation in reservations for item in reservation["Instances"]
+        if _has_exact_tags(item, run_id) and INSTANCE_ID.fullmatch(str(item.get("InstanceId", "")))
+    ]
 
 
 def terminate(ec2, run_id, known=(), *, sleep=time.sleep):
-    known = set(known)
+    run_id = validate_run_id(run_id)
+    known = {_validate_id(iid, INSTANCE_ID, "instance") for iid in known}
     for attempt in range(16):
-        requests = resources(ec2, "describe_spot_instance_requests", "SpotInstanceRequests",
-                             run_id, {"Name": "state", "Values": ["open", "active"]})
+        raw_requests = resources(ec2, "describe_spot_instance_requests", "SpotInstanceRequests",
+                                 run_id, {"Name": "state", "Values": ["open", "active"]})
+        requests = [
+            r for r in raw_requests
+            if _has_exact_tags(r, run_id) and SPOT_REQ_ID.fullmatch(str(r.get("SpotInstanceRequestId", "")))
+        ]
         if requests:
             ec2.cancel_spot_instance_requests(
                 SpotInstanceRequestIds=[r["SpotInstanceRequestId"] for r in requests])
@@ -40,8 +79,15 @@ def terminate(ec2, run_id, known=(), *, sleep=time.sleep):
 
 
 def drop_orphans(ec2, run_id):
-    volumes = resources(ec2, "describe_volumes", "Volumes", run_id)
-    interfaces = resources(ec2, "describe_network_interfaces", "NetworkInterfaces", run_id)
+    run_id = validate_run_id(run_id)
+    volumes = [
+        v for v in resources(ec2, "describe_volumes", "Volumes", run_id)
+        if _has_exact_tags(v, run_id) and VOLUME_ID.fullmatch(str(v.get("VolumeId", "")))
+    ]
+    interfaces = [
+        eni for eni in resources(ec2, "describe_network_interfaces", "NetworkInterfaces", run_id)
+        if _has_exact_tags(eni, run_id) and ENI_ID.fullmatch(str(eni.get("NetworkInterfaceId", "")))
+    ]
     for interface in interfaces:
         if interface["Status"] == "available" and not interface.get("Attachment"):
             ec2.delete_network_interface(NetworkInterfaceId=interface["NetworkInterfaceId"])
@@ -54,6 +100,9 @@ def drop_orphans(ec2, run_id):
 def purge(store):
     # Caller retains a verified local copy before deleting checkpoints.
     # Keep the tiny immutable claim so a run ID cannot be replayed.
+    run_id = validate_run_id(getattr(store, "run_id", store.prefix.removeprefix("ba5/").removesuffix("/")))
+    if store.prefix != f"ba5/{run_id}/":
+        raise ValueError("store prefix does not match validated run_id")
     for key in list(store.keys()):
         if (key in {"input/code.tar", "input/config.json", "input/panel.parquet",
                     "input/job.json", "results/done.json"}

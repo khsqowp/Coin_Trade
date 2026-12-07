@@ -24,14 +24,39 @@
         "Effect": "Allow",
         "Action": "ec2:RunInstances",
         "Resource": "arn:aws:ec2:REGION:ACCOUNT:instance/*",
-        "Condition": {"StringEquals": {"ec2:InstanceType": "INSTANCE_TYPE", "aws:RequestTag/Project": "CoinTradeBA5", "aws:RequestTag/BA5Run": "RUN_ID"}}
+        "Condition": {
+          "StringEquals": {
+            "ec2:InstanceType": "INSTANCE_TYPE",
+            "ec2:InstanceMarketType": "spot",
+            "aws:RequestTag/Project": "CoinTradeBA5",
+            "aws:RequestTag/BA5Run": "RUN_ID"
+          }
+        }
+      },
+      {
+        "Sid": "RunOwnedLaunchVolumes",
+        "Effect": "Allow",
+        "Action": "ec2:RunInstances",
+        "Resource": "arn:aws:ec2:REGION:ACCOUNT:volume/*",
+        "Condition": {
+          "StringEquals": {
+            "aws:RequestTag/Project": "CoinTradeBA5",
+            "aws:RequestTag/BA5Run": "RUN_ID",
+            "ec2:VolumeType": "gp3"
+          },
+          "Bool": {
+            "ec2:Encrypted": "true"
+          },
+          "NumericLessThanEquals": {
+            "ec2:VolumeSize": "256"
+          }
+        }
       },
       {
         "Sid": "RunOwnedLaunchResources",
         "Effect": "Allow",
         "Action": "ec2:RunInstances",
         "Resource": [
-          "arn:aws:ec2:REGION:ACCOUNT:volume/*",
           "arn:aws:ec2:REGION:ACCOUNT:network-interface/*",
           "arn:aws:ec2:REGION:ACCOUNT:spot-instances-request/*"
         ],
@@ -119,6 +144,13 @@
   },
   "worker_trust_policy": {
     "Version": "2012-10-17",
-    "Statement": [{"Effect": "Allow", "Principal": {"Service": "ec2.amazonaws.com"}, "Action": "sts:AssumeRole"}]
+    "Statement": [
+      {
+        "Effect": "Allow",
+        "Principal": {"Service": "ec2.amazonaws.com"},
+        "Action": "sts:AssumeRole",
+        "Condition": {"StringEquals": {"aws:SourceAccount": "ACCOUNT"}}
+      }
+    ]
   }
 }

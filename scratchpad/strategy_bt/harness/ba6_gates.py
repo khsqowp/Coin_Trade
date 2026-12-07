@@ -33,13 +33,18 @@ def benchmark(row):
 
 def null_p(row):
     null = row.get("null_stats") or {}
+    if not isinstance(null, dict):
+        return 1.0
     n = null.get("n_shifts")
+    unique = null.get("n_unique_sampled_shifts")
     if (type(n) is not int or n < 1000 or null.get("null_skipped") is True
-            or null.get("n_unique_sampled_shifts", n) != n):
+            or null.get("null_resolution_warning") is not False
+            or type(unique) is not int or unique != n):
         return 1.0
     ps = [null.get(key) for key in ("emp_p_net", "emp_p_sharpe")]
     floor = null.get("min_achievable_p", 1 / (n + 1))
-    if not number(floor) or not all(number(p) and max(floor, 1/(n+1)) - 1e-12 <= p <= 1 for p in ps):
+    if (not number(floor) or floor > 0.05
+            or not all(number(p) and max(floor, 1 / (n + 1)) - 1e-12 <= p <= 1 for p in ps)):
         return 1.0
     return max(ps)
 
