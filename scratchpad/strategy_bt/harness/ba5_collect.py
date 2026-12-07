@@ -1,0 +1,90 @@
+"""Collect complete BA1 chunks and count planned, failed and missing cells."""
+import json
+
+from ba5_common import MAX_PART, SCOPE, atomic, data, digest, encode
+from ba1_batch import aggregate, chunks, read_chunk
+
+
+def catalog_rows(expected, rows):
+    from ba2_eval import compare_survivorship_pair
+
+    pairs = {}
+    for (_, cell), row in zip(expected, rows, strict=True):
+        contract = cell["contract"]
+        if row["status"] == "ok":
+            metrics = row["metrics"]
+            member = dict(contract, metrics=dict(net_return=metrics["net"],
+                          sharpe=metrics["sharpe"], mdd=metrics["mdd"],
+                          forced_delist_exits=metrics.get("forced_delist_exits", 0)))
+            pairs.setdefault(contract["pair_key"], {})[cell["mode"]] = member
+    flags = {key: compare_survivorship_pair(modes["survivor_only"], modes["with_delisted"])[
+        "SURVIVORSHIP_FLAG"] for key, modes in pairs.items() if len(modes) == 2}
+    for (_, cell), row in zip(expected, rows, strict=True):
+        contract = cell["contract"]
+        flag = flags.get(contract["pair_key"])
+        warning = ("SURVIVOR_ONLY_EXPLORATORY_ONLY" if cell["mode"] == "survivor_only" else None)
+        yield dict(cell_id=contract["cell_id"], pair_key=contract["pair_key"],
+                   universe_mode=cell["mode"], status=row["status"].upper(),
+                   scope_label=SCOPE, g_eligible=False, counts_in_denominator=True,
+                   SURVIVORSHIP_FLAG=flag, survivorship_warning=warning,
+                   pair_status="UNPAIRED" if flag is None else
+                   "SURVIVORSHIP_FLAG" if flag else "PAIRED")
+
+
+def write_catalog(config, output, batch):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    fields = ["cell_id", "pair_key", "universe_mode", "status", "scope_label",
+              "survivorship_warning", "pair_status"]
+    schema = pa.schema([(name, pa.string()) for name in fields] + [
+        (name, pa.bool_()) for name in ("g_eligible", "counts_in_denominator", "SURVIVORSHIP_FLAG")
+    ], metadata={b"interface_version": b"ba_interface/v1", b"ba1_batch": batch.encode()})
+    out = data(output / "ba5_cells.parquet")
+    pending = data(output / "ba5_cells.parquet.ba5_pending")
+    with pending.open("wb") as handle, pq.ParquetWriter(handle, schema, compression="zstd") as writer:
+        for number, expected in chunks(config):
+            source = data(output / f"ba1_part_{number:08d}.parquet")
+            rows = list(catalog_rows(expected, read_chunk(source, expected, batch)))
+            writer.write_table(pa.Table.from_pylist(rows, schema=schema))
+    pending.replace(out)
+    return out.name
+
+
+def collect(store, config, output, batch, shards):
+    output = data(output)
+    output.mkdir(parents=True, exist_ok=True)
+    published = set(store.keys("results/"))
+    saved = data(output / "ba5_result.json")
+    previous = json.loads(saved.read_bytes()) if saved.exists() else {}
+    if previous and previous["batch"] != batch:
+        raise ValueError("local result belongs to a different batch")
+    inventory = {}
+    for number, expected in chunks(config):
+        name = f"ba1_part_{number:08d}.parquet"
+        key = "results/" + name
+        target = data(output / name)
+        if key in published:
+            blob = store.get(key, MAX_PART)
+            if target.exists():
+                if digest(target.read_bytes()) != digest(blob):
+                    raise ValueError(f"local checkpoint conflict: {name}")
+            else:
+                candidate = data(output / (name + ".ba5_verify"))
+                atomic(candidate, blob)
+                read_chunk(candidate, expected, batch)
+                candidate.replace(target)
+            inventory[name] = dict(bytes=len(blob), sha256=digest(blob))
+        elif target.exists():
+            blob = target.read_bytes()
+            entry = dict(bytes=len(blob), sha256=digest(blob))
+            if previous.get("checkpoint_manifest", {}).get(name) != entry:
+                raise ValueError(f"local checkpoint missing from verified inventory: {name}")
+            read_chunk(target, expected, batch)
+            inventory[name] = entry
+
+    report = aggregate(config, output, shards, batch)
+    report.update(interface_version="ba_interface/v1", scope_label=SCOPE, g_eligible=False, checkpoint_manifest=inventory, cell_catalog=write_catalog(config, output, batch),
+                  complete=not report["status_counts"].get("missing", 0))
+    atomic(output / "ba5_result.json", encode(report))
+    return report
