@@ -223,9 +223,17 @@ def simulate_coin_weights(
     allow_zero_lag: bool = False,
 ) -> dict[str, Any]:
     """Simulate target weight schedule on a CoinUniversePanel."""
+    if isinstance(lag, bool) or isinstance(fee, bool) or isinstance(haircut, bool):
+        raise TypeError(f"bool is not allowed for lag/fee/haircut: lag={lag!r}, fee={fee!r}, haircut={haircut!r}")
     if lag < 1 and not allow_zero_lag:
         raise ValueError(f"lag must be >= 1 (next-open fill enforced); got lag={lag}")
-    if fee < 0.0 or haircut < 0.0 or haircut >= 1.0:
+    if (
+        not math.isfinite(fee)
+        or fee < 0.0
+        or not math.isfinite(haircut)
+        or haircut < 0.0
+        or haircut >= 1.0
+    ):
         raise ValueError(f"Invalid fee={fee} or haircut={haircut}")
 
     targets = np.asarray(targets, dtype=float)
@@ -452,9 +460,11 @@ def simulate_us_weights(
     allow_zero_lag: bool = False,
 ) -> dict[str, Any]:
     """Simulate US ETF target weight schedule (reuses frozen lane_t_us_etf.simulate)."""
+    if isinstance(lag, bool) or isinstance(fee, bool):
+        raise TypeError(f"bool is not allowed for lag/fee: lag={lag!r}, fee={fee!r}")
     if lag < 1 and not allow_zero_lag:
         raise ValueError(f"lag must be >= 1 (next-open fill enforced); got lag={lag}")
-    if fee < 0.0:
+    if not math.isfinite(fee) or fee < 0.0:
         raise ValueError(f"Invalid fee={fee}")
     targets = np.asarray(targets, dtype=float)
     n_sessions, n_syms = panel.adj_closes.shape
@@ -593,22 +603,147 @@ def _renormalize_null_weights_by_leg(w_batch: np.ndarray, elig_days: np.ndarray)
     return np.where(gross > 1.0, out / np.maximum(gross, 1e-12), out)
 
 
+def compute_circular_null_resolution(
+    days: np.ndarray,
+    *,
+    final_bar: int,
+    lag: int = 1,
+    n_shifts: int = 1000,
+) -> dict[str, Any]:
+    """Compute exact daily signal-clock circular-shift null resolution (aligned with ba1_panel.null_scores)."""
+    days_arr = np.asarray(days, dtype=int)
+    end = int(final_bar) - int(lag)
+    take = (days_arr >= 0) & (days_arr < end)
+    act_days = days_arr[take]
+    if len(act_days) > 1 and not bool(np.all(np.diff(act_days) > 0)):
+        raise ValueError("Signal days must be strictly increasing for circular-shift null")
+    if len(act_days) < 3 or int(n_shifts) < 1:
+        span = max(0, end - int(act_days[0])) if len(act_days) > 0 else 0
+        n_uniq = max(0, span - 1)
+        return {
+            "actionable_count": int(len(act_days)),
+            "first_day": int(act_days[0]) if len(act_days) > 0 else -1,
+            "end_day": int(end),
+            "span_days": int(span),
+            "n_shifts_requested": int(n_shifts),
+            "n_shifts_evaluated": 0,
+            "n_unique_possible_shifts": int(n_uniq),
+            "n_unique_sampled_shifts": 0,
+            "min_achievable_p": 1.0,
+            "null_resolution_warning": True,
+            "null_enumeration": "skipped",
+            "null_axis": "daily_signal_clock",
+        }
+    first = int(act_days[0])
+    span = int(end - first)
+    n_unique_possible = max(0, span - 1)
+    if n_unique_possible < 2:
+        return {
+            "actionable_count": int(len(act_days)),
+            "first_day": first,
+            "end_day": int(end),
+            "span_days": span,
+            "n_shifts_requested": int(n_shifts),
+            "n_shifts_evaluated": 0,
+            "n_unique_possible_shifts": int(n_unique_possible),
+            "n_unique_sampled_shifts": 0,
+            "min_achievable_p": 1.0,
+            "null_resolution_warning": True,
+            "null_enumeration": "skipped",
+            "null_axis": "daily_signal_clock",
+        }
+    req = int(n_shifts)
+    if n_unique_possible >= req:
+        return {
+            "actionable_count": int(len(act_days)),
+            "first_day": first,
+            "end_day": int(end),
+            "span_days": span,
+            "n_shifts_requested": req,
+            "n_shifts_evaluated": req,
+            "n_unique_possible_shifts": int(n_unique_possible),
+            "n_unique_sampled_shifts": req,
+            "min_achievable_p": float(1.0 / (req + 1)),
+            "null_resolution_warning": False,
+            "null_enumeration": "sampled_unique",
+            "null_axis": "daily_signal_clock",
+        }
+    return {
+        "actionable_count": int(len(act_days)),
+        "first_day": first,
+        "end_day": int(end),
+        "span_days": span,
+        "n_shifts_requested": req,
+        "n_shifts_evaluated": int(n_unique_possible),
+        "n_unique_possible_shifts": int(n_unique_possible),
+        "n_unique_sampled_shifts": int(n_unique_possible),
+        "min_achievable_p": float(1.0 / (n_unique_possible + 1)),
+        "null_resolution_warning": True,
+        "null_enumeration": "exhaustive_exact",
+        "null_axis": "daily_signal_clock",
+    }
+
+
+def _build_daily_clock_shift_events(
+    act_days: np.ndarray,
+    *,
+    first: int,
+    span: int,
+    lag: int,
+    shifts: np.ndarray,
+) -> dict[int, tuple[np.ndarray, np.ndarray]]:
+    """Map each fill_day to (path_indices, target_row_indices) under daily-clock circular rotation."""
+    n_steps = len(act_days)
+    n_paths = len(shifts)
+    sh_days = first + (act_days[:, None] - first + shifts[None, :]) % span
+    last_k = np.argmax(sh_days, axis=0)
+    has_first = np.any(sh_days == first, axis=0)
+
+    sig_days = sh_days.ravel()
+    row_ids = np.repeat(np.arange(n_steps, dtype=np.int32), n_paths)
+    path_ids = np.tile(np.arange(n_paths, dtype=np.int32), n_steps)
+
+    miss_paths = np.flatnonzero(~has_first).astype(np.int32)
+    if len(miss_paths) > 0:
+        sig_days = np.concatenate([sig_days, np.full(len(miss_paths), first, dtype=sig_days.dtype)])
+        path_ids = np.concatenate([path_ids, miss_paths])
+        row_ids = np.concatenate([row_ids, last_k[miss_paths].astype(np.int32)])
+
+    fill_days = sig_days + int(lag)
+    order = np.argsort(fill_days, kind="mergesort")
+    f_sorted = fill_days[order]
+    p_sorted = path_ids[order]
+    r_sorted = row_ids[order]
+    uniq_days, starts = np.unique(f_sorted, return_index=True)
+    ends = np.append(starts[1:], len(f_sorted))
+    return {int(d): (p_sorted[s:e], r_sorted[s:e]) for d, s, e in zip(uniq_days, starts, ends)}
+
+
 def _simulate_coin_batch(
     panel: CoinUniversePanel,
     days: np.ndarray,
-    w_batch: np.ndarray,
+    w_batch: np.ndarray | None,
     *,
     fee: float,
     lag: int,
     haircut: float,
+    day_events: dict[int, tuple[np.ndarray, np.ndarray]] | None = None,
+    base_targets: np.ndarray | None = None,
+    n_paths_override: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Vectorized coin path simulator matching simulate_coin_weights open/close bankruptcy & 16-iter solver."""
     n_days_tot = len(panel.opens)
     final = n_days_tot - 1
     n_syms = panel.n_symbols
-    n_paths = int(w_batch.shape[1])
-
-    ii = {int(d) + int(lag): k for k, d in enumerate(days) if 0 <= int(d) + int(lag) < final}
+    if day_events is not None:
+        if base_targets is None or n_paths_override is None:
+            raise ValueError("day_events requires base_targets and n_paths_override")
+        n_paths = int(n_paths_override)
+        ii: dict[int, int] = {}
+    else:
+        assert w_batch is not None
+        n_paths = int(w_batch.shape[1])
+        ii = {int(d) + int(lag): k for k, d in enumerate(days) if 0 <= int(d) + int(lag) < final}
     delist_map: dict[int, list[int]] = {}
     for col, dd in enumerate(panel.delist_day):
         if dd is not None and 0 <= dd < final:
@@ -657,12 +792,50 @@ def _simulate_coin_batch(
                 break
             nav_open = nav_open[~open_fail]
 
-        if day in ii:
+        if day_events is not None:
+            if day in day_events:
+                good = tradable[day] & np.isfinite(opens[day]) & (opens[day] > 0.0)
+                if good.any():
+                    ev_paths, ev_rows = day_events[day]
+                    live_mask = alive[ev_paths]
+                    if live_mask.any():
+                        p_idx = ev_paths[live_mask]
+                        r_idx = ev_rows[live_mask]
+                        sig_day = day - int(lag)
+                        assert base_targets is not None
+                        tw_norm = _renormalize_null_weights_by_leg(
+                            base_targets[r_idx][None, :, :], panel.eligible[sig_day : sig_day + 1]
+                        )[0]
+                        cur_a = qty[p_idx] * op
+                        nav_o = cash[p_idx] + cur_a.sum(axis=1)
+                        cur_w = cur_a / nav_o[:, None]
+                        locked_w = np.abs(cur_w[:, ~good]).sum(axis=1)
+                        tw_g = tw_norm[:, good]
+                        desired_w = cur_w.copy()
+                        rem = np.ones(len(nav_o), dtype=float)
+                        for _ in range(16):
+                            desired_w[:, good] = np.maximum(0.0, rem - locked_w)[:, None] * tw_g
+                            fee_drag = fee * np.abs(desired_w - cur_w).sum(axis=1)
+                            upd = 1.0 - fee_drag
+                            if np.all(np.abs(upd - rem) <= 1e-12):
+                                rem = upd
+                                break
+                            rem = upd
+                        desired_w[:, good] = np.maximum(0.0, rem - locked_w)[:, None] * tw_g
+                        desired_notional = desired_w * nav_o[:, None]
+                        delta = desired_notional - cur_a
+                        traded = np.abs(delta).sum(axis=1)
+                        cash[p_idx] -= delta.sum(axis=1) + fee * traded
+                        new_q = qty[p_idx].copy()
+                        new_q[:, good] = desired_notional[:, good] / op[good]
+                        qty[p_idx] = new_q
+        elif day in ii:
             good = tradable[day] & np.isfinite(opens[day]) & (opens[day] > 0.0)
             if good.any():
                 cur_a = qty[alive] * op
                 cur_w = cur_a / nav_open[:, None]
                 locked_w = np.abs(cur_w[:, ~good]).sum(axis=1)
+                assert w_batch is not None
                 tw_g = w_batch[ii[day], alive][:, good]
                 desired_w = cur_w.copy()
                 rem = np.ones(len(nav_open), dtype=float)
@@ -722,21 +895,24 @@ def circular_shift_null_coin(
     seed: int = 20261207,
     haircut: float = 0.0,
 ) -> dict[str, Any]:
-    """Vectorized circular-shift null test matching observed bankruptcy & leg exposures."""
+    """Vectorized daily signal-clock circular-shift null test matching observed bankruptcy & leg exposures."""
     obs = simulate_coin_weights(panel, days, targets, fee=fee, lag=lag, haircut=haircut)
     obs_failed = bool(obs["failed"])
     obs_net = -1.0 if obs_failed else float(obs["metrics"]["net_return"])
     obs_sh = -10.0 if obs_failed else float(obs["metrics"]["sharpe"])
 
-    n_steps = len(days)
-    n_unique_possible = max(0, n_steps - 1)
-    if n_steps < 3 or n_shifts < 1:
+    final_bar = len(panel.opens) - 1
+    res_info = compute_circular_null_resolution(days, final_bar=final_bar, lag=lag, n_shifts=n_shifts)
+    if res_info["null_enumeration"] == "skipped":
         return {
             "n_shifts": 0,
-            "n_unique_possible_shifts": n_unique_possible,
+            "n_shifts_requested": int(n_shifts),
+            "n_unique_possible_shifts": int(res_info["n_unique_possible_shifts"]),
             "n_unique_sampled_shifts": 0,
             "min_achievable_p": 1.0,
             "null_resolution_warning": True,
+            "null_enumeration": "skipped",
+            "null_axis": "daily_signal_clock",
             "null_skipped": True,
             "emp_p_net": 1.0,
             "emp_p_sharpe": 1.0,
@@ -746,25 +922,37 @@ def circular_shift_null_coin(
             "z_sharpe": 0.0,
         }
 
+    days_arr = np.asarray(days, dtype=int)
+    targets_arr = np.asarray(targets, dtype=float)
+    end = int(res_info["end_day"])
+    take = (days_arr >= 0) & (days_arr < end)
+    act_days = days_arr[take]
+    act_targets = targets_arr[take]
+    first = int(res_info["first_day"])
+    span = int(res_info["span_days"])
+    n_unique_possible = int(res_info["n_unique_possible_shifts"])
+
     rng = np.random.default_rng(seed)
-    if n_unique_possible >= n_shifts:
-        shifts = rng.choice(np.arange(1, n_steps, dtype=int), size=n_shifts, replace=False)
-        n_unique_sampled = int(n_shifts)
-        min_achievable_p = float(1.0 / (n_shifts + 1))
-        resolution_warning = False
+    if res_info["null_enumeration"] == "sampled_unique":
+        shifts = rng.choice(np.arange(1, span, dtype=int), size=int(n_shifts), replace=False)
     else:
-        shifts = rng.integers(1, n_steps, size=n_shifts)
-        n_unique_sampled = int(len(np.unique(shifts)))
-        min_achievable_p = float(1.0 / (n_unique_possible + 1))
-        resolution_warning = True
+        shifts = np.arange(1, span, dtype=int)
+    n_eval = int(len(shifts))
+    min_achievable_p = float(res_info["min_achievable_p"])
+    resolution_warning = bool(res_info["null_resolution_warning"])
 
-    # Build shifted target cube: (n_steps, n_shifts, n_syms)
-    idx_grid = (np.arange(n_steps)[:, None] - shifts[None, :]) % n_steps
-    w_batch = targets[idx_grid]
-    elig_days = panel.eligible[days]
-    w_batch = _renormalize_null_weights_by_leg(w_batch, elig_days)
-
-    nav, failed = _simulate_coin_batch(panel, days, w_batch, fee=fee, lag=lag, haircut=haircut)
+    day_events = _build_daily_clock_shift_events(act_days, first=first, span=span, lag=lag, shifts=shifts)
+    nav, failed = _simulate_coin_batch(
+        panel,
+        act_days,
+        None,
+        fee=fee,
+        lag=lag,
+        haircut=haircut,
+        day_events=day_events,
+        base_targets=act_targets,
+        n_paths_override=n_eval,
+    )
 
     null_nets = np.where((~failed) & (nav[-1] > 0.0), nav[-1] / np.maximum(nav[0], 1e-12) - 1.0, -1.0)
     prev = nav[:-1]
@@ -773,20 +961,22 @@ def circular_shift_null_coin(
     null_sh = np.divide(math.sqrt(365.0) * rets.mean(axis=0), sd, out=np.zeros_like(sd), where=sd > 1e-12)
     null_sh[failed] = -10.0
 
-    raw_emp_p_net = float((int((null_nets >= obs_net - 1e-12).sum()) + 1) / (n_shifts + 1))
-    raw_emp_p_sh = float((int((null_sh >= obs_sh - 1e-12).sum()) + 1) / (n_shifts + 1))
-    # Conservative exact-resolution floor: p-value cannot fall below 1 / (n_unique_possible + 1)
+    raw_emp_p_net = float((int((null_nets >= obs_net - 1e-12).sum()) + 1) / (n_eval + 1))
+    raw_emp_p_sh = float((int((null_sh >= obs_sh - 1e-12).sum()) + 1) / (n_eval + 1))
     emp_p_net = float(max(raw_emp_p_net, min_achievable_p))
     emp_p_sh = float(max(raw_emp_p_sh, min_achievable_p))
     sh_mean = float(null_sh.mean())
-    sh_sd = float(null_sh.std(ddof=1)) if n_shifts > 1 else 0.0
+    sh_sd = float(null_sh.std(ddof=1)) if n_eval > 1 else 0.0
     z_sh = float((obs_sh - sh_mean) / sh_sd) if sh_sd > 1e-12 else 0.0
     return {
-        "n_shifts": int(n_shifts),
-        "n_unique_possible_shifts": int(n_unique_possible),
-        "n_unique_sampled_shifts": n_unique_sampled,
+        "n_shifts": n_eval,
+        "n_shifts_requested": int(n_shifts),
+        "n_unique_possible_shifts": n_unique_possible,
+        "n_unique_sampled_shifts": n_eval,
         "min_achievable_p": min_achievable_p,
         "null_resolution_warning": resolution_warning,
+        "null_enumeration": str(res_info["null_enumeration"]),
+        "null_axis": "daily_signal_clock",
         "null_skipped": False,
         "emp_p_net": emp_p_net,
         "emp_p_sharpe": emp_p_sh,
@@ -800,17 +990,27 @@ def circular_shift_null_coin(
 def _simulate_us_batch(
     panel: UsEtfUniversePanel,
     days: np.ndarray,
-    w_batch: np.ndarray,
+    w_batch: np.ndarray | None,
     *,
     fee: float,
     lag: int,
+    day_events: dict[int, tuple[np.ndarray, np.ndarray]] | None = None,
+    base_targets: np.ndarray | None = None,
+    n_paths_override: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Vectorized US ETF path simulator matching frozen lane_t_us_etf.simulate accounting & open-NAV solvency."""
     o = panel.adj_opens.to_numpy(dtype=float)
     c = panel.adj_closes.to_numpy(dtype=float)
     n_sessions, n_syms = c.shape
-    n_paths = int(w_batch.shape[1])
-    ii = {int(d) + int(lag): k for k, d in enumerate(days) if 0 <= int(d) + int(lag) < n_sessions - 1}
+    if day_events is not None:
+        if base_targets is None or n_paths_override is None:
+            raise ValueError("day_events requires base_targets and n_paths_override")
+        n_paths = int(n_paths_override)
+        ii: dict[int, int] = {}
+    else:
+        assert w_batch is not None
+        n_paths = int(w_batch.shape[1])
+        ii = {int(d) + int(lag): k for k, d in enumerate(days) if 0 <= int(d) + int(lag) < n_sessions - 1}
 
     cash = np.ones(n_paths, dtype=float)
     qty = np.zeros((n_paths, n_syms), dtype=float)
@@ -847,7 +1047,35 @@ def _simulate_us_batch(
                 break
             nav_open = nav_open[~open_fail]
 
-        if day in ii:
+        if day_events is not None:
+            if day in day_events:
+                ev_paths, ev_rows = day_events[day]
+                live_mask = alive[ev_paths]
+                if live_mask.any():
+                    p_idx = ev_paths[live_mask]
+                    r_idx = ev_rows[live_mask]
+                    assert base_targets is not None
+                    tw = base_targets[r_idx]
+                    cur = qty[p_idx] * o[day]
+                    nav_o = cash[p_idx] + cur.sum(axis=1)
+                    cur_w = cur / nav_o[:, None]
+                    is_first = ~started[p_idx]
+                    rem = np.ones(len(nav_o), dtype=float)
+                    for _ in range(32):
+                        upd = 1.0 - fee * np.abs(rem[:, None] * tw - cur_w).sum(axis=1)
+                        if np.all(np.abs(upd - rem) <= 1e-13):
+                            rem = upd
+                            break
+                        rem = upd
+                    des = tw * (rem * nav_o)[:, None]
+                    if is_first.any():
+                        des[is_first] = tw[is_first] * (nav_o[is_first] / (1.0 + fee))[:, None]
+                    traded = np.abs(des - cur).sum(axis=1)
+                    cash[p_idx] = nav_o - des.sum(axis=1) - fee * traded
+                    qty[p_idx] = des / o[day]
+                    started[p_idx] = True
+        elif day in ii:
+            assert w_batch is not None
             tw = w_batch[ii[day], alive]
             cur = qty[alive] * o[day]
             cur_w = cur / nav_open[:, None]
@@ -891,21 +1119,24 @@ def circular_shift_null_us(
     n_shifts: int = 1000,
     seed: int = 20261207,
 ) -> dict[str, Any]:
-    """Vectorized circular-shift null test on US ETF panel."""
+    """Vectorized daily signal-clock circular-shift null test on US ETF panel."""
     obs = simulate_us_weights(panel, days, targets, fee=fee, lag=lag)
     obs_failed = bool(obs["failed"])
     obs_net = -1.0 if obs_failed else float(obs["metrics"]["net_return"])
     obs_sh = -10.0 if obs_failed else float(obs["metrics"]["sharpe"])
 
-    n_steps = len(days)
-    n_unique_possible = max(0, n_steps - 1)
-    if n_steps < 3 or n_shifts < 1:
+    final_bar = int(panel.adj_closes.shape[0]) - 1
+    res_info = compute_circular_null_resolution(days, final_bar=final_bar, lag=lag, n_shifts=n_shifts)
+    if res_info["null_enumeration"] == "skipped":
         return {
             "n_shifts": 0,
-            "n_unique_possible_shifts": n_unique_possible,
+            "n_shifts_requested": int(n_shifts),
+            "n_unique_possible_shifts": int(res_info["n_unique_possible_shifts"]),
             "n_unique_sampled_shifts": 0,
             "min_achievable_p": 1.0,
             "null_resolution_warning": True,
+            "null_enumeration": "skipped",
+            "null_axis": "daily_signal_clock",
             "null_skipped": True,
             "emp_p_net": 1.0,
             "emp_p_sharpe": 1.0,
@@ -915,21 +1146,36 @@ def circular_shift_null_us(
             "z_sharpe": 0.0,
         }
 
-    rng = np.random.default_rng(seed)
-    if n_unique_possible >= n_shifts:
-        shifts = rng.choice(np.arange(1, n_steps, dtype=int), size=n_shifts, replace=False)
-        n_unique_sampled = int(n_shifts)
-        min_achievable_p = float(1.0 / (n_shifts + 1))
-        resolution_warning = False
-    else:
-        shifts = rng.integers(1, n_steps, size=n_shifts)
-        n_unique_sampled = int(len(np.unique(shifts)))
-        min_achievable_p = float(1.0 / (n_unique_possible + 1))
-        resolution_warning = True
-    idx_grid = (np.arange(n_steps)[:, None] - shifts[None, :]) % n_steps
-    w_batch = targets[idx_grid]  # (n_steps, n_shifts, N)
+    days_arr = np.asarray(days, dtype=int)
+    targets_arr = np.asarray(targets, dtype=float)
+    end = int(res_info["end_day"])
+    take = (days_arr >= 0) & (days_arr < end)
+    act_days = days_arr[take]
+    act_targets = targets_arr[take]
+    first = int(res_info["first_day"])
+    span = int(res_info["span_days"])
+    n_unique_possible = int(res_info["n_unique_possible_shifts"])
 
-    nav, failed = _simulate_us_batch(panel, days, w_batch, fee=fee, lag=lag)
+    rng = np.random.default_rng(seed)
+    if res_info["null_enumeration"] == "sampled_unique":
+        shifts = rng.choice(np.arange(1, span, dtype=int), size=int(n_shifts), replace=False)
+    else:
+        shifts = np.arange(1, span, dtype=int)
+    n_eval = int(len(shifts))
+    min_achievable_p = float(res_info["min_achievable_p"])
+    resolution_warning = bool(res_info["null_resolution_warning"])
+
+    day_events = _build_daily_clock_shift_events(act_days, first=first, span=span, lag=lag, shifts=shifts)
+    nav, failed = _simulate_us_batch(
+        panel,
+        act_days,
+        None,
+        fee=fee,
+        lag=lag,
+        day_events=day_events,
+        base_targets=act_targets,
+        n_paths_override=n_eval,
+    )
 
     null_nets = np.where((~failed) & (nav[-1] > 0.0), nav[-1] / np.maximum(nav[0], 1e-12) - 1.0, -1.0)
     prev = nav[:-1]
@@ -938,19 +1184,22 @@ def circular_shift_null_us(
     null_sh = np.divide(math.sqrt(252.0) * rets.mean(axis=0), sd, out=np.zeros_like(sd), where=sd > 1e-12)
     null_sh[failed] = -10.0
 
-    raw_emp_p_net = float((int((null_nets >= obs_net - 1e-12).sum()) + 1) / (n_shifts + 1))
-    raw_emp_p_sh = float((int((null_sh >= obs_sh - 1e-12).sum()) + 1) / (n_shifts + 1))
+    raw_emp_p_net = float((int((null_nets >= obs_net - 1e-12).sum()) + 1) / (n_eval + 1))
+    raw_emp_p_sh = float((int((null_sh >= obs_sh - 1e-12).sum()) + 1) / (n_eval + 1))
     emp_p_net = float(max(raw_emp_p_net, min_achievable_p))
     emp_p_sh = float(max(raw_emp_p_sh, min_achievable_p))
     sh_mean = float(null_sh.mean())
-    sh_sd = float(null_sh.std(ddof=1)) if n_shifts > 1 else 0.0
+    sh_sd = float(null_sh.std(ddof=1)) if n_eval > 1 else 0.0
     z_sh = float((obs_sh - sh_mean) / sh_sd) if sh_sd > 1e-12 else 0.0
     return {
-        "n_shifts": int(n_shifts),
-        "n_unique_possible_shifts": int(n_unique_possible),
-        "n_unique_sampled_shifts": n_unique_sampled,
+        "n_shifts": n_eval,
+        "n_shifts_requested": int(n_shifts),
+        "n_unique_possible_shifts": n_unique_possible,
+        "n_unique_sampled_shifts": n_eval,
         "min_achievable_p": min_achievable_p,
         "null_resolution_warning": resolution_warning,
+        "null_enumeration": str(res_info["null_enumeration"]),
+        "null_axis": "daily_signal_clock",
         "null_skipped": False,
         "emp_p_net": emp_p_net,
         "emp_p_sharpe": emp_p_sh,
@@ -1286,14 +1535,26 @@ def _verify_cell_contract(
     ):
         if isinstance(_field_val, bool):
             raise TypeError(f"bool is not allowed for cell.{_field_name}: {_field_val!r}")
+        if not isinstance(_field_val, (int, float, np.integer, np.floating)):
+            raise TypeError(f"Non-numeric value for cell.{_field_name}: {_field_val!r}")
     if cell.cost_mult <= 0.0 or not math.isfinite(cell.cost_mult):
         raise ValueError(f"Invalid cost_mult={cell.cost_mult}")
-    if cell.lag < 1:
-        raise ValueError(f"lag must be >= 1; got {cell.lag}")
+    if cell.lag < 1 or not math.isfinite(float(cell.lag)) or float(int(cell.lag)) != float(cell.lag):
+        raise ValueError(f"lag must be an integer >= 1; got {cell.lag}")
     if cell.delist_haircut < 0.0 or cell.delist_haircut >= 1.0 or not math.isfinite(cell.delist_haircut):
         raise ValueError(f"Invalid delist_haircut={cell.delist_haircut}")
     if cell.min_qvol_usd < 0.0 or not math.isfinite(cell.min_qvol_usd):
         raise ValueError(f"Invalid min_qvol_usd={cell.min_qvol_usd}")
+    if not isinstance(cell.params, dict):
+        raise TypeError(f"cell.params must be a dict, got {type(cell.params).__name__}")
+    for req_key in spec.axes:
+        if req_key not in cell.params:
+            raise KeyError(f"Missing required parameter {req_key!r} for plugin {spec.name}")
+        if cell.params[req_key] is None:
+            raise TypeError(f"Parameter {req_key!r} for plugin {spec.name} cannot be None")
+    step_val = int(spec.step_fn(cell.params))
+    if step_val < 1:
+        raise ValueError(f"Invalid rebalance step {step_val} for plugin {spec.name}")
 
     canonical = make_cell_spec(
         market=cell.market,
@@ -1467,6 +1728,43 @@ def evaluate_cell(
     return record
 
 
+def _safe_json_float(val: Any, default: float = 0.0) -> float:
+    """Coerce numeric value to a finite JSON-safe float (never NaN/Inf/bool)."""
+    if isinstance(val, bool):
+        return default
+    try:
+        fval = float(val)
+    except (TypeError, ValueError):
+        return default
+    return fval if math.isfinite(fval) else default
+
+
+def _safe_json_int(val: Any, default: int = 0) -> int:
+    """Coerce numeric value to a JSON-safe int (never NaN/Inf/bool)."""
+    if isinstance(val, bool):
+        return default
+    try:
+        fval = float(val)
+        if not math.isfinite(fval):
+            return default
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _sanitize_json_params(params: Any) -> dict[str, Any]:
+    """Return a JSON-safe dict copy of params with non-finite floats normalized to None."""
+    if not isinstance(params, dict):
+        return {}
+    clean: dict[str, Any] = {}
+    for k, v in params.items():
+        if isinstance(v, (float, np.floating)) and not math.isfinite(float(v)):
+            clean[str(k)] = None
+        else:
+            clean[str(k)] = v
+    return clean
+
+
 def _build_error_record(
     cell: CellSpec,
     spec: BatchPluginSpec | None,
@@ -1474,27 +1772,28 @@ def _build_error_record(
     exc: Exception,
     error_stage: str,
 ) -> dict[str, Any]:
-    """Emit a canonical denominator-counted ERROR record for pre-validation or execution failure."""
+    """Emit a canonical denominator-counted ERROR record safe for json.dumps(allow_nan=False)."""
+    safe_fee = _safe_json_float(fee, default=0.0)
     return {
         "interface_version": INTERFACE_VERSION,
-        "cell_id": cell.cell_id,
-        "pair_key": cell.pair_key,
-        "market": cell.market,
-        "plugin": cell.plugin,
+        "cell_id": str(cell.cell_id),
+        "pair_key": str(cell.pair_key),
+        "market": str(cell.market),
+        "plugin": str(cell.plugin),
         "family_id": "" if spec is None else spec.family_id,
         "category": "" if spec is None else spec.category,
-        "universe_mode": cell.universe_mode,
+        "universe_mode": str(cell.universe_mode),
         "scope_label": "TRAIN_ONLY_NOT_G",
         "g_eligible": False,
         "survivorship_warning": (
             "SURVIVOR_ONLY_EXPLORATORY_ONLY" if cell.universe_mode == "survivor_only" else None
         ),
-        "params": dict(cell.params),
-        "cost_mult": float(cell.cost_mult) if not isinstance(cell.cost_mult, bool) else 0.0,
-        "fee_bps": float(fee * 10_000.0),
-        "lag": int(cell.lag) if not isinstance(cell.lag, bool) else 0,
-        "min_qvol_usd": float(cell.min_qvol_usd) if not isinstance(cell.min_qvol_usd, bool) else 0.0,
-        "delist_haircut": float(cell.delist_haircut) if not isinstance(cell.delist_haircut, bool) else 0.0,
+        "params": _sanitize_json_params(cell.params),
+        "cost_mult": _safe_json_float(cell.cost_mult, default=0.0),
+        "fee_bps": float(safe_fee * 10_000.0),
+        "lag": _safe_json_int(cell.lag, default=0),
+        "min_qvol_usd": _safe_json_float(cell.min_qvol_usd, default=0.0),
+        "delist_haircut": _safe_json_float(cell.delist_haircut, default=0.0),
         "status": "ERROR",
         "error_stage": error_stage,
         "error_type": type(exc).__name__,
@@ -1520,10 +1819,13 @@ def _build_error_record(
         "oos_checks": {"time_oos_pass": False, "symbol_oos_pass": False, "concentration_pass": False},
         "null_stats": {
             "n_shifts": 0,
+            "n_shifts_requested": 0,
             "n_unique_possible_shifts": 0,
             "n_unique_sampled_shifts": 0,
             "min_achievable_p": 1.0,
             "null_resolution_warning": True,
+            "null_enumeration": "skipped",
+            "null_axis": "daily_signal_clock",
             "null_skipped": True,
             "emp_p_net": 1.0,
             "emp_p_sharpe": 1.0,
@@ -1546,16 +1848,17 @@ def evaluate_cell_safe(
     Batch/smoke runs via evaluate_cell_safe() record every attempted cell in the denominator.
     """
     base_fee = COIN_BASE_FEE if cell.market == "coin" else US_BASE_FEE
-    fee = base_fee * (float(cell.cost_mult) if not isinstance(cell.cost_mult, bool) else 1.0)
+    fee = base_fee * _safe_json_float(cell.cost_mult, default=1.0)
     spec: BatchPluginSpec | None = None
     try:
         spec = get_plugin(cell.plugin)
         _verify_cell_contract(cell, spec, panel)
+        fee = base_fee * float(cell.cost_mult)
     except (KeyError, TypeError, ValueError) as exc:
         return _build_error_record(cell, spec, fee, exc, error_stage="pre_validation")
     try:
         return evaluate_cell(cell, panel, n_null_shifts=n_null_shifts, seed=seed, run_oos_checks=run_oos_checks)
-    except (ValueError, ArithmeticError, FloatingPointError, RuntimeError) as exc:
+    except (KeyError, TypeError, ValueError, ArithmeticError, FloatingPointError, RuntimeError) as exc:
         return _build_error_record(cell, spec, fee, exc, error_stage="execution")
 
 
@@ -1571,6 +1874,11 @@ def evaluate_cell_with_stress(
 
     All 3 evaluated cells carry counts_in_denominator=True and are returned in all_records.
     """
+    if isinstance(base_cell.cost_mult, bool) or isinstance(base_cell.lag, bool):
+        raise TypeError(
+            f"bool is not allowed for base_cell.cost_mult/lag: "
+            f"cost_mult={base_cell.cost_mult!r}, lag={base_cell.lag!r}"
+        )
     if not math.isclose(base_cell.cost_mult, 1.0, abs_tol=1e-12) or int(base_cell.lag) != 1:
         raise ValueError("evaluate_cell_with_stress expects a base cell with cost_mult=1.0, lag=1")
     cost2_cell = make_cell_spec(

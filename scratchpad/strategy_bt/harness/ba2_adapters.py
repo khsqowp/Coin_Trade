@@ -17,9 +17,10 @@ import pandas as pd
 from ba2_eval import (
     COIN_BASE_FEE,
     US_BASE_FEE,
-    _renormalize_null_weights_by_leg,
+    _build_daily_clock_shift_events,
     _simulate_coin_batch,
     _simulate_us_batch,
+    compute_circular_null_resolution,
     simulate_coin_static_ew,
     simulate_coin_weights,
     simulate_us_60_40,
@@ -31,6 +32,7 @@ from ba2_eval import (
 from ba2_loaders import (
     COIN_TRAIN_CUTOFF,
     INTERFACE_VERSION,
+    SEALED_START,
     US_TRAIN_CUTOFF,
     CoinUniversePanel,
     UsEtfUniversePanel,
@@ -335,8 +337,15 @@ def evaluate_ba1_cell(
         raise ValueError(f"Unsupported BA1 market for BA2 adapter: {ba1_market!r}")
     ba2_market = BA1_MARKET_TO_BA2[ba1_market]
     cutoff = COIN_TRAIN_CUTOFF if ba2_market == "coin" else US_TRAIN_CUTOFF
-    if str(ba1_cell["train_end"]) > cutoff:
-        raise ValueError(f"TRAIN cutoff exceeded: {ba1_cell['train_end']} > {cutoff}")
+    te_raw = str(ba1_cell["train_end"]).strip()
+    te_ts = pd.Timestamp(te_raw)
+    if pd.isna(te_ts):
+        raise ValueError(f"Invalid train_end timestamp: {ba1_cell['train_end']!r}")
+    te_naive = te_ts.tz_convert("UTC").tz_localize(None) if te_ts.tzinfo is not None else te_ts
+    if te_naive >= pd.Timestamp(SEALED_START):
+        raise ValueError(f"Sealed train_end blocked: {ba1_cell['train_end']!r} >= {SEALED_START}")
+    if te_naive > pd.Timestamp(cutoff):
+        raise ValueError(f"TRAIN cutoff exceeded: {ba1_cell['train_end']!r} > {cutoff}")
 
     spec = get_plugin(str(ba1_cell["family"]))
     if spec.market != ba2_market:
@@ -371,14 +380,30 @@ def evaluate_ba1_cell(
         obs_net = float(sim["metrics"]["net_return"])
 
         rng = np.random.default_rng(seed)
-        n_steps = len(days)
-        if n_steps < 3:
+        final_bar = len(panel.opens) - 1
+        res_info = compute_circular_null_resolution(days, final_bar=final_bar, lag=lag, n_shifts=int(null_draws))
+        if res_info["null_enumeration"] == "skipped":
             raise ValueError("insufficient rebalance steps for circular-shift null")
-        shifts = rng.integers(1, n_steps, size=int(null_draws))
-        idx_grid = (np.arange(n_steps)[:, None] - shifts[None, :]) % n_steps
-        w_batch = _renormalize_null_weights_by_leg(weights[idx_grid], panel.eligible[days])
+        act_mask = (days >= 0) & (days < int(res_info["end_day"]))
+        act_days = days[act_mask]
+        act_weights = weights[act_mask]
+        span = int(res_info["span_days"])
+        first = int(res_info["first_day"])
+        if res_info["null_enumeration"] == "sampled_unique":
+            shifts = rng.choice(np.arange(1, span, dtype=int), size=int(null_draws), replace=False)
+        else:
+            shifts = rng.integers(1, span, size=int(null_draws))
+        day_events = _build_daily_clock_shift_events(act_days, first=first, span=span, lag=lag, shifts=shifts)
         null_nav, null_failed = _simulate_coin_batch(
-            panel, days, w_batch, fee=fee, lag=lag, haircut=delist_haircut
+            panel,
+            act_days,
+            None,
+            fee=fee,
+            lag=lag,
+            haircut=delist_haircut,
+            day_events=day_events,
+            base_targets=act_weights,
+            n_paths_override=int(len(shifts)),
         )
         null_nets = np.where((~null_failed) & (null_nav[-1] > 0.0), null_nav[-1] / null_nav[0] - 1.0, -1.0)
         null_excess = [float(x - bench_net) for x in null_nets]
@@ -403,13 +428,30 @@ def evaluate_ba1_cell(
         obs_net = float(sim["metrics"]["net_return"])
 
         rng = np.random.default_rng(seed)
-        n_steps = len(days)
-        if n_steps < 3:
+        final_bar = int(panel.adj_closes.shape[0]) - 1
+        res_info = compute_circular_null_resolution(days, final_bar=final_bar, lag=lag, n_shifts=int(null_draws))
+        if res_info["null_enumeration"] == "skipped":
             raise ValueError("insufficient rebalance steps for circular-shift null")
-        shifts = rng.integers(1, n_steps, size=int(null_draws))
-        idx_grid = (np.arange(n_steps)[:, None] - shifts[None, :]) % n_steps
-        w_batch = weights[idx_grid]
-        null_nav, null_failed = _simulate_us_batch(panel, days, w_batch, fee=fee, lag=lag)
+        act_mask = (days >= 0) & (days < int(res_info["end_day"]))
+        act_days = days[act_mask]
+        act_weights = weights[act_mask]
+        span = int(res_info["span_days"])
+        first = int(res_info["first_day"])
+        if res_info["null_enumeration"] == "sampled_unique":
+            shifts = rng.choice(np.arange(1, span, dtype=int), size=int(null_draws), replace=False)
+        else:
+            shifts = rng.integers(1, span, size=int(null_draws))
+        day_events = _build_daily_clock_shift_events(act_days, first=first, span=span, lag=lag, shifts=shifts)
+        null_nav, null_failed = _simulate_us_batch(
+            panel,
+            act_days,
+            None,
+            fee=fee,
+            lag=lag,
+            day_events=day_events,
+            base_targets=act_weights,
+            n_paths_override=int(len(shifts)),
+        )
         null_nets = np.where((~null_failed) & (null_nav[-1] > 0.0), null_nav[-1] / null_nav[0] - 1.0, -1.0)
         null_excess = [float(x - bench_net) for x in null_nets]
 

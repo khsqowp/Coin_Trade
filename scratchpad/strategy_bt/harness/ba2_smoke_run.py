@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 from hashlib import sha256
 import json
+import math
 from pathlib import Path
 import sys
 from typing import Any
@@ -70,11 +71,15 @@ def apply_batch_post_processing(
         n_shifts_val = int(ns.get("n_shifts", 0))
         null_min_shifts_ok = bool(n_shifts_val >= int(min_null_shifts))
         null_res_warn = bool(ns.get("null_resolution_warning", True))
+        n_unique_possible = int(ns.get("n_unique_possible_shifts", 0))
         n_unique_sampled = int(ns.get("n_unique_sampled_shifts", 0))
         min_ach_p = float(ns.get("min_achievable_p", 1.0))
+        required_unique = max(int(min_unique_shifts), int(min_null_shifts))
         null_resolution_ok = bool(
             not null_res_warn
-            and n_unique_sampled >= int(min_unique_shifts)
+            and n_unique_possible >= required_unique
+            and n_unique_sampled >= required_unique
+            and math.isfinite(min_ach_p)
             and min_ach_p <= 0.05
         )
         null_ok = (

@@ -463,10 +463,11 @@ class TestFX2Regressions(unittest.TestCase):
         days = np.arange(spec.warmup, syn.n_complete, 7, dtype=int)
         w = spec.weights_fn(syn, days, spec.default_params)
         null = ba2_eval.circular_shift_null_coin(syn, days, w, fee=ba2_eval.COIN_BASE_FEE, lag=1, n_shifts=100, seed=5)
-        self.assertEqual(null["n_unique_possible_shifts"], len(days) - 1)
+        expected_span_shifts = (syn.n_complete - 1) - int(days[0]) - 1
+        self.assertEqual(null["n_unique_possible_shifts"], expected_span_shifts)
         self.assertIn("n_unique_sampled_shifts", null)
         self.assertIn("null_resolution_warning", null)
-        self.assertTrue(null["null_resolution_warning"])  # 100 > len(days)-1
+        self.assertTrue(null["null_resolution_warning"])  # 100 > daily-clock unique shifts
 
         # Stress gate helper must exist and evaluate base + 2x cost + lag=2
         self.assertTrue(hasattr(ba2_eval, "evaluate_cell_with_stress"))

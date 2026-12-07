@@ -262,14 +262,21 @@ class TestBA2MutationAndDeterminism(unittest.TestCase):
         self.assertGreater(d1["dsr"], d10["dsr"])
         self.assertGreater(d10["dsr"], d1000["dsr"])
 
-        # Constant-weight strategy circular-shift null -> emp_p == 1.0
+        # Constant-weight daily-rebalanced strategy circular-shift null -> exact emp_p == 1.0
         syn = make_synthetic_coin_panel(n_days=90, n_survivors=6, n_delisted=0, seed=7, mode="survivor_only")
-        days = np.arange(30, syn.n_complete, 5, dtype=int)
-        const_w = np.zeros((len(days), syn.n_symbols), dtype=float)
-        const_w[:, 0] = 0.5
-        null_res = circular_shift_null_coin(syn, days, const_w, fee=COIN_BASE_FEE, lag=1, n_shifts=40, seed=9)
+        days_1d = np.arange(30, syn.n_complete, 1, dtype=int)
+        const_w_1d = np.zeros((len(days_1d), syn.n_symbols), dtype=float)
+        const_w_1d[:, 0] = 0.5
+        null_res = circular_shift_null_coin(syn, days_1d, const_w_1d, fee=COIN_BASE_FEE, lag=1, n_shifts=40, seed=9)
         self.assertAlmostEqual(null_res["emp_p_net"], 1.0, places=12)
         self.assertAlmostEqual(null_res["emp_p_sharpe"], 1.0, places=12)
+        # Multi-day constant-weight schedule under daily-clock shift remains strictly non-significant
+        days_5d = np.arange(30, syn.n_complete, 5, dtype=int)
+        const_w_5d = np.zeros((len(days_5d), syn.n_symbols), dtype=float)
+        const_w_5d[:, 0] = 0.5
+        null_res_5d = circular_shift_null_coin(syn, days_5d, const_w_5d, fee=COIN_BASE_FEE, lag=1, n_shifts=40, seed=9)
+        self.assertGreater(null_res_5d["emp_p_net"], 0.10)
+        self.assertGreater(null_res_5d["emp_p_sharpe"], 0.10)
 
 
 if __name__ == "__main__":

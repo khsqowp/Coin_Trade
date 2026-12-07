@@ -296,24 +296,15 @@ class TestFX4SA4AndSA3Regressions(unittest.TestCase):
                 {"closes": orig_closes, "index_ms": idx},
                 {"last_open_ms": end_ms},
             )
-            read_counts: dict[Path, int] = {}
-            real_read_bytes = Path.read_bytes
-            real_read_text = Path.read_text
+            open_counts: dict[Path, int] = {}
+            real_path_open = Path.open
 
-            def counting_read_bytes(p: Path) -> bytes:
+            def counting_open(p: Path, *args, **kwargs):
                 rp = p.resolve()
-                read_counts[rp] = read_counts.get(rp, 0) + 1
-                return real_read_bytes(p)
+                open_counts[rp] = open_counts.get(rp, 0) + 1
+                return real_path_open(p, *args, **kwargs)
 
-            def counting_read_text(p: Path, *args, **kwargs) -> str:
-                rp = p.resolve()
-                read_counts[rp] = read_counts.get(rp, 0) + 1
-                return real_read_text(p, *args, **kwargs)
-
-            with (
-                mock.patch.object(Path, "read_bytes", autospec=True, side_effect=counting_read_bytes),
-                mock.patch.object(Path, "read_text", autospec=True, side_effect=counting_read_text),
-            ):
+            with mock.patch.object(Path, "open", autospec=True, side_effect=counting_open):
                 verified = ba2_loaders.verify_and_capture_npz(
                     npz_path=npz_path,
                     meta_path=meta_path,
@@ -322,9 +313,9 @@ class TestFX4SA4AndSA3Regressions(unittest.TestCase):
                     expected_rows=3,
                     index_members=("index_ms.npy",),
                 )
-            # Each file MUST be read exactly once (no double read_text + read_bytes)
-            self.assertEqual(read_counts.get(npz_path.resolve(), 0), 1)
-            self.assertEqual(read_counts.get(meta_path.resolve(), 0), 1)
+            # Each file MUST be opened exactly once (no double read_text + read_bytes, no TOCTOU re-open)
+            self.assertEqual(open_counts.get(npz_path.resolve(), 0), 1)
+            self.assertEqual(open_counts.get(meta_path.resolve(), 0), 1)
 
             # Simulate TOCTOU attack: overwrite the file on disk AFTER verification with poisoned data!
             np.savez(npz_path, closes=np.full((3, 2), 999999.0), index_ms=idx + 100 * day_ms)
@@ -504,15 +495,15 @@ class TestFX4SA4AndSA3Regressions(unittest.TestCase):
     # SA4-4a: Circular null resolution floor & post-processing gate enforcement
     # ------------------------------------------------------------------
     def test_SA4_4a_circular_null_resolution_floor_and_post_processing_gate(self) -> None:
-        # 3 rebalance steps -> only 2 unique non-zero shifts -> min achievable p = 1/3
-        flat = fx2_tests._make_flat_coin_panel(n_days=20, n_syms=2, price=100.0)
+        # 5-day panel with 3 signal days [1, 2, 3]: active span = 4 - 1 = 3 -> 2 unique shifts -> min p = 1/3
+        flat = fx2_tests._make_flat_coin_panel(n_days=5, n_syms=2, price=100.0)
         # Create an upward move on day 2 only so observed beats both shifted schedules
         opens = flat.opens.copy()
         closes = flat.closes.copy()
         closes[2:, 0] = 150.0
         opens[3:, 0] = 150.0
         p_move = replace(flat, opens=opens, closes=closes, mark_opens=opens.copy(), mark_closes=closes.copy())
-        days = np.array([1, 6, 12], dtype=int)
+        days = np.array([1, 2, 3], dtype=int)
         targets = np.array([[1.0, 0.0], [0.0, 0.0], [0.0, 0.0]], dtype=float)
         null = ba2_eval.circular_shift_null_coin(p_move, days, targets, fee=0.0, lag=1, n_shifts=1000, seed=7)
         self.assertEqual(null["n_unique_possible_shifts"], 2)

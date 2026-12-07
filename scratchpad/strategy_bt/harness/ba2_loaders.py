@@ -140,10 +140,14 @@ def trading_data_root() -> Path:
 
 
 def assert_train_dates_coin(dates: pd.DatetimeIndex) -> None:
-    """Reject any coin timestamp beyond TRAIN cutoff or into sealed region."""
+    """Reject any coin timestamp beyond TRAIN cutoff or into sealed region (including NaT)."""
     if len(dates) == 0:
         raise ValueError("Empty coin date index")
+    if bool(pd.isna(dates).any()):
+        raise ValueError("Coin date index contains NaT/null timestamps")
     dmax = pd.Timestamp(dates.max())
+    if pd.isna(dmax):
+        raise ValueError("Coin date index max is NaT")
     if dmax.tzinfo is None:
         dmax = dmax.tz_localize("UTC")
     if dmax >= SEALED_START_UTC:
@@ -153,10 +157,14 @@ def assert_train_dates_coin(dates: pd.DatetimeIndex) -> None:
 
 
 def assert_train_dates_us(dates: pd.DatetimeIndex) -> None:
-    """Reject any US timestamp beyond TRAIN cutoff or into sealed region."""
+    """Reject any US timestamp beyond TRAIN cutoff or into sealed region (including NaT)."""
     if len(dates) == 0:
         raise ValueError("Empty US date index")
+    if bool(pd.isna(dates).any()):
+        raise ValueError("US date index contains NaT/null timestamps")
     dmax = pd.Timestamp(dates.max())
+    if pd.isna(dmax):
+        raise ValueError("US date index max is NaT")
     if dmax.tzinfo is not None:
         dmax = dmax.tz_convert("UTC").tz_localize(None)
     if dmax >= SEALED_START_NAIVE:
@@ -353,17 +361,23 @@ class UsEtfUniversePanel:
         )
 
 
-def _read_npy_header_shape(zf: zipfile.ZipFile, member_name: str) -> tuple[int, ...]:
-    """Read ONLY the .npy header tuple shape inside an .npz archive without deserializing array body."""
+def _read_npy_header_info(zf: zipfile.ZipFile, member_name: str) -> tuple[tuple[int, ...], np.dtype]:
+    """Read ONLY the .npy header (shape, dtype) inside an .npz archive without deserializing array body."""
     with zf.open(member_name, "r") as fh:
         version = npy_format.read_magic(fh)
         if version == (1, 0):
-            shape, _fortran, _dtype = npy_format.read_array_header_1_0(fh)
+            shape, _fortran, dtype = npy_format.read_array_header_1_0(fh)
         elif version == (2, 0):
-            shape, _fortran, _dtype = npy_format.read_array_header_2_0(fh)
+            shape, _fortran, dtype = npy_format.read_array_header_2_0(fh)
         else:
-            shape, _fortran, _dtype = npy_format._read_array_header(fh, version)
-        return tuple(int(x) for x in shape)
+            shape, _fortran, dtype = npy_format._read_array_header(fh, version)
+        return tuple(int(x) for x in shape), np.dtype(dtype)
+
+
+def _read_npy_header_shape(zf: zipfile.ZipFile, member_name: str) -> tuple[int, ...]:
+    """Read ONLY the .npy header tuple shape inside an .npz archive without deserializing array body."""
+    shape, _dtype = _read_npy_header_info(zf, member_name)
+    return shape
 
 
 def _read_npy_int64_index_only(zf: zipfile.ZipFile, member_name: str) -> np.ndarray:
@@ -371,9 +385,182 @@ def _read_npy_int64_index_only(zf: zipfile.ZipFile, member_name: str) -> np.ndar
     with zf.open(member_name, "r") as fh:
         buf = io.BytesIO(fh.read())
     arr = npy_format.read_array(buf, allow_pickle=False)
-    if arr.ndim != 1 or not np.issubdtype(arr.dtype, np.integer):
+    if arr.ndim != 1 or arr.dtype == np.bool_ or not np.issubdtype(arr.dtype, np.integer):
         raise ValueError(f"Expected 1D integer index array in {member_name}, got {arr.shape}/{arr.dtype}")
     return arr.astype(np.int64, copy=False)
+
+
+def _read_npy_index_as_epoch_ms(zf: zipfile.ZipFile, member_name: str) -> np.ndarray:
+    """Read ONLY a date/timestamp index member (never price arrays) and convert to validated epoch-ms int64."""
+    if member_name == "dates.npy" or member_name.endswith("_dates.npy"):
+        with zf.open(member_name, "r") as fh:
+            buf = io.BytesIO(fh.read())
+        arr = npy_format.read_array(buf, allow_pickle=False)
+        if arr.ndim != 1 or len(arr) == 0:
+            raise ValueError(f"Expected non-empty 1D dates array in {member_name}, got {arr.shape}")
+        if arr.dtype == np.bool_:
+            raise ValueError(f"Boolean dates array rejected in {member_name}")
+        if np.issubdtype(arr.dtype, np.integer):
+            return _validate_epoch_ms_array(arr, member_name)
+        if np.issubdtype(arr.dtype, np.datetime64) or arr.dtype.kind in ("U", "S"):
+            ts = pd.to_datetime(arr, utc=True, errors="raise")
+            if bool(pd.isna(ts).any()):
+                raise ValueError(f"NaT date found in {member_name}")
+            ms = ts.as_unit("ms").asi8.astype(np.int64, copy=False)
+            return _validate_epoch_ms_array(ms, member_name)
+        raise ValueError(f"Unsupported dates dtype in {member_name}: {arr.dtype}")
+    return _validate_epoch_ms_array(_read_npy_int64_index_only(zf, member_name), member_name)
+
+
+def _parse_utc_timestamp(raw: Any, label: str) -> pd.Timestamp:
+    """Parse a naive or TZ-aware date string into a UTC Timestamp, rejecting NaT/blank values."""
+    text = str(raw).strip()
+    if not text:
+        raise ValueError(f"Empty timestamp for {label}")
+    ts = pd.Timestamp(text)
+    if pd.isna(ts):
+        raise ValueError(f"Invalid/NaT timestamp for {label}: {raw!r}")
+    return ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+
+
+def _discover_index_members(names: set[str], explicit_index_members: tuple[str, ...]) -> tuple[str, ...]:
+    """Combine explicit index_members with any auto-discovered timestamp/date index members in the NPZ."""
+    discovered = sorted(
+        n
+        for n in names
+        if n.endswith(".npy")
+        and (
+            n == "index_ms.npy"
+            or n.endswith("_index_ms.npy")
+            or "index_ms" in n
+            or n == "dates.npy"
+            or n.endswith("_dates.npy")
+        )
+    )
+    return tuple(dict.fromkeys((*explicit_index_members, *discovered)))
+
+
+def _paired_member_for_index(
+    im: str,
+    names: set[str],
+    shape_member: str,
+    index_shape_map: dict[str, str] | None,
+) -> str:
+    if index_shape_map and im in index_shape_map:
+        return index_shape_map[im]
+    if im.endswith("_index_ms.npy"):
+        cand = f"{im[:-len('_index_ms.npy')]}_closes.npy"
+        if cand in names:
+            return cand
+    if im.endswith("_dates.npy"):
+        cand = f"{im[:-len('_dates.npy')]}_closes.npy"
+        if cand in names:
+            return cand
+    return shape_member
+
+
+def _validate_npz_zip_partial(
+    zf: zipfile.ZipFile,
+    npz_name: str,
+    *,
+    cutoff_val: int,
+    sealed_val: int,
+    expected_rows: int | None,
+    shape_member: str,
+    required_members: tuple[str, ...],
+    index_members: tuple[str, ...],
+    index_shape_map: dict[str, str] | None,
+) -> tuple[list[str], dict[str, tuple[tuple[int, ...], str]], dict[str, np.ndarray], int | None]:
+    """Validate ZIP directory, date axes FIRST (0 price bytes touched), then .npy headers only."""
+    # Step 1: ZIP Central Directory checks (0 member bytes read)
+    namelist = zf.namelist()
+    names = set(namelist)
+    if len(namelist) != len(names):
+        seen: set[str] = set()
+        dups: set[str] = set()
+        for entry in namelist:
+            if entry in seen:
+                dups.add(entry)
+            seen.add(entry)
+        raise ValueError(f"Duplicate ZIP entries in {npz_name}: {sorted(dups)}")
+
+    if not shape_member or shape_member not in names:
+        raise ValueError(f"Missing required price member {shape_member!r} in {npz_name}")
+    for req in required_members:
+        if req not in names:
+            raise ValueError(f"Missing required member {req!r} in {npz_name}")
+    for im in index_members:
+        if im not in names:
+            raise ValueError(f"Missing required timestamp index {im} in {npz_name}")
+
+    effective_index_members = _discover_index_members(names, index_members)
+
+    # Step 2: Date-axis members FIRST (reads ONLY date-axis members; 0 price bytes read!)
+    index_arrays: dict[str, np.ndarray] = {}
+    max_ms: int | None = None
+    for im in effective_index_members:
+        idx_arr = _read_npy_index_as_epoch_ms(zf, im)
+        if len(idx_arr) > 1 and not bool(np.all(np.diff(idx_arr) > 0)):
+            raise ValueError(f"Date index {im} in {npz_name} is not strictly increasing and unique")
+        im_max = int(idx_arr[-1])
+        if im_max >= sealed_val:
+            raise ValueError(f"Sealed timestamp in {npz_name}:{im}: {im_max} >= {sealed_val}")
+        if im_max > cutoff_val:
+            raise ValueError(f"Holdout timestamp in {npz_name}:{im}: {im_max} > {cutoff_val}")
+        index_arrays[im] = idx_arr
+        max_ms = im_max if max_ms is None else max(max_ms, im_max)
+
+    # Step 3: .npy header checks ONLY (shape & non-object dtype; array bodies are never deserialized)
+    member_headers: dict[str, tuple[tuple[int, ...], str]] = {}
+
+    def _check_header(member: str) -> tuple[int, ...]:
+        if member in member_headers:
+            return member_headers[member][0]
+        if member not in names:
+            raise ValueError(f"Missing member {member!r} in {npz_name}")
+        shape, dtype = _read_npy_header_info(zf, member)
+        if dtype.kind == "O" or dtype.hasobject:
+            raise ValueError(f"Refusing object-dtype member {member!r} in {npz_name}: {dtype}")
+        if len(shape) < 1 or any(dim <= 0 for dim in shape):
+            raise ValueError(f"Invalid shape for {member} in {npz_name}: {shape}")
+        member_headers[member] = (shape, str(dtype))
+        return shape
+
+    base_shape = _check_header(shape_member)
+    if expected_rows is not None and base_shape[0] != expected_rows:
+        raise ValueError(
+            f"Row count mismatch in {npz_name}:{shape_member}: {base_shape[0]} != {expected_rows}"
+        )
+
+    paired_by_index: dict[str, str] = {}
+    family_rows: dict[str, int] = {}
+    for im in effective_index_members:
+        paired = _paired_member_for_index(im, names, shape_member, index_shape_map)
+        paired_by_index[im] = paired
+        pshape = _check_header(paired)
+        if len(index_arrays[im]) != pshape[0]:
+            raise ValueError(
+                f"Date index length mismatch in {npz_name}:{im}: "
+                f"{len(index_arrays[im])} != {paired} rows ({pshape[0]})"
+            )
+        if "_" in paired:
+            pfx = paired.split("_", 1)[0] + "_"
+            family_rows[pfx] = pshape[0]
+
+    for req in required_members:
+        rshape = _check_header(req)
+        exp_req_rows = base_shape[0]
+        if "_" in req:
+            pfx = req.split("_", 1)[0] + "_"
+            if pfx in family_rows:
+                exp_req_rows = family_rows[pfx]
+        if rshape[0] != exp_req_rows:
+            raise ValueError(
+                f"Row count mismatch for required member {req!r} in {npz_name}: "
+                f"{rshape[0]} != expected {exp_req_rows}"
+            )
+
+    return namelist, member_headers, index_arrays, max_ms
 
 
 @dataclass(frozen=True)
@@ -418,7 +605,16 @@ def verify_and_capture_npz(
     index_members: tuple[str, ...] = (),
     index_shape_map: dict[str, str] | None = None,
 ) -> VerifiedNpzArchive:
-    """Fail-closed pre-load integrity, unit, axis & TRAIN boundary check binding verified bytes."""
+    """Fail-closed pre-load integrity, unit, axis & TRAIN boundary check binding verified bytes.
+
+    Partial-read guarantee (SA6):
+      1. Metadata raw bytes are read ONCE and checked against cutoff_ms/sealed_ms.
+      2. NPZ is opened ONCE as a single file handle; ZIP directory, date-axis members, and .npy headers
+         are partially read and validated BEFORE reading full file bytes (0 price payload bytes read
+         when a holdout/sealed timestamp is present).
+      3. Only after passing all boundary/header checks are full bytes captured from the SAME open fd,
+         SHA-256 verified, and cross-checked in memory against TOCTOU mutation.
+    """
     cutoff_val = _validate_epoch_ms_scalar(cutoff_ms, "cutoff_ms")
     sealed_val = _validate_epoch_ms_scalar(sealed_ms, "sealed_ms")
     if cutoff_val >= sealed_val:
@@ -427,15 +623,16 @@ def verify_and_capture_npz(
         raise ValueError(f"Refusing weakened cutoff_ms={cutoff_val} > {COIN_TRAIN_CUTOFF_MS}")
     if sealed_val > SEALED_START_MS:
         raise ValueError(f"Refusing weakened sealed_ms={sealed_val} > {SEALED_START_MS}")
+    cutoff_ts = pd.Timestamp(cutoff_val, unit="ms", tz="UTC")
+    sealed_ts = pd.Timestamp(sealed_val, unit="ms", tz="UTC")
 
     npz_path = require_within_trading_data(npz_path)
     meta_path = require_within_trading_data(meta_path)
     if not npz_path.is_file() or not meta_path.is_file():
         raise FileNotFoundError(f"Missing coin input file: {npz_path} or {meta_path}")
 
-    # Read metadata ONCE and verify both pin and boundary timestamps from the exact captured bytes
-    meta_text = meta_path.read_text(encoding="utf-8")
-    meta_bytes = meta_text.encode("utf-8")
+    # Read metadata raw bytes ONCE (preserves exact CRLF/LF digest & size pins)
+    meta_bytes = meta_path.read_bytes()
     meta_sha = sha256(meta_bytes).hexdigest()
     if expected_meta_size is not None and len(meta_bytes) != expected_meta_size:
         raise ValueError(f"Meta size mismatch for {meta_path.name}: {len(meta_bytes)} != {expected_meta_size}")
@@ -443,7 +640,7 @@ def verify_and_capture_npz(
         raise ValueError(
             f"Meta SHA-256 mismatch for {meta_path.name}: {meta_sha[:12]} != {expected_meta_sha[:12]}"
         )
-    meta = json.loads(meta_text)
+    meta = json.loads(meta_bytes.decode("utf-8"))
     if not isinstance(meta, dict):
         raise ValueError(f"Expected JSON object in {meta_path.name}")
 
@@ -456,86 +653,81 @@ def verify_and_capture_npz(
             raise ValueError(f"Holdout data blocked in meta {meta_path.name}: {last_open_ms} > {cutoff_val}")
         meta_max_ms = last_open_ms
     if "last_price_date" in meta:
-        lp = pd.Timestamp(str(meta["last_price_date"]), tz="UTC")
-        if lp >= SEALED_START_UTC or lp > COIN_TRAIN_CUTOFF_TS:
+        lp = _parse_utc_timestamp(meta["last_price_date"], f"{meta_path.name}:last_price_date")
+        if lp >= sealed_ts:
+            raise ValueError(f"Sealed last_price_date in {meta_path.name}: {meta['last_price_date']}")
+        if lp > cutoff_ts:
             raise ValueError(f"Post-cutoff last_price_date in {meta_path.name}: {meta['last_price_date']}")
         lp_ms = _timestamp_to_epoch_ms(lp)
         meta_max_ms = lp_ms if meta_max_ms is None else max(meta_max_ms, lp_ms)
     if "archive_month_max" in meta and meta["archive_month_max"] is not None:
-        am_ts = pd.Timestamp(f"{meta['archive_month_max']}-01", tz="UTC")
-        if am_ts >= SEALED_START_UTC or am_ts > COIN_TRAIN_CUTOFF_TS:
+        am_ts = _parse_utc_timestamp(f"{meta['archive_month_max']}-01", f"{meta_path.name}:archive_month_max")
+        if am_ts >= sealed_ts or am_ts > cutoff_ts:
             raise ValueError(
                 f"Post-cutoff archive_month_max in {meta_path.name}: {meta['archive_month_max']}"
             )
     for sym, sm in (meta.get("symbol_meta") or {}).items():
         ld = sm.get("last_date")
         if ld is not None:
-            ts = pd.Timestamp(str(ld), tz="UTC")
-            if ts >= SEALED_START_UTC or ts > COIN_TRAIN_CUTOFF_TS:
+            ts = _parse_utc_timestamp(ld, f"{meta_path.name}:symbol_meta.{sym}.last_date")
+            if ts >= sealed_ts or ts > cutoff_ts:
                 raise ValueError(f"Post-cutoff symbol_meta date for {sym} in {meta_path.name}: {ld}")
-    if not index_members and meta_max_ms is None:
-        raise ValueError(f"Missing date boundary metadata in {meta_path.name} with no index_members")
 
-    # Read NPZ ONCE; verify digest, price-member presence, header shapes, and date-axis integrity on raw_bytes
-    raw_bytes = npz_path.read_bytes()
+    # Open NPZ ONCE: validate size, ZIP directory, date-axis members FIRST, then .npy headers;
+    # capture full bytes from the SAME open fd ONLY after all boundary/header checks pass.
+    with npz_path.open("rb") as fh:
+        stat_size = os.fstat(fh.fileno()).st_size
+        if expected_size is not None and stat_size != expected_size:
+            raise ValueError(f"Size mismatch for {npz_path.name}: {stat_size} != {expected_size}")
+        with zipfile.ZipFile(fh, "r") as zf:
+            namelist1, headers1, idx1, max_ms = _validate_npz_zip_partial(
+                zf,
+                npz_path.name,
+                cutoff_val=cutoff_val,
+                sealed_val=sealed_val,
+                expected_rows=expected_rows,
+                shape_member=shape_member,
+                required_members=required_members,
+                index_members=index_members,
+                index_shape_map=index_shape_map,
+            )
+            if not idx1 and meta_max_ms is None:
+                raise ValueError(f"Missing date boundary metadata in {meta_path.name} with no index_members")
+
+        # All date-axis and header boundary checks passed -> capture full bytes from the SAME open fd
+        fh.seek(0)
+        raw_bytes = fh.read()
+
     actual_size = len(raw_bytes)
     actual_sha = sha256(raw_bytes).hexdigest()
-    if expected_size is not None and actual_size != expected_size:
-        raise ValueError(f"Size mismatch for {npz_path.name}: {actual_size} != {expected_size}")
+    if actual_size != stat_size or (expected_size is not None and actual_size != expected_size):
+        raise ValueError(
+            f"Size mismatch for {npz_path.name}: {actual_size} != {expected_size if expected_size is not None else stat_size}"
+        )
     if expected_sha is not None and actual_sha != expected_sha:
         raise ValueError(f"SHA-256 mismatch for {npz_path.name}: {actual_sha[:12]} != {expected_sha[:12]}")
 
-    max_ms: int | None = None
-    with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
-        names = set(zf.namelist())
-        if not shape_member or shape_member not in names:
-            raise ValueError(f"Missing required price member {shape_member!r} in {npz_path.name}")
-        member_shapes: dict[str, tuple[int, ...]] = {}
-        shape = _read_npy_header_shape(zf, shape_member)
-        if len(shape) < 1 or shape[0] <= 0 or (len(shape) >= 2 and shape[1] <= 0):
-            raise ValueError(f"Invalid shape for {shape_member} in {npz_path.name}: {shape}")
-        if expected_rows is not None and shape[0] != expected_rows:
-            raise ValueError(
-                f"Row count mismatch in {npz_path.name}:{shape_member}: {shape[0]} != {expected_rows}"
-            )
-        member_shapes[shape_member] = shape
-
-        for req in required_members:
-            if req not in names:
-                raise ValueError(f"Missing required member {req!r} in {npz_path.name}")
-            if req not in member_shapes:
-                rshape = _read_npy_header_shape(zf, req)
-                if len(rshape) < 1 or rshape[0] <= 0:
-                    raise ValueError(f"Invalid shape for {req} in {npz_path.name}: {rshape}")
-                member_shapes[req] = rshape
-
-        for im in index_members:
-            if im not in names:
-                raise ValueError(f"Missing required timestamp index {im} in {npz_path.name}")
-            idx_arr = _validate_epoch_ms_array(
-                _read_npy_int64_index_only(zf, im), f"{npz_path.name}:{im}"
-            )
-            if len(idx_arr) > 1 and not bool(np.all(np.diff(idx_arr) > 0)):
-                raise ValueError(
-                    f"Date index {im} in {npz_path.name} is not strictly increasing and unique"
-                )
-            paired = (index_shape_map or {}).get(im, shape_member)
-            if paired not in names:
-                raise ValueError(f"Missing paired price member {paired!r} for index {im} in {npz_path.name}")
-            if paired not in member_shapes:
-                member_shapes[paired] = _read_npy_header_shape(zf, paired)
-            expected_len = member_shapes[paired][0]
-            if len(idx_arr) != expected_len:
-                raise ValueError(
-                    f"Date index length mismatch in {npz_path.name}:{im}: "
-                    f"{len(idx_arr)} != {paired} rows ({expected_len})"
-                )
-            im_max = int(idx_arr[-1])
-            if im_max >= sealed_val:
-                raise ValueError(f"Sealed timestamp in {npz_path.name}:{im}: {im_max} >= {sealed_val}")
-            if im_max > cutoff_val:
-                raise ValueError(f"Holdout timestamp in {npz_path.name}:{im}: {im_max} > {cutoff_val}")
-            max_ms = im_max if max_ms is None else max(max_ms, im_max)
+    # In-memory consistency check (0 disk I/O) defending against in-place inode overwrite TOCTOU
+    with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf_mem:
+        namelist2, headers2, idx2, max_ms2 = _validate_npz_zip_partial(
+            zf_mem,
+            npz_path.name,
+            cutoff_val=cutoff_val,
+            sealed_val=sealed_val,
+            expected_rows=expected_rows,
+            shape_member=shape_member,
+            required_members=required_members,
+            index_members=index_members,
+            index_shape_map=index_shape_map,
+        )
+    if (
+        namelist2 != namelist1
+        or headers2 != headers1
+        or max_ms2 != max_ms
+        or set(idx2.keys()) != set(idx1.keys())
+        or any(not np.array_equal(idx2[k], idx1[k]) for k in idx1)
+    ):
+        raise ValueError(f"TOCTOU modification detected while capturing {npz_path.name}")
 
     if max_ms is None:
         if meta_max_ms is None:
