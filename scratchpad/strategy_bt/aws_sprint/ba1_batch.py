@@ -364,6 +364,9 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--shard", default="0/1")
     parser.add_argument("--retry-failed", action="store_true")
+    # z3-cli-start
+    parser.add_argument("--engine", choices=("legacy", "kernel"), default="legacy")
+    # z3-cli-end
     args = parser.parse_args()
     require_trading_data_dir(os.environ.get("TRADING_DATA_DIR"))
     output = require_within_trading_data(args.output)
@@ -375,7 +378,12 @@ def main():
     if not 0 <= index < count:
         parser.error("shard must satisfy 0 <= i < N")
     from ba1_panel import batch_identity, build_evaluator
-    batch = batch_identity(config)
+    # z3-cli-start
+    from z3_cli import ba1_identity, run_ba1
+    if args.engine == "kernel":
+        return run_ba1(parser, args, config, output, index, count)
+    # z3-cli-end
+    batch = ba1_identity(batch_identity)(config)  # z3-cli-original:     batch = batch_identity(config)
     if args.command == "run":
         evaluate = build_evaluator(config)
         output.mkdir(parents=True, exist_ok=True)

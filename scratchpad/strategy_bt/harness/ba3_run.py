@@ -1051,6 +1051,9 @@ def main(argv=None):
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--shard", type=shard_spec, metavar="I/N")
     parser.add_argument("--merge", type=int, metavar="N")
+    # z3-cli-start
+    parser.add_argument("--engine", choices=("legacy", "kernel"), default="legacy")
+    # z3-cli-end
     args = parser.parse_args(argv)
     if (args.merge is not None and args.merge < 1) or (args.shard and args.merge is not None):
         parser.error("choose one shard or a positive merge count")
@@ -1108,9 +1111,14 @@ def main(argv=None):
                                       "ba2_plugins_us.py", "ba2_eval.py", "FX5_shards.py")]
     if any(name.startswith("ba4_") for name in registered):
         files += [HERE / name for name in ("ba4_registry.py", "ba4_signals.py")]
+    # z3-cli-start
+    from z3_cli import legacy_source, run_ba3
+    if args.engine == "kernel":
+        return run_ba3(parser, args, out, panel, config, axes, scores, size)
+    # z3-cli-end
     identity = dict(config=config, smoke=args.smoke,
                     calendar_sha256=None if args.smoke else calendar_sha,
-                    source={file.name: hashlib.sha256(file.read_bytes()).hexdigest() for file in files},
+                    source={file.name: hashlib.sha256(legacy_source(file)).hexdigest() for file in files},  # z3-cli-original:                     source={file.name: hashlib.sha256(file.read_bytes()).hexdigest() for file in files},
                     numpy=np.__version__, arrow=pa.__version__, machine=platform.machine())
     plan = list(phase_plan(panel, config, axes, coarse, scores, size, folds, args.smoke))
 
