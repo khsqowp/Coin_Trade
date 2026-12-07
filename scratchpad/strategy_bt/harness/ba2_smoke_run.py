@@ -52,7 +52,17 @@ def _validated_null_pvalues(stats: dict[str, Any]) -> tuple[float, float]:
     if any(type(p) not in (int, float) or not math.isfinite(p) or not floor <= p <= 1.0
            for p in values):
         raise ValueError("BA2 circular null p-value outside attainable range")
+    for p in values:
+        numerator = p * (draws + 1)
+        if not math.isclose(numerator, round(numerator), rel_tol=1e-15, abs_tol=1e-12):
+            raise ValueError("BA2 circular null p-value is outside the empirical grid")
     return values
+
+
+def _resolved_null(stats, required):
+    return (not stats.get("null_resolution_warning", True)
+            and stats.get("n_unique_sampled_shifts", 0) >= required
+            and stats.get("min_achievable_p", 1.0) <= 0.05)
 
 
 def apply_batch_post_processing(
@@ -65,11 +75,19 @@ def apply_batch_post_processing(
     n_denom = sum(1 for r in results if r.get("counts_in_denominator", True))
     if n_denom < 1:
         return 0
-    p_sharpe, p_net = zip(*(_validated_null_pvalues(r.get("null_stats", {})) for r in results))
-    bonf_sh = bonferroni_adjust(p_sharpe, n_denom)
-    holm_sh = holm_adjust(p_sharpe, n_denom)
-    bonf_net = bonferroni_adjust(p_net, n_denom)
-    holm_net = holm_adjust(p_net, n_denom)
+    required = max(min_unique_shifts, min_null_shifts)
+    eligible = {}
+    for idx, row in enumerate(results):
+        stats = row.get("null_stats", {})
+        pvalues = _validated_null_pvalues(stats)
+        if (row.get("counts_in_denominator", True) and row.get("status") == "OK"
+                and row.get("universe_mode") == "with_delisted" and _resolved_null(stats, required)):
+            eligible[idx] = pvalues
+    p_sharpe, p_net = zip(*eligible.values()) if eligible else ((), ())
+    bonf_sh = dict(zip(eligible, bonferroni_adjust(p_sharpe, n_denom), strict=True))
+    holm_sh = dict(zip(eligible, holm_adjust(p_sharpe, n_denom), strict=True))
+    bonf_net = dict(zip(eligible, bonferroni_adjust(p_net, n_denom), strict=True))
+    holm_net = dict(zip(eligible, holm_adjust(p_net, n_denom), strict=True))
 
     for idx, r in enumerate(results):
         ann = 365.0 if r["market"] == "coin" else 252.0
@@ -90,31 +108,22 @@ def apply_batch_post_processing(
         ns = r.get("null_stats", {})
         n_shifts_val = int(ns.get("n_shifts", 0))
         null_min_shifts_ok = bool(n_shifts_val >= int(min_null_shifts))
-        null_res_warn = bool(ns.get("null_resolution_warning", True))
-        n_unique_possible = int(ns.get("n_unique_possible_shifts", 0))
-        n_unique_sampled = int(ns.get("n_unique_sampled_shifts", 0))
-        min_ach_p = float(ns.get("min_achievable_p", 1.0))
-        required_unique = max(int(min_unique_shifts), int(min_null_shifts))
-        null_resolution_ok = bool(
-            not null_res_warn
-            and n_unique_possible >= required_unique
-            and n_unique_sampled >= required_unique
-            and math.isfinite(min_ach_p)
-            and min_ach_p <= 0.05
-        )
+        null_resolution_ok = _resolved_null(ns, required)
+        corrected_sh = holm_sh.get(idx, 1.0)
+        corrected_net = holm_net.get(idx, 1.0)
         null_ok = (
             not bool(ns.get("null_skipped", True))
             and null_min_shifts_ok
             and null_resolution_ok
-            and holm_sh[idx] <= 0.05
-            and holm_net[idx] <= 0.05
+            and corrected_sh <= 0.05
+            and corrected_net <= 0.05
         )
         r["post_processing"] = {
             "denominator_n": n_denom,
-            "bonferroni_p_sharpe": bonf_sh[idx],
-            "holm_p_sharpe": holm_sh[idx],
-            "bonferroni_p_net": bonf_net[idx],
-            "holm_p_net": holm_net[idx],
+            "bonferroni_p_sharpe": bonf_sh.get(idx, 1.0),
+            "holm_p_sharpe": corrected_sh,
+            "bonferroni_p_net": bonf_net.get(idx, 1.0),
+            "holm_p_net": corrected_net,
             "dsr": dsr_info["dsr"],
             "sr0_ann": dsr_info["sr0_ann"],
             "z_dsr": dsr_info["z_dsr"],

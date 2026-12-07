@@ -590,8 +590,48 @@ class VerifiedNpzArchive:
         }
 
 
+def _zip_local_compressed_size(extra: bytes, size: int, uncompressed: int) -> int:
+    """Resolve the local ZIP64 size NumPy writes even in small archives."""
+    if size != 0xffffffff:
+        return size
+    while len(extra) >= 4:
+        field, length = struct.unpack_from("<HH", extra)
+        if length > len(extra) - 4:
+            break
+        if field == 1:
+            start = 8 if uncompressed == 0xffffffff else 0
+            if length >= start + 8:
+                return struct.unpack_from("<Q", extra, 4 + start)[0]
+            break
+        extra = extra[4 + length:]
+    raise ValueError("Invalid NPZ local ZIP64 size")
+
+
+def _check_zip_local_layout(handle, offset: int, count: int) -> None:
+    """Locate the real directory by skipping local payloads before any directory probe."""
+    header = struct.Struct("<4s5H3L2H")
+    position = 0
+    for _ in range(count):
+        if position + header.size > offset:
+            raise ValueError("NPZ local header overlaps central directory")
+        handle.seek(position)
+        raw = handle.read(header.size)
+        if len(raw) != header.size:
+            raise ValueError("Incomplete NPZ local header")
+        signature, _, flags, _, _, _, _, size, uncompressed, name_len, extra_len = header.unpack(raw)
+        data_start = position + header.size + name_len + extra_len
+        if signature != b"PK\x03\x04" or flags & 8 or data_start > offset:
+            raise ValueError("Invalid NPZ local header or missing inline sizes")
+        if size == 0xffffffff:
+            handle.seek(data_start - extra_len)
+            size = _zip_local_compressed_size(handle.read(extra_len), size, uncompressed)
+        position = data_start + size
+    if position != offset:
+        raise ValueError("NPZ central directory does not follow the local member extents")
+
+
 def require_comment_free_npz(handle) -> None:
-    """Read only the fixed ZIP footer before allowing stdlib directory discovery."""
+    """Validate NPZ metadata without reading data payloads before ZIP discovery."""
     footer = struct.Struct("<4s4H2LH")
     if handle.seek(0, os.SEEK_END) < footer.size:
         raise ValueError("NPZ is missing its ZIP footer")
@@ -601,9 +641,13 @@ def require_comment_free_npz(handle) -> None:
         raise ValueError("NPZ ZIP footer changed during verification")
     signature, disk, dir_disk, disk_count, count, size, offset, comment = footer.unpack(raw)
     if (signature != b"PK\x05\x06" or comment or disk or dir_disk or disk_count != count
-            or (size != 0xffffffff and offset != 0xffffffff
-                and size + offset > handle.tell() - footer.size)):
-        raise ValueError("NPZ requires a single-disk ZIP with a fixed, comment-free footer")
+            or not 0 < count < 0xffff or 0xffffffff in (size, offset)
+            or size < count * 46 or size + offset != handle.tell() - footer.size):
+        raise ValueError("NPZ requires a single-disk ZIP with an adjacent, comment-free directory")
+    _check_zip_local_layout(handle, offset, count)
+    handle.seek(offset)
+    if handle.read(4) != b"PK\x01\x02":
+        raise ValueError("NPZ central-directory signature is missing")
 
 
 def verify_and_capture_npz(

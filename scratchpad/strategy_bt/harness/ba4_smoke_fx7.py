@@ -15,7 +15,7 @@ import pyarrow.parquet as pq
 from ba2_eval import compute_circular_null_resolution
 from ba2_registry import get_plugin, list_plugins
 from ba2_smoke_run import apply_batch_post_processing
-from ba3_run import COIN_SIGNAL_FIELDS, calendar_digest, coin_snapshot_arrays, us_snapshot_arrays
+from ba3_run import calendar_digest, coin_snapshot_arrays, us_snapshot_arrays
 from ba4_test import synthetic_us
 from research_paths import require_trading_data_dir, require_within_trading_data
 from sa3_verify import _write_coin_parquet
@@ -71,7 +71,7 @@ def verify_ba2_grid():
         gates = {key: sum(r["post_processing"][key] for r in scope) for key in
                  ("null_resolution_pass", "null_pass", "passes_adjusted_gate")}
         first = min(r["post_processing"]["holm_p_net"] for r in scope)
-        assert first == n / 1001 and gates["null_resolution_pass"] == n and not gates["null_pass"]
+        assert first == (1.0 if name == "us_etf" else n / 1001) and gates["null_resolution_pass"] == n and not gates["null_pass"]
         result[name] = dict(cells=n, first_holm_p=first, **gates)
     return result
 
@@ -130,8 +130,6 @@ def smoke_ba3(cache, work, market, source, families):
     inputs.mkdir(exist_ok=True)
     snapshot = inputs / f"ba4_fx7_{market}.npz"
     arrays = coin_snapshot_arrays(source) if market == "coin" else us_snapshot_arrays(source)
-    if market == "coin":
-        arrays.update({name: getattr(source, name) for name in COIN_SIGNAL_FIELDS})
     with snapshot.open("xb") as handle:
         np.savez(handle, **arrays)
     snapshot_pin = sha256(snapshot.read_bytes()).hexdigest()

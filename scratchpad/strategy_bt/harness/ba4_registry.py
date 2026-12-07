@@ -21,14 +21,14 @@ def _weights(panel, days, params, *, coin, score, long_only, scale):
 
 
 def _plugin(market, index, name, description, score, *, fields=(), windows=(10, 21, 42),
-            extra_warmup=0, long_only=True, scale=None, extra_axes=None):
+            extra_warmup=0, warmup_offset=1, long_only=True, scale=None, extra_axes=None):
     coin = market == "coin"
     axes = {"lb": windows, "k": (1, 2, 3), "rebal_step": (1, 5, 10), **(extra_axes or {})}
     return BatchPluginSpec(
         name=f"ba4_{market}_{name}", family_id=f"BA4{'C' if coin else 'U'}{index:02d}",
         category=name, market=market, axes=axes,
         default_params={key: vals[len(vals) // 2] for key, vals in axes.items()},
-        warmup=max(windows) + extra_warmup + 1,
+        warmup=max(windows) + extra_warmup + warmup_offset,
         step_fn=lambda p: p["rebal_step"], long_only=long_only,
         supported_universe_modes=("survivor_only", "with_delisted") if coin else ("survivor_only",),
         required_fields=(("closes",) if coin else ("adj_closes",)) + fields,
@@ -68,7 +68,7 @@ NEW_PLUGINS = (
     _coin(2, "basis_momentum", "Rank widening against narrowing futures premiums.",
           lambda f, w: change(f.basis, w), fields=("spot_closes",), long_only=False),
     _coin(3, "vol_breakout", "Buy new trailing closing highs scaled by realized volatility.",
-          lambda f, w: ratio(f.breakout(w), f.vol(w))),
+          lambda f, w: ratio(f.breakout(w), f.vol(w)), warmup_offset=0),
     _coin(4, "volume_shock", "Follow the return on a positive dollar-volume surprise.",
           lambda f, w: np.maximum(zscore(f.qvol, w), 0) * f.returns, fields=("qvol_eff",)),
     _coin(5, "gap_fade", "Fade open versus previous close discontinuities relative to volatility.",
@@ -149,7 +149,7 @@ NEW_PLUGINS = (
                               f.momentum(w), np.nan)),
     _us(14, "breadth_trend", "Require majority positive equity breadth before buying equity trends.",
         lambda f, w: np.where((rolling(f.equity_market, w, "sum") > 0)
-                              & (_breadth(f, w) > 0.5), f.momentum(w), np.nan)),
+                              & (_breadth(f, w) > 0.5), f.momentum(w), np.nan), warmup_offset=0),
 )
 
 

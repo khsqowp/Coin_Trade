@@ -211,7 +211,9 @@ def snapshot_arrays(source, adapter):
 def coin_snapshot_arrays(source):
     from ba2_adapters import ba2_coin_panel_to_ba3_arrays
 
-    return snapshot_arrays(source, ba2_coin_panel_to_ba3_arrays)
+    arrays = snapshot_arrays(source, ba2_coin_panel_to_ba3_arrays)
+    arrays.update({name: getattr(source, name) for name in COIN_SIGNAL_FIELDS})
+    return arrays
 
 
 def us_snapshot_arrays(source):

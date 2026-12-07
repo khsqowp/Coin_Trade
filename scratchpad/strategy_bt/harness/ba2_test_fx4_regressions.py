@@ -528,8 +528,8 @@ class TestFX4SA4AndSA3Regressions(unittest.TestCase):
                 "min_achievable_p": 1.0 / 1001.0,
                 "null_resolution_warning": False,
                 "null_skipped": False,
-                "emp_p_sharpe": 0.001,
-                "emp_p_net": 0.001,
+                "emp_p_sharpe": 1 / 1001,
+                "emp_p_net": 1 / 1001,
             },
             "stress_retention": {"stress_pass": True},
         }
@@ -540,7 +540,7 @@ class TestFX4SA4AndSA3Regressions(unittest.TestCase):
         # Few draws (< 1000) MUST fail gate
         r_few = json.loads(json.dumps(good_rec))
         r_few["null_stats"].update(n_shifts=200, n_unique_sampled_shifts=200,
-                                   min_achievable_p=1 / 201, emp_p_sharpe=.01, emp_p_net=.01)
+                                   min_achievable_p=1 / 201, emp_p_sharpe=2 / 201, emp_p_net=2 / 201)
         ba2_smoke_run.apply_batch_post_processing([r_few])
         self.assertFalse(r_few["post_processing"]["passes_adjusted_gate"])
 

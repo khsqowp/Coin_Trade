@@ -56,11 +56,17 @@ class Panel:
                 or isinstance(self.haircut, bool) or not 0 <= self.haircut <= 1
                 or isinstance(self.min_qvol_usd, bool) or not np.isfinite(self.min_qvol_usd) or self.min_qvol_usd < 0):
             raise ValueError("invalid marks, funding, or retirement events")
+        if self.signal_fields is not None and any(
+                field.shape != (shape[0] - 1, shape[1]) for field in self.signal_fields.values()):
+            raise ValueError("invalid registered coin signal field shape")
         return replace(self, dates=dates)
 
     def slice(self, start, end, columns):
         idx = np.ix_(np.arange(start, end), columns)
-        return replace(self, dates=self.dates[start:end],
+        fields = None if self.signal_fields is None else {
+            name: field[start:end - 1, columns] for name, field in self.signal_fields.items()
+        }
+        return replace(self, dates=self.dates[start:end], signal_fields=fields,
                        symbols=tuple(self.symbols[i] for i in columns),
                        opens=self.opens[idx], closes=self.closes[idx],
                        settlements=self.settlements[start:end][:, :, columns],

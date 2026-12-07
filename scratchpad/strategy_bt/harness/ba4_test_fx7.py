@@ -28,7 +28,7 @@ class FX7(unittest.TestCase):
 
     def test_invalid_null_p_is_rejected_before_correction(self):
         floor = 1 / 1001
-        row = dict(market="coin", status="OK", metrics={}, null_stats=dict(
+        row = dict(market="coin", status="OK", universe_mode="with_delisted", metrics={}, null_stats=dict(
             null_skipped=False, n_shifts=1000, n_unique_sampled_shifts=1000,
             n_unique_possible_shifts=1200, null_resolution_warning=False,
             min_achievable_p=floor, emp_p_sharpe=floor, emp_p_net=floor))
@@ -143,7 +143,9 @@ class FX7(unittest.TestCase):
         source = _make_coin_panel_with_late_listing_and_gap()
         arrays = ba3_run.coin_snapshot_arrays(source)
         arrays["symbols"] = tuple(arrays["symbols"])
-        panel = ba3_run.Panel("coin", min_qvol_usd=source.min_qvol_usd, **arrays).validate()
+        signal_fields = {name: arrays.pop(name) for name in ba3_run.COIN_SIGNAL_FIELDS}
+        panel = ba3_run.Panel("coin", min_qvol_usd=source.min_qvol_usd,
+                              signal_fields=signal_fields, **arrays).validate()
         rows = list(ba3_run.registered_grid(panel, {spec.name: {
             key: [value] for key, value in spec.default_params.items()
         }}))

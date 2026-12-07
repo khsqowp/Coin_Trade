@@ -30,7 +30,8 @@ def checksum(path):
 def batch_identity(config):
     files = [HERE / name for name in ("ba1_batch.py", "ba1_panel.py", "i_crypto_lane_s.py",
                                       "i_crypto_lane_p_r2.py", "lane_t_us_etf.py")]
-    files += [HARNESS / name for name in ("ba2_registry.py", "ba2_loaders.py", "ba2_adapters.py", "ba2_plugins_coin.py",
+    files += [HARNESS / name for name in ("ba2_registry.py", "ba2_loaders.py", "ba2_adapters.py", "ba2_eval.py",
+                                         "ba2_plugins_coin.py",
                                          "ba2_plugins_us.py", "hx_coin.py", "hx_us.py", "plugins_coin.py",
                                          "plugins_us.py", "h5_coin_core.py")]
     if any(name.startswith("ba4_") for name in config.get("families", {})):
@@ -58,14 +59,7 @@ def from_ba2_coin_panel(source):
     from ba2_adapters import ba2_coin_panel_to_ba1_panel
 
     panel = ba2_coin_panel_to_ba1_panel(source)
-    final = np.full((1, len(source.symbols)), np.nan)
-    values = dict(panel.values, spot_close=np.vstack((source.spot_closes, final)),
-                  signal_tradable=source.tradable)
-    # BA2's terminal row can contain marks only. Keep explicit retirement prices.
-    marks = source.mark_opens[-1]
-    marked = (values["active"][-1] == 1.) & np.isfinite(marks) & (marks > 0.)
-    values["open"][-1, marked] = marks[marked]
-    return Panel(panel.dates, panel.symbols, values, panel.delisted, panel.universe)
+    return Panel(panel.dates, panel.symbols, panel.values, panel.delisted, panel.universe)
 
 
 def parquet_train(entry, cutoff):
@@ -265,11 +259,16 @@ class Execution:
         self.active = v["active"].astype(bool)
         self.exits = v["exit"].astype(bool)
         self.allowed = np.isin(panel.symbols, allowed)
-        self.opens = np.where(self.active | self.exits, v["open"], 1.0)
-        self.closes = np.where(self.active, v["close"], self.opens)
+        # A mark is needed even where a previously held coin cannot trade.
+        seen = np.maximum.accumulate(self.active, axis=0)
+        retired = np.maximum.accumulate(self.exits, axis=0)
+        self.frozen = seen & ~self.active & ~retired if market == "crypto" else np.zeros_like(seen)
+        marked = self.active | self.frozen
+        self.opens = np.where(marked | self.exits, v["open"], 1.0)
+        self.closes = np.where(marked, v["close"], self.opens)
         self.settlements = np.stack([
-            np.where(self.active | self.exits, v["settle0"], 0.),
-            *[np.where(self.active, v[k], 0.) for k in ("settle8", "settle16")],
+            np.where(marked | self.exits, v["settle0"], 0.),
+            *[np.where(marked, v[k], 0.) for k in ("settle8", "settle16")],
         ], axis=1)
         self.final = len(panel.dates) - 1
 
@@ -282,7 +281,7 @@ class Execution:
 
     def run(self, days, weights, fast=False, details=False):
         fills, targets = self.orders(days, weights)
-        if fast and not self.exits.any():
+        if fast and not self.exits.any() and not self.frozen.any():
             from h5_coin_core import simulate_weights_fast
             failed, net, _, _ = simulate_weights_fast(
                 self.opens, self.closes, self.settlements, fills, targets, self.fee, 0)
@@ -299,6 +298,7 @@ class Execution:
 
     def account(self, fills, targets):
         from hx_coin import _rebalance_fixed_point
+        from ba2_eval import _rebalance_fixed_point as rebalance_with_frozen
 
         def positive(value):
             if not np.isfinite(value) or value <= 0:
@@ -328,11 +328,16 @@ class Execution:
             if day in orders:
                 current = qty * opening
                 target = orders[day]
-                remaining = _rebalance_fixed_point(current / balance, target, self.fee)
-                desired = positive(remaining) * balance * target
+                frozen = self.frozen[day]
+                if np.any(frozen & (qty != 0.)):
+                    desired = rebalance_with_frozen(current / balance, target, ~frozen, self.fee) * balance
+                    desired[frozen] = current[frozen]
+                else:
+                    remaining = _rebalance_fixed_point(current / balance, target, self.fee)
+                    desired = positive(remaining) * balance * target
                 delta = desired - current
                 cash -= float(delta.sum() + self.fee*np.abs(delta).sum())
-                qty = desired / opening
+                np.divide(desired, opening, out=qty, where=~frozen)
             cash -= float(qty @ self.settlements[day, 1:].sum(axis=0))
             nav[day] = positive(cash + qty @ self.closes[day])
         return nav, forced_count
@@ -472,7 +477,7 @@ class Evaluator:
         return self.panel if mode == "with_delisted" else self.panel.select(
             [s for s in self.panel.symbols if s not in self.panel.delisted])
 
-    def symbol_excess(self, panel, cell, plugin):
+    def symbol_excess(self, panel, cell, plugin, *, with_active=False):
         from hx_us import SYMBOLS
         # Refit the cross-sectional ranks on disjoint symbol halves.
         names = sorted(panel.symbols,
@@ -481,7 +486,7 @@ class Evaluator:
         results = []
         both_active = True
         if not all(halves):
-            return [0., 0.], False
+            return ([0., 0.], False) if with_active else [0., 0.]
         if cell["market"] == "us":
             refs = set(SYMBOLS) & set(panel.symbols)
         else:
@@ -494,7 +499,7 @@ class Evaluator:
             both_active &= bool(np.any(executable))
             nav = engine.run(days, targets)
             results.append(float(nav[-1] - 1) - engine.benchmark(int(days[0]) + engine.lag))
-        return results, both_active
+        return (results, both_active) if with_active else results
 
     def evaluate(self, cell):
         panel = self.mode_panel(cell["mode"])
@@ -542,7 +547,7 @@ class Evaluator:
             with_unique_count=True)
         span = engine.final - engine.lag - start
         sharpe = engine.sharpe(nav, start+engine.lag, ann)
-        symbols, both_active = self.symbol_excess(panel, cell, plugin)
+        symbols, both_active = self.symbol_excess(panel, cell, plugin, with_active=True)
         return dict(net=net, excess=net - benchmark, benchmark=benchmark,
                     benchmark_60_40=balanced, annual_relative=annual, without_event_year=excluded,
                     sharpe=sharpe,

@@ -227,7 +227,8 @@ class TestFX6SA5AndSA6Regressions(unittest.TestCase):
                     passed_post_null += 1
         self.assertEqual(total, 658)
         self.assertEqual(passed_resolution, 658)
-        self.assertEqual(passed_post_null, 658)
+        # Only the 462 with-delisted cells are eligible for adjusted inference.
+        self.assertEqual(passed_post_null, 462)
 
     def test_SA5_REG1_short_panel_still_warns_and_fails_post_processing_gate(self) -> None:
         # Tiny 5-day panel with 3 rebalance days [1, 2, 3]: span = 4 - 1 = 3 -> only 2 unique shifts

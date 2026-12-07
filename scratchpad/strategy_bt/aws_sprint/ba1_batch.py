@@ -285,9 +285,10 @@ def aggregate(config, output, count, batch):
     histogram = Counter()
     status = Counter()
     for number, expected in chunks(config):
-        for row in read_chunk(checkpoint(output, number), expected, batch):
+        rows = read_chunk(checkpoint(output, number), expected, batch)
+        for (_, cell), row in zip(expected, rows, strict=True):
             status[row["status"]] += 1
-            if row["status"] == "ok":
+            if row["status"] == "ok" and cell["mode"] == "with_delisted":
                 histogram[circular_p(row["metrics"], draws)] += 1
     adjusted = {}
     rank = 0
@@ -334,8 +335,9 @@ def aggregate(config, output, count, batch):
                         del stress["symbols"]
                     gates[name] = all(stress.values())
                 p = circular_p(m, draws) if m else 1.
-                b = min(1., p * trials)
-                h = adjusted[p] if m else 1.
+                eligible = row["status"] == "ok" and mode == "with_delisted"
+                b = min(1., p * trials) if eligible else 1.
+                h = adjusted.get(p, 1.) if eligible else 1.
                 dsr = m["dsr"] if m else {}
                 gates.update(circular=p <= .05, bonferroni=b <= .05, holm=h <= .05,
                              dsr=(dsr.get("dsr") or 0) >= .95, paired=pair_status == "PAIRED")

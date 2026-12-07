@@ -627,8 +627,8 @@ class TestFX2Regressions(unittest.TestCase):
                 "min_achievable_p": 1.0 / 1001.0,
                 "null_resolution_warning": False,
                 "null_skipped": False,
-                "emp_p_sharpe": 0.001,
-                "emp_p_net": 0.001,
+                "emp_p_sharpe": 1 / 1001,
+                "emp_p_net": 1 / 1001,
             },
             "stress_retention": {"stress_pass": True},
         }
@@ -653,7 +653,7 @@ class TestFX2Regressions(unittest.TestCase):
 
         # 4. Failing emp_p_net (even if emp_p_sharpe is tiny) MUST block gate
         r_pnet = json.loads(json.dumps(rec))
-        r_pnet["null_stats"]["emp_p_net"] = 0.50
+        r_pnet["null_stats"]["emp_p_net"] = 501 / 1001
         ba2_smoke_run.apply_batch_post_processing([r_pnet])
         self.assertFalse(r_pnet["post_processing"]["passes_adjusted_gate"])
 

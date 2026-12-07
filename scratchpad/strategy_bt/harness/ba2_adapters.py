@@ -83,10 +83,13 @@ def _positive_marks(arr: np.ndarray) -> np.ndarray:
 def ba2_coin_panel_to_ba1_panel(panel: CoinUniversePanel) -> BA1CompatPanel:
     """Convert a BA2 CoinUniversePanel into a BA1-compatible rectangular Panel."""
     n_rows, n_syms = panel.opens.shape
-    active = np.zeros((n_rows, n_syms), dtype=float)
+    active = panel.tradable.astype(float, copy=True)
     exits = np.zeros((n_rows, n_syms), dtype=float)
-    opens = _positive_marks(panel.opens)
-    closes = _positive_marks(panel.closes)
+    opens = _positive_marks(np.where(panel.tradable, panel.opens, panel.mark_opens))
+    closes = _positive_marks(np.where(panel.tradable, panel.closes, panel.mark_closes))
+    terminal_marks = panel.mark_opens[-1]
+    marked = np.isfinite(terminal_marks) & (terminal_marks > 0.)
+    opens[-1, marked] = terminal_marks[marked]
 
     highs = np.vstack([_positive_marks(panel.highs), closes[-1:]])
     lows = np.vstack([_positive_marks(panel.lows), closes[-1:]])
@@ -101,17 +104,11 @@ def ba2_coin_panel_to_ba1_panel(panel: CoinUniversePanel) -> BA1CompatPanel:
     for j in range(n_syms):
         dd = panel.delist_day[j]
         if dd is not None and dd + 1 < n_rows:
-            live_rows = np.flatnonzero(panel.tradable[: dd + 1, j])
-            start_j = int(live_rows[0]) if len(live_rows) > 0 else 0
-            active[start_j : dd + 1, j] = 1.0
+            active[dd + 1 :, j] = 0.0
             exits[dd + 1, j] = 1.0
             opens[dd + 1, j] = closes[dd, j]
             settle0[dd + 1, j] = 0.0
             delisted_syms.append(panel.symbols[j])
-        else:
-            live_rows = np.flatnonzero(panel.tradable[:-1, j])
-            start_j = int(live_rows[0]) if len(live_rows) > 0 else 0
-            active[start_j:, j] = 1.0
 
     spot_close = np.vstack([
         np.asarray(panel.spot_closes, dtype=float).copy(),
@@ -536,6 +533,8 @@ def ba2_coin_panel_to_ba3_arrays(
             survivors[j] = False
             ret_idx = min(int(dd) + 1, n_rows - 1)
             retire[ret_idx, j] = True
+            opens[ret_idx, j] = closes[dd, j]
+            settlements[ret_idx, 0, j] = 0.0
             tradable[ret_idx:, j] = False
             eligible[ret_idx:, j] = False
             if ret_idx + 1 < n_rows:
