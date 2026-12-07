@@ -26,11 +26,70 @@ from ba2_eval import (
     bonferroni_adjust,
     compare_survivorship_pair,
     deflated_sharpe_ratio,
-    evaluate_cell,
+    evaluate_cell_with_stress,
     holm_adjust,
 )
 from ba2_loaders import INTERFACE_VERSION, load_coin_universe, load_us_etf_universe, trading_data_root
 from ba2_registry import export_catalog_dict, list_plugins, make_cell_spec
+
+
+def apply_batch_post_processing(results: list[dict[str, Any]]) -> int:
+    """Apply Bonferroni/Holm (on both Sharpe and Net p-values), DSR, and full gate check."""
+    n_denom = sum(1 for r in results if r.get("counts_in_denominator", True))
+    if n_denom < 1:
+        return 0
+    p_sharpe = [float(r.get("null_stats", {}).get("emp_p_sharpe", 1.0)) for r in results]
+    p_net = [float(r.get("null_stats", {}).get("emp_p_net", 1.0)) for r in results]
+    bonf_sh = bonferroni_adjust(p_sharpe, n_denom)
+    holm_sh = holm_adjust(p_sharpe, n_denom)
+    bonf_net = bonferroni_adjust(p_net, n_denom)
+    holm_net = holm_adjust(p_net, n_denom)
+
+    for idx, r in enumerate(results):
+        ann = 365.0 if r["market"] == "coin" else 252.0
+        m = r["metrics"]
+        dsr_info = deflated_sharpe_ratio(
+            sharpe_ann=float(m.get("sharpe", 0.0)),
+            n_obs=int(m.get("n_obs", 0)),
+            skew=float(m.get("skew", 0.0)),
+            ex_kurt=float(m.get("ex_kurt", 0.0)),
+            n_trials=n_denom,
+            ann_factor=ann,
+        )
+        stress_ok = bool(r.get("stress_retention", {}).get("stress_pass", False))
+        conc_ok = bool(
+            r.get("oos_checks", {}).get("concentration_pass", False)
+            and float(m.get("max_year_log_share", 1.0)) <= 0.70
+        )
+        null_ok = (
+            not bool(r.get("null_stats", {}).get("null_skipped", True))
+            and holm_sh[idx] <= 0.05
+            and holm_net[idx] <= 0.05
+        )
+        r["post_processing"] = {
+            "denominator_n": n_denom,
+            "bonferroni_p_sharpe": bonf_sh[idx],
+            "holm_p_sharpe": holm_sh[idx],
+            "bonferroni_p_net": bonf_net[idx],
+            "holm_p_net": holm_net[idx],
+            "dsr": dsr_info["dsr"],
+            "sr0_ann": dsr_info["sr0_ann"],
+            "z_dsr": dsr_info["z_dsr"],
+            "stress_pass": stress_ok,
+            "concentration_pass": conc_ok,
+            "passes_adjusted_gate": bool(
+                r.get("status") == "OK"
+                and null_ok
+                and dsr_info["dsr"] >= 0.95
+                and r.get("benchmarks", {}).get("beats_static_benchmark", False)
+                and r.get("oos_checks", {}).get("time_oos_pass", False)
+                and r.get("oos_checks", {}).get("symbol_oos_pass", False)
+                and conc_ok
+                and stress_ok
+                and r.get("universe_mode") == "with_delisted"
+            ),
+        }
+    return n_denom
 
 
 def run_smoke(
@@ -39,10 +98,13 @@ def run_smoke(
     n_null_shifts: int = 1000,
     min_qvol_usd: float = 1_000_000.0,
     seed: int = 20261207,
+    allow_small_null_for_test: bool = False,
 ) -> dict[str, Any]:
     out_path = require_within_trading_data(out_path)
     if out_path.exists():
         raise FileExistsError(f"Refusing to overwrite existing output: {out_path}")
+    if n_null_shifts < 1000 and not allow_small_null_for_test:
+        raise ValueError(f"n_null_shifts must be >= 1000 for smoke/batch runs; got {n_null_shifts}")
 
     coin_surv = load_coin_universe("survivor_only", min_qvol_usd=min_qvol_usd)
     coin_del = load_coin_universe("with_delisted", min_qvol_usd=min_qvol_usd)
@@ -64,12 +126,15 @@ def run_smoke(
                 min_qvol_usd=min_qvol_usd,
                 delist_haircut=0.0,
             )
-            res = evaluate_cell(cell, panel, n_null_shifts=n_null_shifts, seed=seed, run_oos_checks=True)
-            results.append(res)
-            if mode == "survivor_only":
-                by_pair_surv[cell.pair_key] = res
-            else:
-                by_pair_del[cell.pair_key] = res
+            bundle = evaluate_cell_with_stress(
+                cell, panel, n_null_shifts=n_null_shifts, seed=seed, run_oos_checks=True
+            )
+            results.extend(bundle["all_records"])
+            for rec in bundle["all_records"]:
+                if mode == "survivor_only":
+                    by_pair_surv[rec["pair_key"]] = rec
+                else:
+                    by_pair_del[rec["pair_key"]] = rec
 
     for spec in list_plugins("us_etf"):
         cell = make_cell_spec(
@@ -82,45 +147,17 @@ def run_smoke(
             min_qvol_usd=0.0,
             delist_haircut=0.0,
         )
-        res = evaluate_cell(cell, us_panel, n_null_shifts=n_null_shifts, seed=seed, run_oos_checks=True)
-        results.append(res)
-
-    n_denom = sum(1 for r in results if r.get("counts_in_denominator", True))
-    p_sharpe = [float(r["null_stats"].get("emp_p_sharpe", 1.0)) for r in results]
-    bonf = bonferroni_adjust(p_sharpe, n_denom)
-    holm = holm_adjust(p_sharpe, n_denom)
-
-    for idx, r in enumerate(results):
-        ann = 365.0 if r["market"] == "coin" else 252.0
-        m = r["metrics"]
-        dsr_info = deflated_sharpe_ratio(
-            sharpe_ann=float(m["sharpe"]),
-            n_obs=int(m["n_obs"]),
-            skew=float(m["skew"]),
-            ex_kurt=float(m["ex_kurt"]),
-            n_trials=n_denom,
-            ann_factor=ann,
+        bundle = evaluate_cell_with_stress(
+            cell, us_panel, n_null_shifts=n_null_shifts, seed=seed, run_oos_checks=True
         )
-        r["post_processing"] = {
-            "denominator_n": n_denom,
-            "bonferroni_p_sharpe": bonf[idx],
-            "holm_p_sharpe": holm[idx],
-            "dsr": dsr_info["dsr"],
-            "sr0_ann": dsr_info["sr0_ann"],
-            "z_dsr": dsr_info["z_dsr"],
-            "passes_adjusted_gate": bool(
-                holm[idx] <= 0.05
-                and dsr_info["dsr"] >= 0.95
-                and r["benchmarks"]["beats_static_benchmark"]
-                and r["oos_checks"].get("time_oos_pass", False)
-                and (r["oos_checks"].get("symbol_oos_pass", True) if r["market"] == "coin" else True)
-                and r["universe_mode"] == "with_delisted"
-            ),
-        }
+        results.extend(bundle["all_records"])
+
+    n_denom = apply_batch_post_processing(results)
 
     paired_comparisons = [
         compare_survivorship_pair(by_pair_surv[pk], by_pair_del[pk])
         for pk in sorted(by_pair_surv.keys())
+        if pk in by_pair_del
     ]
 
     payload = {

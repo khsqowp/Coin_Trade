@@ -63,12 +63,13 @@ def _perturb_and_shift_coin_after(panel: CoinUniversePanel, d: int, seed: int = 
 
     # Recompute PIT eligible mask on perturbed data (must still stay identical on <= d)
     new_elig = compute_pit_liquidity_mask(
-        qvol_eff=alt.qvol_eff,
-        closes=alt.closes[:-1],
-        tradable_complete=alt.tradable[:-1],
+        alt.qvol_eff,
+        alt.closes[:-1],
+        alt.tradable[:-1],
         min_qvol_usd=alt.min_qvol_usd,
         window=int(alt.provenance.get("liq_window", 21)),
         min_obs_7d=int(alt.provenance.get("min_obs_7d", 6)),
+        delist_day=alt.delist_day,
     )
     return CoinUniversePanel(
         mode=alt.mode,

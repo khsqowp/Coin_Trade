@@ -202,11 +202,15 @@ def export_catalog_dict() -> dict[str, Any]:
     """Export full declarative catalog for BA1 YAML/JSON grid generators."""
     coin_plugins = list_plugins("coin")
     us_plugins = list_plugins("us_etf")
+    total_coin = sum(p.param_grid_size() for p in coin_plugins)
+    total_us = sum(p.param_grid_size() for p in us_plugins)
     return {
         "interface_version": INTERFACE_VERSION,
         "coin_family_count": len(coin_plugins),
         "us_etf_family_count": len(us_plugins),
-        "total_param_combos_coin": sum(p.param_grid_size() for p in coin_plugins),
-        "total_param_combos_us_etf": sum(p.param_grid_size() for p in us_plugins),
+        "total_param_combos_coin": total_coin,
+        "total_param_combos_us_etf": total_us,
+        "unique_effective_combos_coin": total_coin,
+        "unique_effective_combos_us_etf": total_us,
         "plugins": [p.to_catalog_entry() for p in list_plugins()],
     }

@@ -11,13 +11,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from hashlib import sha256
+import io
 import json
 import os
 from pathlib import Path
 import sys
-from typing import Any
+from typing import Any, Sequence
+import zipfile
 
 import numpy as np
+from numpy.lib import format as npy_format
 import pandas as pd
 
 HERE = Path(__file__).resolve().parent
@@ -43,9 +46,39 @@ COIN_TRAIN_CUTOFF_TS = pd.Timestamp(COIN_TRAIN_CUTOFF, tz="UTC")
 US_TRAIN_CUTOFF_TS = pd.Timestamp(US_TRAIN_CUTOFF)
 SEALED_START_UTC = pd.Timestamp(SEALED_START, tz="UTC")
 SEALED_START_NAIVE = pd.Timestamp(SEALED_START)
+COIN_TRAIN_CUTOFF_MS = int(COIN_TRAIN_CUTOFF_TS.as_unit("ms").value)
+SEALED_START_MS = int(SEALED_START_UTC.as_unit("ms").value)
 
 VALID_COIN_MODES = ("survivor_only", "with_delisted")
 VALID_US_MODES = ("survivor_only",)
+
+# Pinned TRAIN-only local coin snapshots (verified <= 2023-11-06; fail-closed before deserializing prices)
+PINNED_COIN_INPUTS: dict[str, tuple[int, str]] = {
+    "d1_panel_20261206.json": (
+        80300,
+        "40b8b389970bfc312adad6216bb3a35d95521b11aea04851db04bbd116e98032",
+    ),
+    "d1_daily_panels_20261206.npz": (
+        3816303,
+        "1102ba713479fe78f8a9d6d11d95cac534d34c95c872ab9a118dc3d2041bbfc8",
+    ),
+    "cache/c1_oos/c1_panel_um_e9f138698db9a4b5.meta.json": (
+        10975,
+        "ffa50c936d5e99b567bb5fc9d62745d454dfb600ffed544a8eeda59a9fb79452",
+    ),
+    "cache/c1_oos/c1_panel_um_e9f138698db9a4b5.npz": (
+        2137876,
+        "f30b218961263f628031ebdebc813019b6c1973c5f960d7061c40f6d7729be18",
+    ),
+    "cache/c1_oos/c1_panel_spot_62f3d5a6ce1eb5da.meta.json": (
+        10781,
+        "ca6f2886473ee9e4cd06dc1eca3edea28dd04b307b9aafb861bf8d7d13f8ec07",
+    ),
+    "cache/c1_oos/c1_panel_spot_62f3d5a6ce1eb5da.npz": (
+        4742611,
+        "4cefefe45c5cf6d1c4755839c9d14140f184e5ba640ba90be186084c0a4c11b3",
+    ),
+}
 
 
 def trading_data_root() -> Path:
@@ -81,24 +114,51 @@ def assert_train_dates_us(dates: pd.DatetimeIndex) -> None:
 
 def compute_pit_liquidity_mask(
     qvol_eff: np.ndarray,
-    closes: np.ndarray,
-    tradable_complete: np.ndarray,
+    closes_or_tradable: np.ndarray,
+    tradable_or_min_qvol: np.ndarray | float | None = None,
     *,
+    closes: np.ndarray | None = None,
+    tradable_complete: np.ndarray | None = None,
     min_qvol_usd: float = 1_000_000.0,
     window: int = 21,
     min_obs_7d: int = 6,
+    delist_day: Sequence[int | None] | None = None,
 ) -> np.ndarray:
     """Strictly causal point-in-time (PIT) liquidity and tradability mask.
+
+    Supports both:
+      - BA_INTERFACE.md positional form:
+          compute_pit_liquidity_mask(qvol_eff, tradable, min_qvol_usd, window=21, min_obs_7d=6)
+      - Explicit 3-array form (positional or keyword):
+          compute_pit_liquidity_mask(qvol_eff, closes, tradable_complete, *, min_qvol_usd=..., delist_day=...)
 
     For each day d and symbol i, eligible[d, i] depends ONLY on rows <= d:
       1. tradable_complete[d, i] is True, closes[d, i] > 0, qvol_eff[d, i] > 0
       2. Count of positive-volume tradable observations in [d-6 .. d] >= min_obs_7d
       3. Rolling median of positive qvol_eff in [d-window+1 .. d] >= min_qvol_usd
          (when min_qvol_usd > 0; if min_qvol_usd == 0, any positive qvol passes)
+      4. Past/current delisted symbols (delist_day[i] is not None and d >= delist_day[i]) are False.
     """
     qvol = np.asarray(qvol_eff, dtype=float)
-    cl = np.asarray(closes, dtype=float)
-    tr = np.asarray(tradable_complete, dtype=bool)
+    if closes is not None and tradable_complete is not None:
+        cl = np.asarray(closes, dtype=float)
+        tr = np.asarray(tradable_complete, dtype=bool)
+    elif (
+        isinstance(closes_or_tradable, np.ndarray)
+        and closes_or_tradable.dtype == np.bool_
+        and (tradable_or_min_qvol is None or np.isscalar(tradable_or_min_qvol))
+    ):
+        # BA_INTERFACE.md 3-arg signature: (qvol_eff, tradable, min_qvol_usd, ...)
+        tr = np.asarray(closes_or_tradable, dtype=bool)
+        cl = np.ones_like(qvol, dtype=float)
+        if tradable_or_min_qvol is not None:
+            min_qvol_usd = float(tradable_or_min_qvol)
+    else:
+        cl = np.asarray(closes_or_tradable, dtype=float)
+        if tradable_or_min_qvol is None:
+            raise ValueError("tradable_complete array is required when closes is supplied")
+        tr = np.asarray(tradable_or_min_qvol, dtype=bool)
+
     if qvol.shape != cl.shape or qvol.shape != tr.shape or qvol.ndim != 2:
         raise ValueError(f"Mismatched shapes: qvol={qvol.shape}, cl={cl.shape}, tr={tr.shape}")
     if min_qvol_usd < 0 or window < 1 or min_obs_7d < 1:
@@ -109,10 +169,21 @@ def compute_pit_liquidity_mask(
     obs_7d = q_clean.rolling(7, min_periods=1).count().to_numpy(dtype=float)
     ok_obs = obs_7d >= float(min_obs_7d)
     if min_qvol_usd <= 0.0:
-        return active_now & ok_obs
-    med_liq = q_clean.rolling(window, min_periods=min(min_obs_7d, window)).median().to_numpy(dtype=float)
-    ok_liq = np.isfinite(med_liq) & (med_liq >= float(min_qvol_usd))
-    return active_now & ok_obs & ok_liq
+        mask = active_now & ok_obs
+    else:
+        med_liq = q_clean.rolling(window, min_periods=min(min_obs_7d, window)).median().to_numpy(dtype=float)
+        ok_liq = np.isfinite(med_liq) & (med_liq >= float(min_qvol_usd))
+        mask = active_now & ok_obs & ok_liq
+
+    if delist_day is not None:
+        if len(delist_day) != qvol.shape[1]:
+            raise ValueError(f"delist_day length {len(delist_day)} != n_symbols {qvol.shape[1]}")
+        for col, dd in enumerate(delist_day):
+            if dd is not None:
+                dd_i = int(dd)
+                if dd_i < mask.shape[0]:
+                    mask[max(0, dd_i) :, col] = False
+    return mask
 
 
 @dataclass(frozen=True)
@@ -196,6 +267,7 @@ class UsEtfUniversePanel:
     raw_closes: pd.DataFrame                  # (T, N)
     delisted_panel_available: bool
     provenance: dict[str, Any]
+    eligible: np.ndarray | None = None        # optional (T, N) bool mask (used for symbol half-split)
 
     @property
     def n_complete(self) -> int:
@@ -224,13 +296,184 @@ class UsEtfUniversePanel:
             raw_closes=self.raw_closes.copy(),
             delisted_panel_available=self.delisted_panel_available,
             provenance=dict(self.provenance),
+            eligible=None if self.eligible is None else self.eligible.copy(),
         )
+
+
+def _read_npy_header_shape(zf: zipfile.ZipFile, member_name: str) -> tuple[int, ...]:
+    """Read ONLY the .npy header tuple shape inside an .npz archive without deserializing array body."""
+    with zf.open(member_name, "r") as fh:
+        version = npy_format.read_magic(fh)
+        if version == (1, 0):
+            shape, _fortran, _dtype = npy_format.read_array_header_1_0(fh)
+        elif version == (2, 0):
+            shape, _fortran, _dtype = npy_format.read_array_header_2_0(fh)
+        else:
+            shape, _fortran, _dtype = npy_format._read_array_header(fh, version)
+        return tuple(int(x) for x in shape)
+
+
+def _read_npy_int64_index_only(zf: zipfile.ZipFile, member_name: str) -> np.ndarray:
+    """Read ONLY a 1D int64 timestamp index array from an .npz archive (never price arrays)."""
+    with zf.open(member_name, "r") as fh:
+        buf = io.BytesIO(fh.read())
+    arr = npy_format.read_array(buf, allow_pickle=False)
+    if arr.ndim != 1 or not np.issubdtype(arr.dtype, np.integer):
+        raise ValueError(f"Expected 1D integer index array in {member_name}, got {arr.shape}/{arr.dtype}")
+    return arr.astype(np.int64, copy=False)
+
+
+def verify_npz_boundary_pre_load(
+    *,
+    npz_path: Path,
+    meta_path: Path,
+    expected_sha: str | None = None,
+    expected_size: int | None = None,
+    cutoff_ms: int = COIN_TRAIN_CUTOFF_MS,
+    sealed_ms: int = SEALED_START_MS,
+    expected_rows: int | None = None,
+    shape_member: str = "closes.npy",
+    index_members: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Fail-closed pre-load integrity & TRAIN boundary check BEFORE deserializing any price array."""
+    npz_path = require_within_trading_data(npz_path)
+    meta_path = require_within_trading_data(meta_path)
+    if not npz_path.is_file() or not meta_path.is_file():
+        raise FileNotFoundError(f"Missing coin input file: {npz_path} or {meta_path}")
+
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    if "last_open_ms" in meta:
+        last_open_ms = int(meta["last_open_ms"])
+        if last_open_ms >= sealed_ms:
+            raise ValueError(f"Sealed data blocked in meta {meta_path.name}: {last_open_ms} >= {sealed_ms}")
+        if last_open_ms > cutoff_ms:
+            raise ValueError(f"Holdout data blocked in meta {meta_path.name}: {last_open_ms} > {cutoff_ms}")
+    if "last_price_date" in meta:
+        lp = pd.Timestamp(str(meta["last_price_date"]), tz="UTC")
+        if lp >= SEALED_START_UTC or lp > COIN_TRAIN_CUTOFF_TS:
+            raise ValueError(f"Post-cutoff last_price_date in {meta_path.name}: {meta['last_price_date']}")
+    for sym, sm in (meta.get("symbol_meta") or {}).items():
+        ld = sm.get("last_date")
+        if ld is not None:
+            ts = pd.Timestamp(str(ld), tz="UTC")
+            if ts >= SEALED_START_UTC or ts > COIN_TRAIN_CUTOFF_TS:
+                raise ValueError(f"Post-cutoff symbol_meta date for {sym} in {meta_path.name}: {ld}")
+
+    raw_bytes = npz_path.read_bytes()
+    actual_size = len(raw_bytes)
+    actual_sha = sha256(raw_bytes).hexdigest()
+    if expected_size is not None and actual_size != expected_size:
+        raise ValueError(f"Size mismatch for {npz_path.name}: {actual_size} != {expected_size}")
+    if expected_sha is not None and actual_sha != expected_sha:
+        raise ValueError(f"SHA-256 mismatch for {npz_path.name}: {actual_sha[:12]} != {expected_sha[:12]}")
+
+    max_ms: int | None = None
+    with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
+        names = set(zf.namelist())
+        if shape_member in names:
+            shape = _read_npy_header_shape(zf, shape_member)
+            if expected_rows is not None and shape[0] != expected_rows:
+                raise ValueError(
+                    f"Row count mismatch in {npz_path.name}:{shape_member}: {shape[0]} != {expected_rows}"
+                )
+        for im in index_members:
+            if im not in names:
+                raise ValueError(f"Missing required timestamp index {im} in {npz_path.name}")
+            idx_arr = _read_npy_int64_index_only(zf, im)
+            if len(idx_arr) == 0:
+                raise ValueError(f"Empty timestamp index {im} in {npz_path.name}")
+            im_max = int(idx_arr.max())
+            if im_max >= sealed_ms:
+                raise ValueError(f"Sealed timestamp in {npz_path.name}:{im}: {im_max} >= {sealed_ms}")
+            if im_max > cutoff_ms:
+                raise ValueError(f"Holdout timestamp in {npz_path.name}:{im}: {im_max} > {cutoff_ms}")
+            max_ms = im_max if max_ms is None else max(max_ms, im_max)
+
+    if max_ms is None and "last_open_ms" in meta:
+        max_ms = int(meta["last_open_ms"])
+    return {
+        "npz_sha256": actual_sha,
+        "npz_size": actual_size,
+        "meta_sha256": sha256(meta_path.read_bytes()).hexdigest(),
+        "max_ms": max_ms,
+    }
+
+
+def verify_coin_inputs_pre_load(root: Path) -> dict[str, Any]:
+    """Verify all pinned D1 + C1 coin TRAIN snapshots BEFORE deserializing any price array."""
+    root = require_within_trading_data(root)
+    d1_meta_path = require_within_trading_data(root / "d1_panel_20261206.json")
+    d1_npz_path = require_within_trading_data(root / "d1_daily_panels_20261206.npz")
+
+    # 1. Verify pinned metadata sizes & hashes first
+    d1_meta_exp_sz, d1_meta_exp_sha = PINNED_COIN_INPUTS["d1_panel_20261206.json"]
+    d1_meta_bytes = d1_meta_path.read_bytes()
+    if len(d1_meta_bytes) != d1_meta_exp_sz or sha256(d1_meta_bytes).hexdigest() != d1_meta_exp_sha:
+        raise ValueError("d1_panel_20261206.json failed pinned size/SHA-256 pre-load check")
+
+    # 2. Verify D1 npz pinned digest and index_ms arrays before loading prices
+    d1_exp_sz, d1_exp_sha = PINNED_COIN_INPUTS["d1_daily_panels_20261206.npz"]
+    d1_info = verify_npz_boundary_pre_load(
+        npz_path=d1_npz_path,
+        meta_path=d1_meta_path,
+        expected_sha=d1_exp_sha,
+        expected_size=d1_exp_sz,
+        expected_rows=1096,
+        shape_member="um_closes.npy",
+        index_members=("um_index_ms.npy", "spot_index_ms.npy"),
+    )
+
+    # 3. Verify C1 UM & Spot cache metadata, pinned SHA-256, and .npy header row counts
+    universes = C1.discover_binance_universes()
+    c1_infos: dict[str, dict[str, Any]] = {}
+    day_ms = 86_400_000
+    for kind, used_syms, start_ms in (
+        ("um", C1.USED_UM_SYMBOLS, int(C1.START_UM)),
+        ("spot", C1.USED_SPOT_SYMBOLS, int(C1.START_SPOT)),
+    ):
+        extra = tuple(s for s in universes[f"all_{kind}"] if s not in used_syms)
+        tag = C1._cache_key(kind, extra, False)
+        rel_meta = f"cache/c1_oos/c1_panel_{kind}_{tag}.meta.json"
+        rel_npz = f"cache/c1_oos/c1_panel_{kind}_{tag}.npz"
+        meta_p = require_within_trading_data(root / rel_meta)
+        npz_p = require_within_trading_data(root / rel_npz)
+        if rel_meta not in PINNED_COIN_INPUTS or rel_npz not in PINNED_COIN_INPUTS:
+            raise ValueError(f"Unpinned C1 {kind} cache path: {rel_npz}")
+        exp_m_sz, exp_m_sha = PINNED_COIN_INPUTS[rel_meta]
+        m_bytes = meta_p.read_bytes()
+        if len(m_bytes) != exp_m_sz or sha256(m_bytes).hexdigest() != exp_m_sha:
+            raise ValueError(f"{rel_meta} failed pinned size/SHA-256 pre-load check")
+        exp_n_sz, exp_n_sha = PINNED_COIN_INPUTS[rel_npz]
+        expected_rows = (int(C1.LAST_OPEN) - start_ms) // day_ms + 1
+        c1_infos[kind] = verify_npz_boundary_pre_load(
+            npz_path=npz_p,
+            meta_path=meta_p,
+            expected_sha=exp_n_sha,
+            expected_size=exp_n_sz,
+            expected_rows=expected_rows,
+            shape_member="closes.npy",
+        )
+        c1_infos[kind]["rel_npz"] = rel_npz
+
+    max_ms = max(
+        x for x in (d1_info["max_ms"], c1_infos["um"]["max_ms"], c1_infos["spot"]["max_ms"]) if x is not None
+    )
+    max_date_str = str(pd.Timestamp(max_ms, unit="ms", tz="UTC").date())
+    return {
+        "pre_load_verified": True,
+        "max_verified_ms": max_ms,
+        "max_verified_date": max_date_str,
+        "d1": d1_info,
+        "c1_um": c1_infos["um"],
+        "c1_spot": c1_infos["spot"],
+    }
 
 
 def _load_extended_spot_closes(
     um_symbols: tuple[str, ...],
     um_index_ms: np.ndarray,
     d1_spot_df: pd.DataFrame,
+    pre_verified_spot: dict[str, Any] | None = None,
 ) -> tuple[np.ndarray, dict[str, str]]:
     """Align D1 spot (64 syms) + C1 OOS spot (25 syms) strictly <= 2023-10-31 onto UM grid."""
     n_complete = len(um_index_ms) - 1
@@ -244,6 +487,17 @@ def _load_extended_spot_closes(
     c1_spot_npz = require_within_trading_data(C1.c1_cache_dir() / f"c1_panel_spot_{tag}.npz")
     c1_spot_meta = require_within_trading_data(C1.c1_cache_dir() / f"c1_panel_spot_{tag}.meta.json")
     if c1_spot_npz.is_file() and c1_spot_meta.is_file():
+        # Pre-load boundary verification BEFORE deserializing any price array
+        if pre_verified_spot is None:
+            pre_info = verify_npz_boundary_pre_load(
+                npz_path=c1_spot_npz,
+                meta_path=c1_spot_meta,
+                cutoff_ms=COIN_TRAIN_CUTOFF_MS,
+                sealed_ms=SEALED_START_MS,
+            )
+            pre_sha = pre_info["npz_sha256"]
+        else:
+            pre_sha = str(pre_verified_spot["npz_sha256"])
         meta = json.loads(c1_spot_meta.read_text(encoding="utf-8"))
         if meta.get("symbols") == list(extra_spot) and meta.get("last_open_ms") == C1.LAST_OPEN:
             with np.load(c1_spot_npz, allow_pickle=False) as cspot:
@@ -252,6 +506,8 @@ def _load_extended_spot_closes(
                 n_sp_total = int(cspot["closes"].shape[0])
                 day_ms = 86_400_000
                 sp_idx = int(C1.LAST_OPEN) - np.arange(n_sp_total - 1, -1, -1, dtype=np.int64) * day_ms
+                if int(sp_idx.max()) > COIN_TRAIN_CUTOFF_MS or int(sp_idx.max()) >= SEALED_START_MS:
+                    raise ValueError("C1 spot index exceeded TRAIN cutoff")
                 offset = int(np.searchsorted(sp_idx, um_index_ms[0]))
                 if offset + n_complete <= len(sp_idx) - 1 and np.array_equal(
                     sp_idx[offset : offset + n_complete], um_index_ms[:-1]
@@ -265,7 +521,7 @@ def _load_extended_spot_closes(
                             )
                             spot_df[sym] = vals
             root = trading_data_root()
-            extra_sources[str(c1_spot_npz.relative_to(root))] = sha256(c1_spot_npz.read_bytes()).hexdigest()
+            extra_sources[str(c1_spot_npz.relative_to(root))] = pre_sha
 
     aligned = spot_df.reindex(columns=um_symbols).to_numpy(dtype=float)
     aligned = np.where(np.isfinite(aligned) & (aligned > 0.0), aligned, np.nan)
@@ -313,6 +569,7 @@ def load_coin_universe(
     root = trading_data_root()
     d1_meta_path = require_within_trading_data(root / "d1_panel_20261206.json")
     manifest_info = _verify_delisted_manifest(root, d1_meta_path)
+    preload_info = verify_coin_inputs_pre_load(root)
 
     dynamic, spot_df, _btc_open, sources = CR2_panel.load_panel()
     panel = dynamic.panel
@@ -320,7 +577,9 @@ def load_coin_universe(
 
     delisted_set = set(dynamic.injected)
     all_symbols = tuple(panel.symbols)
-    spot_full, spot_sources = _load_extended_spot_closes(all_symbols, panel.index_ms, spot_df)
+    spot_full, spot_sources = _load_extended_spot_closes(
+        all_symbols, panel.index_ms, spot_df, pre_verified_spot=preload_info["c1_spot"]
+    )
     sources.update(spot_sources)
 
     if mode == "survivor_only":
@@ -349,13 +608,15 @@ def load_coin_universe(
     spot_closes = spot_full[:, keep_idx].copy()
 
     eligible = compute_pit_liquidity_mask(
-        qvol_eff=qvol_eff,
-        closes=closes[:-1],
-        tradable_complete=tradable[:-1],
+        qvol_eff,
+        closes[:-1],
+        tradable[:-1],
         min_qvol_usd=min_qvol_usd,
         window=liq_window,
         min_obs_7d=min_obs_7d,
+        delist_day=delist_day,
     )
+    spot_missing = [symbols[i] for i in range(len(symbols)) if not np.isfinite(spot_closes[:, i]).any()]
 
     provenance = {
         "interface_version": INTERFACE_VERSION,
@@ -368,9 +629,20 @@ def load_coin_universe(
         "n_survivor_symbols": sum(not x for x in is_delisted_symbol),
         "n_delisted_symbols": sum(is_delisted_symbol),
         "n_spot_basis_covered": int(np.isfinite(spot_closes).any(axis=0).sum()),
+        "spot_basis_missing_symbols": spot_missing,
         "min_qvol_usd": float(min_qvol_usd),
         "liq_window": int(liq_window),
         "min_obs_7d": int(min_obs_7d),
+        "pre_load_verified": True,
+        "pre_load_max_verified_date": preload_info["max_verified_date"],
+        "population_scope": (
+            "partial_delisted_cohort_not_full_exchange"
+            if mode == "with_delisted"
+            else "survivor_only_local_subset"
+        ),
+        "full_exchange_pit_verified": False,
+        "delist_settlement_price_proxy": "last_observed_kline_close_unverified_official_settlement",
+        "final_liquidation_row_policy": "synthetic_prev_close_zero_00utc_funding_from_CR2_panel",
         "delisted_manifest": manifest_info,
         "sources_sha256": sources,
     }
@@ -419,6 +691,8 @@ def load_us_etf_universe(mode: str = "survivor_only") -> UsEtfUniversePanel:
         "n_sessions": int(len(adj_c)),
         "n_symbols": len(symbols),
         "delisted_panel_available": False,
+        "population_scope": "survivor_only_fixed_etf_11",
+        "full_exchange_pit_verified": False,
         "note": "No local US delisted ETF panel; labeled TRAIN_ONLY_NOT_G.",
         "qa": qa,
     }
@@ -454,12 +728,13 @@ def slice_coin_panel_prefix(panel: CoinUniversePanel, end_day_inclusive: int) ->
     liq_win = int(panel.provenance.get("liq_window", 21))
     min_obs_7d = int(panel.provenance.get("min_obs_7d", 6))
     eligible = compute_pit_liquidity_mask(
-        qvol_eff=panel.qvol_eff[:m],
-        closes=panel.closes[:m],
-        tradable_complete=panel.tradable[:m],
+        panel.qvol_eff[:m],
+        panel.closes[:m],
+        panel.tradable[:m],
         min_qvol_usd=panel.min_qvol_usd,
         window=liq_win,
         min_obs_7d=min_obs_7d,
+        delist_day=delist_day,
     )
     return CoinUniversePanel(
         mode=panel.mode,
@@ -502,6 +777,58 @@ def slice_us_panel_prefix(panel: UsEtfUniversePanel, end_day_inclusive: int) -> 
         raw_closes=panel.raw_closes.iloc[:m].copy(),
         delisted_panel_available=panel.delisted_panel_available,
         provenance=dict(panel.provenance),
+        eligible=None if panel.eligible is None else panel.eligible[:m].copy(),
+    )
+
+
+def slice_panel_prefix(
+    panel: CoinUniversePanel | UsEtfUniversePanel,
+    end_day_inclusive: int,
+) -> CoinUniversePanel | UsEtfUniversePanel:
+    """BA_INTERFACE.md canonical prefix slicer dispatching to coin or US ETF panel."""
+    if isinstance(panel, CoinUniversePanel):
+        return slice_coin_panel_prefix(panel, end_day_inclusive)
+    if isinstance(panel, UsEtfUniversePanel):
+        return slice_us_panel_prefix(panel, end_day_inclusive)
+    raise TypeError(f"Unsupported panel type for slice_panel_prefix: {type(panel)!r}")
+
+
+def extract_survivor_panel(panel: CoinUniversePanel) -> CoinUniversePanel:
+    """Extract a survivor_only CoinUniversePanel from a with_delisted panel with bit-identical survivors."""
+    keep_idx = np.array([i for i, is_del in enumerate(panel.is_delisted_symbol) if not is_del], dtype=int)
+    if len(keep_idx) == 0:
+        raise ValueError("No surviving symbols in CoinUniversePanel")
+    symbols = tuple(panel.symbols[i] for i in keep_idx)
+    if "BTCUSDT" not in symbols:
+        raise ValueError("BTCUSDT missing from survivor subset")
+    prov = dict(panel.provenance)
+    prov["mode"] = "survivor_only"
+    prov["n_symbols"] = len(symbols)
+    prov["n_survivor_symbols"] = len(symbols)
+    prov["n_delisted_symbols"] = 0
+    return CoinUniversePanel(
+        mode="survivor_only",
+        symbols=symbols,
+        index_ms=panel.index_ms.copy(),
+        dates=panel.dates.copy(),
+        opens=panel.opens[:, keep_idx].copy(),
+        highs=panel.highs[:, keep_idx].copy(),
+        lows=panel.lows[:, keep_idx].copy(),
+        closes=panel.closes[:, keep_idx].copy(),
+        volume=panel.volume[:, keep_idx].copy(),
+        qvol_eff=panel.qvol_eff[:, keep_idx].copy(),
+        settlements=panel.settlements[:, :, keep_idx].copy(),
+        funding=panel.funding[:, keep_idx].copy(),
+        tradable=panel.tradable[:, keep_idx].copy(),
+        mark_opens=panel.mark_opens[:, keep_idx].copy(),
+        mark_closes=panel.mark_closes[:, keep_idx].copy(),
+        delist_day=tuple(panel.delist_day[i] for i in keep_idx),
+        is_delisted_symbol=tuple(False for _ in keep_idx),
+        spot_closes=panel.spot_closes[:, keep_idx].copy(),
+        eligible=panel.eligible[:, keep_idx].copy(),
+        btc_idx=symbols.index("BTCUSDT"),
+        min_qvol_usd=panel.min_qvol_usd,
+        provenance=prov,
     )
 
 
@@ -514,17 +841,22 @@ def make_synthetic_coin_panel(
     mode: str = "with_delisted",
     min_qvol_usd: float = 1_000_000.0,
 ) -> CoinUniversePanel:
-    """Deterministic synthetic CoinUniversePanel with realistic delisting collapses for tests."""
+    """Deterministic synthetic CoinUniversePanel with realistic delisting collapses for tests.
+
+    Generates the full (n_survivors + n_delisted) panel first, then extracts the survivor subset
+    when mode='survivor_only' so both modes share BIT-IDENTICAL survivor prices, volumes, funding,
+    spot closes, and PIT eligibility masks for apples-to-apples survivorship testing.
+    """
     if mode not in VALID_COIN_MODES:
         raise ValueError(f"Invalid mode: {mode}")
     rng = np.random.default_rng(seed)
-    n_tot = n_survivors + (n_delisted if mode == "with_delisted" else 0)
+    n_tot = n_survivors + max(0, int(n_delisted))
     surv_names = ["BTCUSDT"] + [f"SURV{i:02d}USDT" for i in range(1, n_survivors)]
-    delist_names = [f"DELIST{i:02d}USDT" for i in range(n_delisted)] if mode == "with_delisted" else []
+    delist_names = [f"DELIST{i:02d}USDT" for i in range(max(0, int(n_delisted)))]
     symbols = tuple(surv_names + delist_names)
 
     dates = pd.date_range("2021-01-01", periods=n_days + 1, freq="D", tz="UTC")
-    index_ms = (dates.astype("int64") // 10**6).to_numpy()
+    index_ms = dates.as_unit("ms").asi8.copy()
     rets = rng.normal(0.0005, 0.03, size=(n_days + 1, n_tot))
     opens = 100.0 * np.exp(np.cumsum(rets, axis=0))
     closes = opens * np.exp(rng.normal(0.0, 0.015, size=(n_days + 1, n_tot)))
@@ -542,42 +874,42 @@ def make_synthetic_coin_panel(
 
     delist_day_list: list[int | None] = [None] * n_tot
     is_delisted_list = [False] * n_tot
-    if mode == "with_delisted":
-        for j in range(n_delisted):
-            col = n_survivors + j
-            is_delisted_list[col] = True
-            dd = min(n_days - 10, max(50, int(n_days * (0.45 + 0.15 * j))))
-            delist_day_list[col] = dd
-            # Simulate severe collapse over the 5 days leading into delisting
-            for k in range(max(1, dd - 4), dd + 1):
-                opens[k, col] = closes[k - 1, col] * 0.72
-                closes[k, col] = opens[k, col] * 0.65
-                highs[k, col] = max(opens[k, col], closes[k, col]) * 1.02
-                lows[k, col] = min(opens[k, col], closes[k, col]) * 0.95
-                spot_closes[k, col] = closes[k, col] * 1.01
-            tradable[dd + 1 :, col] = False
-            opens[dd + 1 :, col] = np.nan
-            closes[dd + 1 :, col] = np.nan
-            highs[dd + 1 :, col] = np.nan
-            lows[dd + 1 :, col] = np.nan
-            qvol_eff[dd + 1 :, col] = np.nan
-            volume[dd + 1 :, col] = np.nan
-            funding[dd + 1 :, col] = 0.0
-            settlements[dd + 1 :, :, col] = 0.0
-            spot_closes[dd + 1 :, col] = np.nan
+    for j in range(max(0, int(n_delisted))):
+        col = n_survivors + j
+        is_delisted_list[col] = True
+        dd = min(n_days - 10, max(50, int(n_days * (0.45 + 0.15 * j))))
+        delist_day_list[col] = dd
+        # Simulate severe collapse over the 5 days leading into delisting
+        for k in range(max(1, dd - 4), dd + 1):
+            opens[k, col] = closes[k - 1, col] * 0.72
+            closes[k, col] = opens[k, col] * 0.65
+            highs[k, col] = max(opens[k, col], closes[k, col]) * 1.02
+            lows[k, col] = min(opens[k, col], closes[k, col]) * 0.95
+            spot_closes[k, col] = closes[k, col] * 1.01
+        tradable[dd + 1 :, col] = False
+        opens[dd + 1 :, col] = np.nan
+        closes[dd + 1 :, col] = np.nan
+        highs[dd + 1 :, col] = np.nan
+        lows[dd + 1 :, col] = np.nan
+        qvol_eff[dd + 1 :, col] = np.nan
+        volume[dd + 1 :, col] = np.nan
+        funding[dd + 1 :, col] = 0.0
+        settlements[dd + 1 :, :, col] = 0.0
+        spot_closes[dd + 1 :, col] = np.nan
 
     mark_opens = pd.DataFrame(opens).ffill().to_numpy(dtype=float)
     mark_closes = pd.DataFrame(closes).ffill().to_numpy(dtype=float)
     eligible = compute_pit_liquidity_mask(
-        qvol_eff=qvol_eff,
-        closes=closes[:-1],
-        tradable_complete=tradable[:-1],
+        qvol_eff,
+        closes[:-1],
+        tradable[:-1],
         min_qvol_usd=min_qvol_usd,
         window=21,
         min_obs_7d=6,
+        delist_day=delist_day_list,
     )
-    return CoinUniversePanel(
-        mode=mode,
+    full_panel = CoinUniversePanel(
+        mode="with_delisted",
         symbols=symbols,
         index_ms=index_ms,
         dates=dates,
@@ -598,5 +930,19 @@ def make_synthetic_coin_panel(
         eligible=eligible,
         btc_idx=0,
         min_qvol_usd=float(min_qvol_usd),
-        provenance={"synthetic": True, "mode": mode, "seed": seed, "liq_window": 21, "min_obs_7d": 6},
+        provenance={
+            "synthetic": True,
+            "mode": "with_delisted",
+            "seed": seed,
+            "min_qvol_usd": float(min_qvol_usd),
+            "liq_window": 21,
+            "min_obs_7d": 6,
+            "population_scope": "synthetic_controlled_panel",
+            "full_exchange_pit_verified": False,
+            "delist_settlement_price_proxy": "synthetic_last_bar_close",
+            "final_liquidation_row_policy": "synthetic_prev_open_zero_00utc_funding",
+        },
     )
+    if mode == "survivor_only":
+        return extract_survivor_panel(full_panel)
+    return full_panel

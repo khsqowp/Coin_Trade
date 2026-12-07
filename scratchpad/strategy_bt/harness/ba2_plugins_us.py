@@ -9,9 +9,26 @@ from __future__ import annotations
 from typing import Any
 
 import numpy as np
-import pandas as pd
 
 from ba2_loaders import UsEtfUniversePanel
+
+
+def _apply_us_eligibility(
+    w: np.ndarray,
+    eligible_row: np.ndarray | None,
+    ief_idx: int,
+) -> np.ndarray:
+    """Redirect any weight on an ineligible non-cash symbol to IEF (cash fallback)."""
+    if eligible_row is None:
+        return w
+    out = w.copy()
+    inelig = ~eligible_row
+    inelig[ief_idx] = False
+    removed = float(out[inelig].sum())
+    if removed > 0.0:
+        out[inelig] = 0.0
+        out[ief_idx] += removed
+    return out
 
 
 def _vec(symbols: tuple[str, ...], **alloc: float) -> np.ndarray:
@@ -49,16 +66,19 @@ def us_trend_regime(panel: UsEtfUniversePanel, days: np.ndarray, params: dict[st
     else:
         raise ValueError(f"Unknown risk_off sleeve: {risk_off}")
 
+    ief_idx = syms.index("IEF")
     out = np.zeros((len(days), len(syms)), dtype=float)
     for row_i, d in enumerate(days):
         s_on = bool(np.isfinite(spy_fast[d]) and np.isfinite(spy_slow[d]) and spy_fast[d] > spy_slow[d])
         q_on = bool(np.isfinite(qqq_fast[d]) and np.isfinite(qqq_slow[d]) and qqq_fast[d] > qqq_slow[d])
         if s_on and q_on:
-            out[row_i] = w_on
+            w = w_on
         elif s_on or q_on:
-            out[row_i] = w_mid
+            w = w_mid
         else:
-            out[row_i] = w_off
+            w = w_off
+        elig_row = None if panel.eligible is None else panel.eligible[d]
+        out[row_i] = _apply_us_eligibility(w, elig_row, ief_idx)
     return out
 
 
@@ -77,6 +97,7 @@ def us_vol_scaling(panel: UsEtfUniversePanel, days: np.ndarray, params: dict[str
     rv_s = (spy_r.rolling(short_win, min_periods=short_win).std(ddof=1) * np.sqrt(252.0)).to_numpy(dtype=float)
     rv_l = (spy_r.rolling(long_win, min_periods=long_win).std(ddof=1) * np.sqrt(252.0)).to_numpy(dtype=float)
 
+    ief_idx = syms.index("IEF")
     out = np.zeros((len(days), len(syms)), dtype=float)
     for row_i, d in enumerate(days):
         if not (np.isfinite(rv_s[d]) and np.isfinite(rv_l[d]) and rv_s[d] > 1e-8 and rv_l[d] > 1e-8):
@@ -90,7 +111,8 @@ def us_vol_scaling(panel: UsEtfUniversePanel, days: np.ndarray, params: dict[str
         else:
             gld = 0.0
         ief = max(0.0, 1.0 - eq - gld)
-        out[row_i] = _vec(syms, SPY=eq, GLD=gld, IEF=ief)
+        elig_row = None if panel.eligible is None else panel.eligible[d]
+        out[row_i] = _apply_us_eligibility(_vec(syms, SPY=eq, GLD=gld, IEF=ief), elig_row, ief_idx)
     return out
 
 
@@ -118,7 +140,12 @@ def us_cross_asset_mom(panel: UsEtfUniversePanel, days: np.ndarray, params: dict
     for row_i, d in enumerate(days):
         m_d = mom[d]
         s_d = rank_score[d]
-        valid = [i for i in range(len(syms)) if np.isfinite(m_d[i]) and np.isfinite(s_d[i])]
+        elig_row = None if panel.eligible is None else panel.eligible[d]
+        valid = [
+            i for i in range(len(syms))
+            if np.isfinite(m_d[i]) and np.isfinite(s_d[i])
+            and (elig_row is None or bool(elig_row[i]))
+        ]
         if not valid:
             out[row_i, ief_idx] = 1.0
             continue
@@ -157,18 +184,21 @@ def us_credit_corr_macro(panel: UsEtfUniversePanel, days: np.ndarray, params: di
     w_off_neg = _vec(syms, IEF=0.4, TLT=0.4, GLD=0.2)   # negative stock-bond corr: duration works
     w_off_pos = _vec(syms, IEF=0.7, GLD=0.3)            # positive stock-bond corr: avoid long duration
 
+    ief_idx = syms.index("IEF")
     out = np.zeros((len(days), len(syms)), dtype=float)
     for row_i, d in enumerate(days):
         cd = c_score[d]
         cr = corr[d]
         if not np.isfinite(cd):
-            out[row_i] = w_mid
+            w = w_mid
         elif cd >= credit_thr:
-            out[row_i] = w_on
+            w = w_on
         elif cd <= -credit_thr:
-            out[row_i] = w_off_pos if (np.isfinite(cr) and cr > 0.15) else w_off_neg
+            w = w_off_pos if (np.isfinite(cr) and cr > 0.15) else w_off_neg
         else:
-            out[row_i] = w_mid
+            w = w_mid
+        elig_row = None if panel.eligible is None else panel.eligible[d]
+        out[row_i] = _apply_us_eligibility(w, elig_row, ief_idx)
     return out
 
 

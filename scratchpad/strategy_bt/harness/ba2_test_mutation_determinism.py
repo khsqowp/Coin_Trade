@@ -17,6 +17,8 @@ if str(HERE) not in sys.path:
 from ba2_eval import (
     COIN_BASE_FEE,
     US_BASE_FEE,
+    _simulate_coin_batch,
+    _simulate_us_batch,
     bonferroni_adjust,
     circular_shift_null_coin,
     deflated_sharpe_ratio,
@@ -25,7 +27,7 @@ from ba2_eval import (
     simulate_coin_weights,
     simulate_us_weights,
 )
-from ba2_loaders import load_coin_universe, load_us_etf_universe, make_synthetic_coin_panel
+from ba2_loaders import CoinUniversePanel, load_coin_universe, load_us_etf_universe, make_synthetic_coin_panel
 from ba2_registry import CellSpec, get_plugin, list_plugins, make_cell_spec
 
 
@@ -97,7 +99,87 @@ class TestBA2MutationAndDeterminism(unittest.TestCase):
         h0 = simulate_coin_weights(syn, rdays, rw, fee=COIN_BASE_FEE, lag=1, haircut=0.0)
         h30 = simulate_coin_weights(syn, rdays, rw, fee=COIN_BASE_FEE, lag=1, haircut=0.30)
         self.assertGreater(h0["metrics"]["forced_delist_exits"], 0)
-        self.assertNotAlmostEqual(h0["metrics"]["net_return"], h30["metrics"]["net_return"], places=4)
+        self.assertLess(h30["metrics"]["net_return"], h0["metrics"]["net_return"])
+
+    def test_exact_directional_accounting_and_null_zero_shift_identity(self) -> None:
+        """M7/B2/M8: exact directional accounting for funding, rebalance fee, haircut, and shift=0 parity."""
+        import pandas as pd
+
+        n_days, n_syms = 16, 2
+        dates = pd.date_range("2021-01-01", periods=n_days + 1, freq="D", tz="UTC")
+        index_ms = dates.as_unit("ms").asi8.copy()
+        ones = np.full((n_days + 1, n_syms), 100.0, dtype=float)
+        ones_c = np.full((n_days, n_syms), 100.0, dtype=float)
+        qvol = np.full((n_days, n_syms), 10_000_000.0, dtype=float)
+        trad = np.ones((n_days + 1, n_syms), dtype=bool)
+        trad[-1, :] = False
+        settle = np.zeros((n_days + 1, 3, n_syms), dtype=float)
+        settle[4, 1, 0] = 1.0  # +1.0 quote funding per unit at 08:00 UTC
+
+        base_kw = dict(
+            mode="with_delisted",
+            symbols=("BTCUSDT", "ALT01USDT"),
+            index_ms=index_ms,
+            dates=dates,
+            opens=ones.copy(),
+            highs=ones_c.copy(),
+            lows=ones_c.copy(),
+            closes=ones.copy(),
+            volume=qvol / 100.0,
+            qvol_eff=qvol.copy(),
+            settlements=settle,
+            funding=np.zeros((n_days, n_syms), dtype=float),
+            tradable=trad.copy(),
+            mark_opens=ones.copy(),
+            mark_closes=ones.copy(),
+            delist_day=(None, 8),
+            is_delisted_symbol=(False, True),
+            spot_closes=ones_c.copy(),
+            eligible=np.ones((n_days, n_syms), dtype=bool),
+            btc_idx=0,
+            min_qvol_usd=1_000_000.0,
+            provenance={"synthetic": True},
+        )
+        panel = CoinUniversePanel(**base_kw)
+
+        # 1. Funding direction: long pays (0.99), short receives (1.01)
+        r_long = simulate_coin_weights(panel, np.array([1]), np.array([[1.0, 0.0]]), fee=0.0, lag=1)
+        r_short = simulate_coin_weights(panel, np.array([1]), np.array([[-1.0, 0.0]]), fee=0.0, lag=1)
+        self.assertAlmostEqual(r_long["nav"][-1], 0.99, places=12)
+        self.assertAlmostEqual(r_short["nav"][-1], 1.01, places=12)
+
+        # 2. Rebalancing cash fee exact round-trip formula (zero funding, exit before final bar)
+        p_nofund = CoinUniversePanel(**{**base_kw, "settlements": np.zeros_like(settle)})
+        fee = 0.001
+        r_rt = simulate_coin_weights(
+            p_nofund, np.array([1, 3]), np.array([[1.0, 0.0], [0.0, 0.0]]), fee=fee, lag=1
+        )
+        self.assertAlmostEqual(r_rt["nav"][-1], (1.0 - fee) / (1.0 + fee), places=11)
+
+        # 3. Delist haircut strictly penalizes both long and short (0.70 < 1.00)
+        r_dl = simulate_coin_weights(p_nofund, np.array([1]), np.array([[0.0, 1.0]]), fee=0.0, lag=1, haircut=0.30)
+        r_ds = simulate_coin_weights(p_nofund, np.array([1]), np.array([[0.0, -1.0]]), fee=0.0, lag=1, haircut=0.30)
+        self.assertAlmostEqual(r_dl["nav"][-1], 0.70, places=12)
+        self.assertAlmostEqual(r_ds["nav"][-1], 0.70, places=12)
+
+        # 4. Vectorized null batch engine matches observed simulator to <1e-12 on shift=0 (coin & US)
+        syn = make_synthetic_coin_panel(n_days=120, n_survivors=8, n_delisted=2, seed=5, mode="with_delisted")
+        spec_c = get_plugin("ba2_coin_momentum")
+        days_c = np.arange(spec_c.warmup, syn.n_complete, spec_c.step_fn(spec_c.default_params), dtype=int)
+        w_c = spec_c.weights_fn(syn, days_c, spec_c.default_params)
+        obs_c = simulate_coin_weights(syn, days_c, w_c, fee=COIN_BASE_FEE, lag=1, haircut=0.20)
+        nav_b, fail_b = _simulate_coin_batch(syn, days_c, w_c[:, None, :], fee=COIN_BASE_FEE, lag=1, haircut=0.20)
+        self.assertEqual(bool(fail_b[0]), bool(obs_c["failed"]))
+        self.assertTrue(np.allclose(nav_b[:, 0], obs_c["nav"], atol=1e-11, rtol=1e-11))
+
+        us_p = self.us_panel
+        spec_u = get_plugin("ba2_us_cross_asset_mom")
+        days_u = np.arange(spec_u.warmup, us_p.n_complete - 2, spec_u.step_fn(spec_u.default_params), dtype=int)
+        w_u = spec_u.weights_fn(us_p, days_u, spec_u.default_params)
+        obs_u = simulate_us_weights(us_p, days_u, w_u, fee=US_BASE_FEE, lag=1)
+        nav_ub, fail_ub = _simulate_us_batch(us_p, days_u, w_u[:, None, :], fee=US_BASE_FEE, lag=1)
+        self.assertEqual(bool(fail_ub[0]), bool(obs_u["failed"]))
+        self.assertTrue(np.allclose(nav_ub[:, 0], obs_u["nav"], atol=1e-11, rtol=1e-11))
 
     def test_us_mutations_delay_sign_and_cost(self) -> None:
         """US ETF mutations: lag=0 fail-closed & sensitivity, inverted allocation, and fee monotonicity."""

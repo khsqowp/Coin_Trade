@@ -357,7 +357,9 @@ def coin_time_seasonality(panel: CoinUniversePanel, days: np.ndarray, params: di
             if (dom >= 28 or dom <= 3) and btc_ok[d]:
                 out[row_i, valid] = gross / len(valid)
         elif pattern == "midweek_ls":
-            # Tue-Thu long high-beta / short low-beta; Sat-Mon reversed (dollar-neutral)
+            # Tue-Thu long high-beta / short low-beta; Sat-Mon reversed (dollar-neutral), gated by btc_ok
+            if not btc_ok[d]:
+                continue
             elig_alt = elig_d.copy()
             elig_alt[panel.btc_idx] = False
             b_row = beta[d]

@@ -106,6 +106,15 @@ class TestBA2SurvivorshipAndPIT(unittest.TestCase):
             alt_mask = compute_pit_liquidity_mask(q_alt, closes, tradable, min_qvol_usd=1_000_000.0)
             self.assertTrue(np.array_equal(full_mask[: d + 1], alt_mask[: d + 1]), f"PIT future leak at day {d}")
 
+        # SA2 step-change test: catches centered-window mutation on trailing 21d median
+        q_step = np.full((42, 1), 100_000.0)
+        q_step[21:, 0] = 10_000_000.0
+        c_step = np.full((42, 1), 100.0)
+        t_step = np.ones((42, 1), dtype=bool)
+        m_step = compute_pit_liquidity_mask(q_step, c_step, t_step, min_qvol_usd=1_000_000.0, window=21, min_obs_7d=6)
+        self.assertFalse(bool(m_step[21, 0]), "Centered-window lookahead leaked at index 21")
+        self.assertTrue(bool(m_step[31, 0]), "Trailing 21d median should pass at index 31")
+
         # Verify slice_coin_panel_prefix preserves eligible[:d+1]
         syn = make_synthetic_coin_panel(n_days=140, mode="with_delisted", seed=12)
         d_cut = 90
@@ -116,6 +125,13 @@ class TestBA2SurvivorshipAndPIT(unittest.TestCase):
         """Paired survivor_only vs with_delisted run must trigger SURVIVORSHIP_FLAG on delisted collapses."""
         p_surv = make_synthetic_coin_panel(n_days=160, n_survivors=8, n_delisted=4, seed=42, mode="survivor_only")
         p_del = make_synthetic_coin_panel(n_days=160, n_survivors=8, n_delisted=4, seed=42, mode="with_delisted")
+
+        # M6 guarantee: both panels share bit-identical survivor prices, volumes, funding, and PIT mask
+        self.assertEqual(p_surv.symbols, p_del.symbols[:8])
+        self.assertTrue(np.array_equal(p_surv.opens, p_del.opens[:, :8]))
+        self.assertTrue(np.array_equal(p_surv.closes, p_del.closes[:, :8]))
+        self.assertTrue(np.array_equal(p_surv.funding, p_del.funding[:, :8]))
+        self.assertTrue(np.array_equal(p_surv.eligible, p_del.eligible[:, :8]))
 
         # Short-reversal buys recent steep losers -> catches falling delisted coins and suffers forced exits!
         params = {"lb": 2, "k": 3, "rebal_step": 1, "vol_norm": False}

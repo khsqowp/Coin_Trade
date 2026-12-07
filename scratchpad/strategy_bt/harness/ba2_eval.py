@@ -25,7 +25,6 @@ for _p in (str(ORDERBLOCK), str(AWS_SPRINT), str(HERE)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import hx_us  # read-only import
 import lane_t_us_etf as L_US  # frozen runner; read-only import
 
 from ba2_loaders import CoinUniversePanel, INTERFACE_VERSION, UsEtfUniversePanel
@@ -351,11 +350,14 @@ def simulate_coin_weights(
 
         # Forced liquidation on delisting day close
         if day in delist_map:
+            nav_pre_delist = cash + float(np.dot(qty, m_closes[day]))
             for col in delist_map[day]:
                 if abs(qty[col]) > 1e-12:
                     raw_px = float(m_closes[day, col])
                     eff_px = raw_px * (1.0 - haircut * float(np.sign(qty[col])))
                     notional = abs(qty[col]) * eff_px
+                    if nav_pre_delist > 0.0 and np.isfinite(nav_pre_delist):
+                        turnover += notional / nav_pre_delist
                     cash += float(qty[col]) * eff_px - notional * fee
                     if ep_active[col]:
                         _close_ep(col, float(qty[col]), eff_px, eff_px)
@@ -402,7 +404,10 @@ def simulate_coin_weights(
             "forced_delist_exits": int(forced_delist_exits),
             "max_year_log_share": base_metrics["max_year_log_share"],
             "bear_2018_rel": None,
+            "bear_2018_coverage": "not_in_train_window",
             "bear_2022_rel": bear_2022_rel,
+            "bear_2022_coverage": "in_train_window" if bear_2022_rel is not None else "not_in_panel",
+            "delist_settlement_proxy": "last_observed_kline_close",
             "skew": base_metrics["skew"],
             "ex_kurt": base_metrics["ex_kurt"],
             "n_obs": base_metrics["n_obs"],
@@ -514,7 +519,9 @@ def simulate_us_weights(
             "forced_delist_exits": 0,
             "max_year_log_share": base_metrics["max_year_log_share"],
             "bear_2018_rel": bear_2018_rel,
+            "bear_2018_coverage": "in_train_window" if bear_2018_rel is not None else "not_in_panel",
             "bear_2022_rel": None,
+            "bear_2022_coverage": "sealed_holdout_excluded",
             "skew": base_metrics["skew"],
             "ex_kurt": base_metrics["ex_kurt"],
             "n_obs": base_metrics["n_obs"],
@@ -531,47 +538,70 @@ def simulate_us_60_40(panel: UsEtfUniversePanel, warmup: int, *, fee: float = US
     return simulate_us_weights(panel, days, w, fee=fee, lag=lag)
 
 
+def simulate_us_static_ew(
+    panel: UsEtfUniversePanel,
+    warmup: int,
+    *,
+    fee: float = US_BASE_FEE,
+    lag: int = 1,
+    allowed_mask: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Static US equal-weight benchmark across eligible/allowed ETFs, rebalanced every 21 sessions."""
+    days = np.arange(warmup, panel.n_complete - 2, 21, dtype=int)
+    w = np.zeros((len(days), panel.n_symbols), dtype=float)
+    ief_idx = panel.symbols.index("IEF")
+    if allowed_mask is None:
+        base_mask = np.ones(panel.n_symbols, dtype=bool)
+    else:
+        base_mask = np.asarray(allowed_mask, dtype=bool)
+    for k, d in enumerate(days):
+        m = base_mask if panel.eligible is None else (base_mask & panel.eligible[d])
+        cnt = int(m.sum())
+        if cnt > 0:
+            w[k, m] = 1.0 / cnt
+        else:
+            w[k, ief_idx] = 1.0
+    return simulate_us_weights(panel, days, w, fee=fee, lag=lag)
+
+
 # ---------------------------------------------------------------------------
-# Vectorized Circular-Shift Null Tests (1,000 shifts ready for batch & smoke)
+# Vectorized Circular-Shift Null Tests (accounting-consistent with observed simulator)
 # ---------------------------------------------------------------------------
-def circular_shift_null_coin(
+def _renormalize_null_weights_by_leg(w_batch: np.ndarray, elig_days: np.ndarray) -> np.ndarray:
+    """Mask shifted weights by day eligibility while preserving each leg's long/short notional."""
+    orig_pos = np.maximum(w_batch, 0.0).sum(axis=2, keepdims=True)
+    orig_neg = np.maximum(-w_batch, 0.0).sum(axis=2, keepdims=True)
+    masked = np.where(elig_days[:, None, :], w_batch, 0.0)
+    m_pos = np.maximum(masked, 0.0)
+    m_neg = np.maximum(-masked, 0.0)
+    sum_pos = m_pos.sum(axis=2, keepdims=True)
+    sum_neg = m_neg.sum(axis=2, keepdims=True)
+
+    pos_scaled = np.where(sum_pos > 1e-12, m_pos * (orig_pos / np.maximum(sum_pos, 1e-12)), 0.0)
+    neg_scaled = np.where(sum_neg > 1e-12, -m_neg * (orig_neg / np.maximum(sum_neg, 1e-12)), 0.0)
+
+    # Preserve dollar-neutrality: if both legs existed originally and either became empty, stay flat
+    was_two_sided = (orig_pos > 1e-12) & (orig_neg > 1e-12)
+    broken_two_sided = was_two_sided & ((sum_pos <= 1e-12) | (sum_neg <= 1e-12))
+    out = np.where(broken_two_sided, 0.0, pos_scaled + neg_scaled)
+    gross = np.abs(out).sum(axis=2, keepdims=True)
+    return np.where(gross > 1.0, out / np.maximum(gross, 1e-12), out)
+
+
+def _simulate_coin_batch(
     panel: CoinUniversePanel,
     days: np.ndarray,
-    targets: np.ndarray,
+    w_batch: np.ndarray,
     *,
-    fee: float = COIN_BASE_FEE,
-    lag: int = 1,
-    n_shifts: int = 1000,
-    seed: int = 20261207,
-    haircut: float = 0.0,
-) -> dict[str, Any]:
-    """Vectorized circular-shift null test preserving exposure/rebalance cadence."""
-    obs = simulate_coin_weights(panel, days, targets, fee=fee, lag=lag, haircut=haircut)
-    obs_net = float(obs["metrics"]["net_return"])
-    obs_sh = float(obs["metrics"]["sharpe"])
-
-    n_steps = len(days)
-    if n_steps < 3 or n_shifts < 1:
-        return {
-            "n_shifts": 0, "emp_p_net": 1.0, "emp_p_sharpe": 1.0,
-            "null_sharpe_mean": 0.0, "null_sharpe_p95": 0.0, "z_sharpe": 0.0,
-        }
-
-    rng = np.random.default_rng(seed)
-    shifts = rng.integers(1, n_steps, size=n_shifts)
+    fee: float,
+    lag: int,
+    haircut: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorized coin path simulator matching simulate_coin_weights open/close bankruptcy & 16-iter solver."""
     n_days_tot = len(panel.opens)
     final = n_days_tot - 1
     n_syms = panel.n_symbols
-
-    # Build shifted target cube: (n_steps, n_shifts, n_syms)
-    idx_grid = (np.arange(n_steps)[:, None] - shifts[None, :]) % n_steps
-    w_batch = targets[idx_grid]  # (n_steps, n_shifts, n_syms)
-
-    # Mask shifted targets by actual PIT eligibility on each target day, re-normalizing if > 1
-    elig_days = panel.eligible[days]  # (n_steps, n_syms)
-    w_batch = np.where(elig_days[:, None, :], w_batch, 0.0)
-    gross = np.abs(w_batch).sum(axis=2, keepdims=True)
-    w_batch = np.where(gross > 1.0, w_batch / np.maximum(gross, 1e-12), w_batch)
+    n_paths = int(w_batch.shape[1])
 
     ii = {int(d) + int(lag): k for k, d in enumerate(days) if 0 <= int(d) + int(lag) < final}
     delist_map: dict[int, list[int]] = {}
@@ -585,49 +615,145 @@ def circular_shift_null_coin(
     tradable = panel.tradable
     settlements = panel.settlements
 
-    cash = np.ones(n_shifts, dtype=float)
-    qty = np.zeros((n_shifts, n_syms), dtype=float)
-    nav = np.empty((n_days_tot, n_shifts), dtype=float)
-    failed = np.zeros(n_shifts, dtype=bool)
+    cash = np.ones(n_paths, dtype=float)
+    qty = np.zeros((n_paths, n_syms), dtype=float)
+    nav = np.zeros((n_days_tot, n_paths), dtype=float)
+    failed = np.zeros(n_paths, dtype=bool)
 
     for day in range(final + 1):
-        cash -= (qty * settlements[day, 0]).sum(axis=1)
-        op = np.where(tradable[day] & np.isfinite(opens[day]) & (opens[day] > 0.0), opens[day], m_opens[day])
-        if day == final:
-            notional = qty * op
-            nav[day] = cash + (notional - fee * np.abs(notional)).sum(axis=1)
-            nav[day, failed] = 0.0
+        alive = ~failed
+        if not alive.any():
             break
+
+        # 00:00 UTC funding settlement (alive paths only)
+        cash[alive] -= (qty[alive] * settlements[day, 0]).sum(axis=1)
+        op = np.where(tradable[day] & np.isfinite(opens[day]) & (opens[day] > 0.0), opens[day], m_opens[day])
+
+        if day == final:
+            notional = qty[alive] * op
+            nav_final = cash[alive] + (notional - fee * np.abs(notional)).sum(axis=1)
+            fin_fail = ~np.isfinite(nav_final) | (nav_final <= 0.0)
+            alive_idx = np.flatnonzero(alive)
+            failed[alive_idx[fin_fail]] = True
+            nav[day, alive] = np.where(fin_fail, 0.0, nav_final)
+            break
+
+        # Daily open-NAV solvency check (matches simulate_coin_weights on ALL days, including non-order days)
+        nav_open = cash[alive] + (qty[alive] * op).sum(axis=1)
+        open_fail = ~np.isfinite(nav_open) | (nav_open <= 0.0)
+        if open_fail.any():
+            alive_idx = np.flatnonzero(alive)
+            bad_idx = alive_idx[open_fail]
+            failed[bad_idx] = True
+            cash[bad_idx] = 0.0
+            qty[bad_idx] = 0.0
+            alive = ~failed
+            if not alive.any():
+                break
+            nav_open = nav_open[~open_fail]
+
         if day in ii:
             good = tradable[day] & np.isfinite(opens[day]) & (opens[day] > 0.0)
             if good.any():
-                cur = qty * op
-                eq = np.maximum(cash + cur.sum(axis=1), 0.0)
-                old_g = cur[:, good]
-                locked = np.abs(cur[:, ~good]).sum(axis=1)
-                tw_g = w_batch[ii[day], :, :][:, good]
-                des_g = np.maximum(eq - locked, 0.0)[:, None] * tw_g
-                for _ in range(5):
-                    fp = fee * np.abs(des_g - old_g).sum(axis=1)
-                    des_g = np.maximum(eq - fp - locked, 0.0)[:, None] * tw_g
-                traded = np.abs(des_g - old_g).sum(axis=1)
-                cash += (old_g - des_g).sum(axis=1) - fee * traded
-                qty[:, good] = des_g / op[good]
-        cash -= (qty * (settlements[day, 1] + settlements[day, 2])).sum(axis=1)
+                cur_a = qty[alive] * op
+                cur_w = cur_a / nav_open[:, None]
+                locked_w = np.abs(cur_w[:, ~good]).sum(axis=1)
+                tw_g = w_batch[ii[day], alive][:, good]
+                desired_w = cur_w.copy()
+                rem = np.ones(len(nav_open), dtype=float)
+                for _ in range(16):
+                    desired_w[:, good] = np.maximum(0.0, rem - locked_w)[:, None] * tw_g
+                    fee_drag = fee * np.abs(desired_w - cur_w).sum(axis=1)
+                    upd = 1.0 - fee_drag
+                    if np.all(np.abs(upd - rem) <= 1e-12):
+                        rem = upd
+                        break
+                    rem = upd
+                desired_w[:, good] = np.maximum(0.0, rem - locked_w)[:, None] * tw_g
+                desired_notional = desired_w * nav_open[:, None]
+                delta = desired_notional - cur_a
+                traded = np.abs(delta).sum(axis=1)
+                cash[alive] -= delta.sum(axis=1) + fee * traded
+                new_q = qty[alive].copy()
+                new_q[:, good] = desired_notional[:, good] / op[good]
+                qty[alive] = new_q
+
+        # 08:00 & 16:00 UTC funding settlements (alive paths only)
+        cash[alive] -= (qty[alive] * (settlements[day, 1] + settlements[day, 2])).sum(axis=1)
+
+        # Forced delisting liquidation at close (alive paths only)
         if day in delist_map:
             cols = delist_map[day]
             raw_px = m_closes[day, cols]
-            eff_px = raw_px[None, :] * (1.0 - haircut * np.sign(qty[:, cols]))
-            proceeds = qty[:, cols] * eff_px
-            cash += (proceeds - fee * np.abs(proceeds)).sum(axis=1)
-            qty[:, cols] = 0.0
-        nav[day] = cash + (qty * m_closes[day]).sum(axis=1)
-        failed |= ~np.isfinite(nav[day]) | (nav[day] <= 0.0)
-        cash[failed] = 0.0
-        qty[failed] = 0.0
-        nav[day, failed] = 0.0
+            q_del = qty[alive][:, cols]
+            eff_px = raw_px[None, :] * (1.0 - haircut * np.sign(q_del))
+            proceeds = q_del * eff_px
+            cash[alive] += (proceeds - fee * np.abs(proceeds)).sum(axis=1)
+            q_upd = qty[alive]
+            q_upd[:, cols] = 0.0
+            qty[alive] = q_upd
 
-    null_nets = np.where(nav[-1] > 0.0, nav[-1] / np.maximum(nav[0], 1e-12) - 1.0, -1.0)
+        nav_close = cash[alive] + (qty[alive] * m_closes[day]).sum(axis=1)
+        close_fail = ~np.isfinite(nav_close) | (nav_close <= 0.0)
+        alive_idx = np.flatnonzero(alive)
+        if close_fail.any():
+            bad_idx = alive_idx[close_fail]
+            failed[bad_idx] = True
+            cash[bad_idx] = 0.0
+            qty[bad_idx] = 0.0
+        nav[day, alive] = np.where(close_fail, 0.0, nav_close)
+
+    return nav, failed
+
+
+def circular_shift_null_coin(
+    panel: CoinUniversePanel,
+    days: np.ndarray,
+    targets: np.ndarray,
+    *,
+    fee: float = COIN_BASE_FEE,
+    lag: int = 1,
+    n_shifts: int = 1000,
+    seed: int = 20261207,
+    haircut: float = 0.0,
+) -> dict[str, Any]:
+    """Vectorized circular-shift null test matching observed bankruptcy & leg exposures."""
+    obs = simulate_coin_weights(panel, days, targets, fee=fee, lag=lag, haircut=haircut)
+    obs_failed = bool(obs["failed"])
+    obs_net = -1.0 if obs_failed else float(obs["metrics"]["net_return"])
+    obs_sh = -10.0 if obs_failed else float(obs["metrics"]["sharpe"])
+
+    n_steps = len(days)
+    n_unique_possible = max(0, n_steps - 1)
+    if n_steps < 3 or n_shifts < 1:
+        return {
+            "n_shifts": 0,
+            "n_unique_possible_shifts": n_unique_possible,
+            "n_unique_sampled_shifts": 0,
+            "min_achievable_p": 1.0,
+            "null_resolution_warning": True,
+            "null_skipped": True,
+            "emp_p_net": 1.0,
+            "emp_p_sharpe": 1.0,
+            "null_net_median": 0.0,
+            "null_sharpe_mean": 0.0,
+            "null_sharpe_p95": 0.0,
+            "z_sharpe": 0.0,
+        }
+
+    rng = np.random.default_rng(seed)
+    shifts = rng.integers(1, n_steps, size=n_shifts)
+    n_unique_sampled = int(len(np.unique(shifts)))
+
+    # Build shifted target cube: (n_steps, n_shifts, n_syms)
+    idx_grid = (np.arange(n_steps)[:, None] - shifts[None, :]) % n_steps
+    w_batch = targets[idx_grid]
+    elig_days = panel.eligible[days]
+    w_batch = _renormalize_null_weights_by_leg(w_batch, elig_days)
+
+    nav, failed = _simulate_coin_batch(panel, days, w_batch, fee=fee, lag=lag, haircut=haircut)
+
+    null_nets = np.where((~failed) & (nav[-1] > 0.0), nav[-1] / np.maximum(nav[0], 1e-12) - 1.0, -1.0)
     prev = nav[:-1]
     rets = np.divide(nav[1:], prev, out=np.ones_like(nav[1:]), where=prev > 0.0) - 1.0
     sd = rets.std(axis=0, ddof=1)
@@ -641,6 +767,11 @@ def circular_shift_null_coin(
     z_sh = float((obs_sh - sh_mean) / sh_sd) if sh_sd > 1e-12 else 0.0
     return {
         "n_shifts": int(n_shifts),
+        "n_unique_possible_shifts": int(n_unique_possible),
+        "n_unique_sampled_shifts": n_unique_sampled,
+        "min_achievable_p": float(1.0 / (n_unique_possible + 1)),
+        "null_resolution_warning": bool(n_unique_possible < n_shifts),
+        "null_skipped": False,
         "emp_p_net": emp_p_net,
         "emp_p_sharpe": emp_p_sh,
         "null_net_median": float(np.median(null_nets)),
@@ -648,6 +779,90 @@ def circular_shift_null_coin(
         "null_sharpe_p95": float(np.quantile(null_sh, 0.95)),
         "z_sharpe": z_sh,
     }
+
+
+def _simulate_us_batch(
+    panel: UsEtfUniversePanel,
+    days: np.ndarray,
+    w_batch: np.ndarray,
+    *,
+    fee: float,
+    lag: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorized US ETF path simulator matching frozen lane_t_us_etf.simulate accounting & open-NAV solvency."""
+    o = panel.adj_opens.to_numpy(dtype=float)
+    c = panel.adj_closes.to_numpy(dtype=float)
+    n_sessions, n_syms = c.shape
+    n_paths = int(w_batch.shape[1])
+    ii = {int(d) + int(lag): k for k, d in enumerate(days) if 0 <= int(d) + int(lag) < n_sessions - 1}
+
+    cash = np.ones(n_paths, dtype=float)
+    qty = np.zeros((n_paths, n_syms), dtype=float)
+    started = np.zeros(n_paths, dtype=bool)
+    nav = np.ones((n_sessions, n_paths), dtype=float)
+    failed = np.zeros(n_paths, dtype=bool)
+
+    for day in range(n_sessions):
+        alive = ~failed
+        if not alive.any():
+            nav[day:] = 0.0
+            break
+        if day == n_sessions - 1:
+            notional = qty[alive] * o[day]
+            nav_final = cash[alive] + (notional - fee * np.abs(notional)).sum(axis=1)
+            fin_fail = ~np.isfinite(nav_final) | (nav_final <= 0.0)
+            alive_idx = np.flatnonzero(alive)
+            failed[alive_idx[fin_fail]] = True
+            nav[day, alive] = np.where(fin_fail, 0.0, nav_final)
+            nav[day, ~alive] = 0.0
+            break
+
+        nav_open = cash[alive] + (qty[alive] * o[day]).sum(axis=1)
+        open_fail = ~np.isfinite(nav_open) | (nav_open <= 0.0)
+        if open_fail.any():
+            alive_idx = np.flatnonzero(alive)
+            bad = alive_idx[open_fail]
+            failed[bad] = True
+            cash[bad] = 0.0
+            qty[bad] = 0.0
+            alive = ~failed
+            if not alive.any():
+                nav[day:] = 0.0
+                break
+            nav_open = nav_open[~open_fail]
+
+        if day in ii:
+            tw = w_batch[ii[day], alive]
+            cur = qty[alive] * o[day]
+            cur_w = cur / nav_open[:, None]
+            is_first = ~started[alive]
+            rem = np.ones(len(nav_open), dtype=float)
+            for _ in range(32):
+                upd = 1.0 - fee * np.abs(rem[:, None] * tw - cur_w).sum(axis=1)
+                if np.all(np.abs(upd - rem) <= 1e-13):
+                    rem = upd
+                    break
+                rem = upd
+            des = tw * (rem * nav_open)[:, None]
+            if is_first.any():
+                des[is_first] = tw[is_first] * (nav_open[is_first] / (1.0 + fee))[:, None]
+            traded = np.abs(des - cur).sum(axis=1)
+            cash[alive] = nav_open - des.sum(axis=1) - fee * traded
+            qty[alive] = des / o[day]
+            started[alive] = True
+
+        nav_close = cash[alive] + (qty[alive] * c[day]).sum(axis=1)
+        close_fail = ~np.isfinite(nav_close) | (nav_close <= 0.0)
+        if close_fail.any():
+            alive_idx = np.flatnonzero(alive)
+            bad = alive_idx[close_fail]
+            failed[bad] = True
+            cash[bad] = 0.0
+            qty[bad] = 0.0
+        nav[day, alive] = np.where(close_fail, 0.0, nav_close)
+        nav[day, ~alive] = 0.0
+
+    return nav, failed
 
 
 def circular_shift_null_us(
@@ -662,53 +877,42 @@ def circular_shift_null_us(
 ) -> dict[str, Any]:
     """Vectorized circular-shift null test on US ETF panel."""
     obs = simulate_us_weights(panel, days, targets, fee=fee, lag=lag)
-    obs_net = float(obs["metrics"]["net_return"])
-    obs_sh = float(obs["metrics"]["sharpe"])
+    obs_failed = bool(obs["failed"])
+    obs_net = -1.0 if obs_failed else float(obs["metrics"]["net_return"])
+    obs_sh = -10.0 if obs_failed else float(obs["metrics"]["sharpe"])
 
     n_steps = len(days)
+    n_unique_possible = max(0, n_steps - 1)
     if n_steps < 3 or n_shifts < 1:
         return {
-            "n_shifts": 0, "emp_p_net": 1.0, "emp_p_sharpe": 1.0,
-            "null_sharpe_mean": 0.0, "null_sharpe_p95": 0.0, "z_sharpe": 0.0,
+            "n_shifts": 0,
+            "n_unique_possible_shifts": n_unique_possible,
+            "n_unique_sampled_shifts": 0,
+            "min_achievable_p": 1.0,
+            "null_resolution_warning": True,
+            "null_skipped": True,
+            "emp_p_net": 1.0,
+            "emp_p_sharpe": 1.0,
+            "null_net_median": 0.0,
+            "null_sharpe_mean": 0.0,
+            "null_sharpe_p95": 0.0,
+            "z_sharpe": 0.0,
         }
 
     rng = np.random.default_rng(seed)
     shifts = rng.integers(1, n_steps, size=n_shifts)
+    n_unique_sampled = int(len(np.unique(shifts)))
     idx_grid = (np.arange(n_steps)[:, None] - shifts[None, :]) % n_steps
     w_batch = targets[idx_grid]  # (n_steps, n_shifts, N)
 
-    o = panel.adj_opens.to_numpy(dtype=float)
-    c = panel.adj_closes.to_numpy(dtype=float)
-    n_sessions, n_syms = c.shape
-    ii = {int(d) + int(lag): k for k, d in enumerate(days) if 0 <= int(d) + int(lag) < n_sessions - 1}
+    nav, failed = _simulate_us_batch(panel, days, w_batch, fee=fee, lag=lag)
 
-    cash = np.ones(n_shifts, dtype=float)
-    qty = np.zeros((n_shifts, n_syms), dtype=float)
-    nav = np.empty((n_sessions, n_shifts), dtype=float)
-
-    for day in range(n_sessions):
-        if day == n_sessions - 1:
-            notional = qty * o[day]
-            nav[day] = cash + (notional - fee * np.abs(notional)).sum(axis=1)
-            break
-        if day in ii:
-            cur = qty * o[day]
-            eq = np.maximum(cash + cur.sum(axis=1), 0.0)
-            tw = w_batch[ii[day]]
-            des = eq[:, None] * tw
-            for _ in range(4):
-                fp = fee * np.abs(des - cur).sum(axis=1)
-                des = np.maximum(eq - fp, 0.0)[:, None] * tw
-            traded = np.abs(des - cur).sum(axis=1)
-            cash += (cur - des).sum(axis=1) - fee * traded
-            qty = des / o[day]
-        nav[day] = cash + (qty * c[day]).sum(axis=1)
-
-    null_nets = nav[-1] / np.maximum(nav[0], 1e-12) - 1.0
+    null_nets = np.where((~failed) & (nav[-1] > 0.0), nav[-1] / np.maximum(nav[0], 1e-12) - 1.0, -1.0)
     prev = nav[:-1]
     rets = np.divide(nav[1:], prev, out=np.ones_like(nav[1:]), where=prev > 0.0) - 1.0
     sd = rets.std(axis=0, ddof=1)
     null_sh = np.divide(math.sqrt(252.0) * rets.mean(axis=0), sd, out=np.zeros_like(sd), where=sd > 1e-12)
+    null_sh[failed] = -10.0
 
     emp_p_net = float((int((null_nets >= obs_net - 1e-12).sum()) + 1) / (n_shifts + 1))
     emp_p_sh = float((int((null_sh >= obs_sh - 1e-12).sum()) + 1) / (n_shifts + 1))
@@ -717,6 +921,11 @@ def circular_shift_null_us(
     z_sh = float((obs_sh - sh_mean) / sh_sd) if sh_sd > 1e-12 else 0.0
     return {
         "n_shifts": int(n_shifts),
+        "n_unique_possible_shifts": int(n_unique_possible),
+        "n_unique_sampled_shifts": n_unique_sampled,
+        "min_achievable_p": float(1.0 / (n_unique_possible + 1)),
+        "null_resolution_warning": bool(n_unique_possible < n_shifts),
+        "null_skipped": False,
         "emp_p_net": emp_p_net,
         "emp_p_sharpe": emp_p_sh,
         "null_net_median": float(np.median(null_nets)),
@@ -727,29 +936,97 @@ def circular_shift_null_us(
 
 
 # ---------------------------------------------------------------------------
-# Time OOS Split, Symbol Half-Split, and Paired Survivorship Comparison
+# Time OOS Split, Symbol Half-Split (Coin & US), Stress Gate, Paired Survivorship
 # ---------------------------------------------------------------------------
-def time_oos_split(nav: np.ndarray, ann_factor: float) -> dict[str, Any]:
-    """Evaluate first-half vs second-half time OOS stability."""
+def time_oos_split(
+    nav: np.ndarray,
+    ann_factor: float,
+    *,
+    bench_nav: np.ndarray | None = None,
+    dates: pd.DatetimeIndex | None = None,
+    event_year: int | None = None,
+) -> dict[str, Any]:
+    """Evaluate boundary-preserving first-half vs second-half time OOS + benchmark & ex-event gates."""
     nav = np.asarray(nav, dtype=float)
-    mid = len(nav) // 2
-    if mid < 10 or (nav <= 0).any():
-        return {"first_half_sharpe": 0.0, "second_half_sharpe": 0.0, "time_oos_pass": False}
-    r1 = np.diff(nav[:mid]) / nav[: mid - 1]
-    r2 = np.diff(nav[mid:]) / nav[mid:-1]
-    sh1 = _return_moments(r1, ann_factor)["sharpe"]
-    sh2 = _return_moments(r2, ann_factor)["sharpe"]
+    n_rets = len(nav) - 1
+    mid = n_rets // 2
+    if mid < 10 or not np.isfinite(nav).all() or (nav <= 0).any():
+        return {
+            "time_first_half_net": -1.0,
+            "time_second_half_net": -1.0,
+            "time_first_half_sharpe": 0.0,
+            "time_second_half_sharpe": 0.0,
+            "time_first_half_excess": -1.0,
+            "time_second_half_excess": -1.0,
+            "ex_event_year": event_year,
+            "ex_event_net": -1.0,
+            "ex_event_sharpe": 0.0,
+            "ex_event_pass": False,
+            "time_oos_pass": False,
+        }
+
+    # Split return series cleanly at mid so ZERO boundary returns are dropped:
+    # (1 + net1) * (1 + net2) == nav[-1] / nav[0] exactly.
+    rets = np.diff(nav) / nav[:-1]
+    r1 = rets[:mid]
+    r2 = rets[mid:]
+    net1 = float(nav[mid] / nav[0] - 1.0)
+    net2 = float(nav[-1] / nav[mid] - 1.0)
+    sh1 = float(_return_moments(r1, ann_factor)["sharpe"])
+    sh2 = float(_return_moments(r2, ann_factor)["sharpe"])
+
+    if bench_nav is not None:
+        b = np.asarray(bench_nav, dtype=float)
+        if len(b) == len(nav) and np.isfinite(b).all() and (b > 0).all():
+            b_net1 = float(b[mid] / b[0] - 1.0)
+            b_net2 = float(b[-1] / b[mid] - 1.0)
+            exc1 = float(net1 - b_net1)
+            exc2 = float(net2 - b_net2)
+            beats_both = bool(exc1 > 0.0 and exc2 > 0.0)
+        else:
+            exc1, exc2, beats_both = float("nan"), float("nan"), False
+    else:
+        exc1, exc2, beats_both = net1, net2, True
+
+    # Single-event exclusion gate (2021 for coin, 2008 for US by default)
+    ev_yr = event_year if event_year is not None else (2021 if ann_factor >= 300.0 else 2008)
+    ex_event_in_panel = False
+    ex_event_net = float(nav[-1] / nav[0] - 1.0)
+    ex_event_sh = float(_return_moments(rets, ann_factor)["sharpe"])
+    ex_event_pass = bool(ex_event_net > 0.0 and ex_event_sh > 0.0)
+    if dates is not None and len(dates) >= len(nav):
+        ret_years = np.asarray(dates[1 : len(nav)].year, dtype=int)
+        if (ret_years == ev_yr).any():
+            ex_event_in_panel = True
+            keep = ret_years != ev_yr
+            if keep.sum() >= 10:
+                r_ex = rets[keep]
+                ex_event_net = float(np.prod(1.0 + r_ex) - 1.0)
+                ex_event_sh = float(_return_moments(r_ex, ann_factor)["sharpe"])
+                ex_event_pass = bool(ex_event_net > 0.0 and ex_event_sh > 0.0)
+            else:
+                ex_event_net = 0.0
+                ex_event_sh = 0.0
+                ex_event_pass = False
+
     return {
-        "first_half_net": float(nav[mid - 1] / nav[0] - 1.0),
-        "second_half_net": float(nav[-1] / nav[mid] - 1.0),
-        "first_half_sharpe": float(sh1),
-        "second_half_sharpe": float(sh2),
-        "time_oos_pass": bool(sh1 > 0.0 and sh2 > 0.0),
+        "time_first_half_net": net1,
+        "time_second_half_net": net2,
+        "time_first_half_sharpe": sh1,
+        "time_second_half_sharpe": sh2,
+        "time_first_half_excess": exc1,
+        "time_second_half_excess": exc2,
+        "ex_event_year": int(ev_yr),
+        "ex_event_year_in_panel": ex_event_in_panel,
+        "ex_event_net": ex_event_net,
+        "ex_event_sharpe": ex_event_sh,
+        "ex_event_pass": ex_event_pass,
+        "time_oos_pass": bool(sh1 > 0.0 and sh2 > 0.0 and beats_both and ex_event_pass),
     }
 
 
 def _subset_coin_panel(panel: CoinUniversePanel, keep_mask: np.ndarray) -> CoinUniversePanel:
-    """Create a panel view where non-member non-BTC symbols are masked ineligible."""
+    """Create a panel view where non-member symbols are masked ineligible (reference prices kept read-only)."""
     elig = panel.eligible.copy()
     elig[:, ~keep_mask] = False
     return CoinUniversePanel(
@@ -778,6 +1055,25 @@ def _subset_coin_panel(panel: CoinUniversePanel, keep_mask: np.ndarray) -> CoinU
     )
 
 
+def _subset_us_panel(panel: UsEtfUniversePanel, keep_mask: np.ndarray) -> UsEtfUniversePanel:
+    """Create a US ETF panel view where only keep_mask symbols are eligible for risk allocation."""
+    elig = np.broadcast_to(keep_mask[None, :], (panel.n_complete, panel.n_symbols)).copy()
+    if panel.eligible is not None:
+        elig &= panel.eligible
+    return UsEtfUniversePanel(
+        mode=panel.mode,
+        symbols=panel.symbols,
+        dates=panel.dates,
+        adj_opens=panel.adj_opens,
+        adj_closes=panel.adj_closes,
+        raw_opens=panel.raw_opens,
+        raw_closes=panel.raw_closes,
+        delisted_panel_available=panel.delisted_panel_available,
+        provenance=dict(panel.provenance),
+        eligible=elig,
+    )
+
+
 def symbol_half_split_coin(
     panel: CoinUniversePanel,
     spec: BatchPluginSpec,
@@ -788,32 +1084,102 @@ def symbol_half_split_coin(
     haircut: float = 0.0,
     seed: int = 20261207,
 ) -> dict[str, Any]:
-    """Random deterministic 50/50 symbol half-split OOS check on coin panel."""
-    non_btc = [i for i in range(panel.n_symbols) if i != panel.btc_idx]
+    """Strictly disjoint deterministic 50/50 symbol half-split OOS check on coin panel (no BTC overlap)."""
     rng = np.random.default_rng(seed)
-    perm = rng.permutation(non_btc)
+    perm = rng.permutation(panel.n_symbols)
     half = len(perm) // 2
     mask_a = np.zeros(panel.n_symbols, dtype=bool)
     mask_b = np.zeros(panel.n_symbols, dtype=bool)
     mask_a[perm[:half]] = True
     mask_b[perm[half:]] = True
-    mask_a[panel.btc_idx] = True
-    mask_b[panel.btc_idx] = True
 
     step = spec.step_fn(params)
     days = np.arange(spec.warmup, panel.n_complete, step, dtype=int)
     pa = _subset_coin_panel(panel, mask_a)
     pb = _subset_coin_panel(panel, mask_b)
-    ra = simulate_coin_weights(pa, days, spec.weights_fn(pa, days, params), fee=fee, lag=lag, haircut=haircut)
-    rb = simulate_coin_weights(pb, days, spec.weights_fn(pb, days, params), fee=fee, lag=lag, haircut=haircut)
+    wa = spec.weights_fn(pa, days, params)
+    wb = spec.weights_fn(pb, days, params)
+    ra = simulate_coin_weights(pa, days, wa, fee=fee, lag=lag, haircut=haircut)
+    rb = simulate_coin_weights(pb, days, wb, fee=fee, lag=lag, haircut=haircut)
+    ba = simulate_coin_static_ew(pa, spec.warmup, fee=fee, lag=lag, haircut=haircut)
+    bb = simulate_coin_static_ew(pb, spec.warmup, fee=fee, lag=lag, haircut=haircut)
+
     sh_a = float(ra["metrics"]["sharpe"])
     sh_b = float(rb["metrics"]["sharpe"])
+    net_a = float(ra["metrics"]["net_return"])
+    net_b = float(rb["metrics"]["net_return"])
+    exc_a = float(net_a - float(ba["metrics"]["net_return"]))
+    exc_b = float(net_b - float(bb["metrics"]["net_return"]))
+    valid = bool(ra["metrics"]["active_frac"] > 0.0 and rb["metrics"]["active_frac"] > 0.0)
     return {
+        "symbol_half_a_symbols": [panel.symbols[i] for i in np.flatnonzero(mask_a)],
+        "symbol_half_b_symbols": [panel.symbols[i] for i in np.flatnonzero(mask_b)],
         "symbol_half_a_sharpe": sh_a,
         "symbol_half_b_sharpe": sh_b,
-        "symbol_half_a_net": float(ra["metrics"]["net_return"]),
-        "symbol_half_b_net": float(rb["metrics"]["net_return"]),
-        "symbol_oos_pass": bool(sh_a > 0.0 and sh_b > 0.0),
+        "symbol_half_a_net": net_a,
+        "symbol_half_b_net": net_b,
+        "symbol_half_a_excess": exc_a,
+        "symbol_half_b_excess": exc_b,
+        "symbol_split_valid": valid,
+        "symbol_oos_pass": bool(valid and sh_a > 0.0 and sh_b > 0.0 and exc_a > 0.0 and exc_b > 0.0),
+    }
+
+
+def symbol_half_split_us(
+    panel: UsEtfUniversePanel,
+    spec: BatchPluginSpec,
+    params: dict[str, Any],
+    *,
+    fee: float = US_BASE_FEE,
+    lag: int = 1,
+    seed: int = 20261207,
+) -> dict[str, Any]:
+    """Strictly disjoint deterministic 50/50 non-cash symbol half-split OOS check on US ETF panel."""
+    ief_idx = panel.symbols.index("IEF")
+    risk_idx = [i for i in range(panel.n_symbols) if i != ief_idx]
+    rng = np.random.default_rng(seed)
+    perm = rng.permutation(risk_idx)
+    half = len(perm) // 2
+    mask_a = np.zeros(panel.n_symbols, dtype=bool)
+    mask_b = np.zeros(panel.n_symbols, dtype=bool)
+    mask_a[perm[:half]] = True
+    mask_b[perm[half:]] = True
+
+    step = spec.step_fn(params)
+    days = np.arange(spec.warmup, panel.n_complete - 2, step, dtype=int)
+    pa = _subset_us_panel(panel, mask_a)
+    pb = _subset_us_panel(panel, mask_b)
+    wa = spec.weights_fn(pa, days, params)
+    wb = spec.weights_fn(pb, days, params)
+    ra = simulate_us_weights(pa, days, wa, fee=fee, lag=lag)
+    rb = simulate_us_weights(pb, days, wb, fee=fee, lag=lag)
+    ba = simulate_us_static_ew(pa, spec.warmup, fee=fee, lag=lag, allowed_mask=mask_a)
+    bb = simulate_us_static_ew(pb, spec.warmup, fee=fee, lag=lag, allowed_mask=mask_b)
+
+    # Active non-cash risk allocation check: single-ticker fixed plugins go 100% IEF in the other half
+    risk_exp_a = float(np.mean(1.0 - wa[:, ief_idx])) if len(wa) > 0 else 0.0
+    risk_exp_b = float(np.mean(1.0 - wb[:, ief_idx])) if len(wb) > 0 else 0.0
+    valid = bool(risk_exp_a > 0.05 and risk_exp_b > 0.05)
+
+    sh_a = float(ra["metrics"]["sharpe"])
+    sh_b = float(rb["metrics"]["sharpe"])
+    net_a = float(ra["metrics"]["net_return"])
+    net_b = float(rb["metrics"]["net_return"])
+    exc_a = float(net_a - float(ba["metrics"]["net_return"]))
+    exc_b = float(net_b - float(bb["metrics"]["net_return"]))
+    return {
+        "symbol_half_a_symbols": [panel.symbols[i] for i in np.flatnonzero(mask_a)],
+        "symbol_half_b_symbols": [panel.symbols[i] for i in np.flatnonzero(mask_b)],
+        "symbol_half_a_risk_exposure": risk_exp_a,
+        "symbol_half_b_risk_exposure": risk_exp_b,
+        "symbol_half_a_sharpe": sh_a,
+        "symbol_half_b_sharpe": sh_b,
+        "symbol_half_a_net": net_a,
+        "symbol_half_b_net": net_b,
+        "symbol_half_a_excess": exc_a,
+        "symbol_half_b_excess": exc_b,
+        "symbol_split_valid": valid,
+        "symbol_oos_pass": bool(valid and sh_a > 0.0 and sh_b > 0.0 and exc_a > 0.0 and exc_b > 0.0),
     }
 
 
@@ -876,6 +1242,66 @@ def compare_survivorship_pair(
     }
 
 
+def _verify_cell_contract(
+    cell: CellSpec,
+    spec: BatchPluginSpec,
+    panel: CoinUniversePanel | UsEtfUniversePanel,
+) -> None:
+    """Fail-closed validation guaranteeing cell_id matches evaluated panel mode, liquidity, and params."""
+    if spec.market != cell.market:
+        raise ValueError(f"Market mismatch for {cell.plugin}: {spec.market} != {cell.market}")
+    if cell.universe_mode not in spec.supported_universe_modes:
+        raise ValueError(f"Unsupported universe_mode {cell.universe_mode!r} for {cell.plugin}")
+    if cell.cost_mult <= 0.0 or not math.isfinite(cell.cost_mult):
+        raise ValueError(f"Invalid cost_mult={cell.cost_mult}")
+    if cell.lag < 1:
+        raise ValueError(f"lag must be >= 1; got {cell.lag}")
+    if cell.delist_haircut < 0.0 or cell.delist_haircut >= 1.0 or not math.isfinite(cell.delist_haircut):
+        raise ValueError(f"Invalid delist_haircut={cell.delist_haircut}")
+    if cell.min_qvol_usd < 0.0 or not math.isfinite(cell.min_qvol_usd):
+        raise ValueError(f"Invalid min_qvol_usd={cell.min_qvol_usd}")
+
+    canonical = make_cell_spec(
+        market=cell.market,
+        plugin=cell.plugin,
+        universe_mode=cell.universe_mode,
+        params=cell.params,
+        cost_mult=cell.cost_mult,
+        lag=cell.lag,
+        min_qvol_usd=cell.min_qvol_usd,
+        delist_haircut=cell.delist_haircut,
+    )
+    if cell.cell_id != canonical.cell_id or cell.pair_key != canonical.pair_key:
+        raise ValueError(
+            f"Cell identity mismatch: got ({cell.cell_id}, {cell.pair_key}) "
+            f"!= canonical ({canonical.cell_id}, {canonical.pair_key})"
+        )
+
+    if cell.market == "coin":
+        if not isinstance(panel, CoinUniversePanel):
+            raise TypeError(f"Expected CoinUniversePanel for coin cell, got {type(panel)!r}")
+        if panel.mode != cell.universe_mode:
+            raise ValueError(f"Panel mode {panel.mode} != cell mode {cell.universe_mode}")
+        if not math.isclose(float(panel.min_qvol_usd), float(cell.min_qvol_usd), rel_tol=1e-12, abs_tol=1e-9):
+            raise ValueError(
+                f"Panel min_qvol_usd ({panel.min_qvol_usd}) != cell min_qvol_usd ({cell.min_qvol_usd})"
+            )
+        prov_liq = panel.provenance.get("min_qvol_usd")
+        if prov_liq is not None and not math.isclose(float(prov_liq), float(cell.min_qvol_usd), rel_tol=1e-12, abs_tol=1e-9):
+            raise ValueError(
+                f"Panel provenance min_qvol_usd ({prov_liq}) != cell min_qvol_usd ({cell.min_qvol_usd})"
+            )
+    else:
+        if not isinstance(panel, UsEtfUniversePanel):
+            raise TypeError(f"Expected UsEtfUniversePanel for us_etf cell, got {type(panel)!r}")
+        if panel.mode != cell.universe_mode:
+            raise ValueError(f"Panel mode {panel.mode} != cell mode {cell.universe_mode}")
+        if not math.isclose(float(cell.min_qvol_usd), 0.0, abs_tol=1e-12):
+            raise ValueError(f"US ETF cell requires min_qvol_usd == 0.0; got {cell.min_qvol_usd}")
+        if not math.isclose(float(cell.delist_haircut), 0.0, abs_tol=1e-12):
+            raise ValueError(f"US ETF cell requires delist_haircut == 0.0; got {cell.delist_haircut}")
+
+
 def evaluate_cell(
     cell: CellSpec,
     panel: CoinUniversePanel | UsEtfUniversePanel,
@@ -886,14 +1312,11 @@ def evaluate_cell(
 ) -> dict[str, Any]:
     """Canonical BA1/BA2 cell evaluator matching BA_INTERFACE.md JSONL/Parquet schema."""
     spec = get_plugin(cell.plugin)
-    if spec.market != cell.market:
-        raise ValueError(f"Market mismatch for {cell.plugin}: {spec.market} != {cell.market}")
+    _verify_cell_contract(cell, spec, panel)
 
     step = int(spec.step_fn(cell.params))
     if cell.market == "coin":
         assert isinstance(panel, CoinUniversePanel)
-        if panel.mode != cell.universe_mode:
-            raise ValueError(f"Panel mode {panel.mode} != cell mode {cell.universe_mode}")
         fee = COIN_BASE_FEE * float(cell.cost_mult)
         days = np.arange(spec.warmup, panel.n_complete, step, dtype=int)
         weights = spec.weights_fn(panel, days, cell.params)
@@ -906,9 +1329,13 @@ def evaluate_cell(
                 panel, days, weights, fee=fee, lag=cell.lag,
                 n_shifts=n_null_shifts, seed=seed, haircut=cell.delist_haircut,
             )
-            if n_null_shifts > 0 else {"n_shifts": 0}
+            if n_null_shifts > 0
+            else {"n_shifts": 0, "null_skipped": True, "emp_p_net": 1.0, "emp_p_sharpe": 1.0}
         )
-        t_oos = time_oos_split(sim["nav"], ann_factor=365.0) if run_oos_checks else {}
+        t_oos = (
+            time_oos_split(sim["nav"], ann_factor=365.0, bench_nav=bench["nav"], dates=panel.dates, event_year=2021)
+            if run_oos_checks else {}
+        )
         s_oos = (
             symbol_half_split_coin(
                 panel, spec, cell.params, fee=fee, lag=cell.lag, haircut=cell.delist_haircut, seed=seed,
@@ -924,31 +1351,52 @@ def evaluate_cell(
                 and sim["metrics"]["sharpe"] > bench["metrics"]["sharpe"]
             ),
         }
-        oos_checks = {**t_oos, **s_oos}
+        oos_checks = {
+            **t_oos,
+            **s_oos,
+            "concentration_pass": bool(sim["metrics"]["max_year_log_share"] <= 0.70),
+        }
     else:
         assert isinstance(panel, UsEtfUniversePanel)
         fee = US_BASE_FEE * float(cell.cost_mult)
         days = np.arange(spec.warmup, panel.n_complete - 2, step, dtype=int)
         weights = spec.weights_fn(panel, days, cell.params)
         sim = simulate_us_weights(panel, days, weights, fee=fee, lag=cell.lag)
-        bench = simulate_us_60_40(panel, spec.warmup, fee=fee, lag=cell.lag)
+        bench_60_40 = simulate_us_60_40(panel, spec.warmup, fee=fee, lag=cell.lag)
+        bench_ew = simulate_us_static_ew(panel, spec.warmup, fee=fee, lag=cell.lag)
         spy_cl = panel.adj_closes["SPY"].to_numpy(dtype=float)
         spy_net = float(spy_cl[-1] / spy_cl[0] - 1.0)
         null_stats = (
             circular_shift_null_us(panel, days, weights, fee=fee, lag=cell.lag, n_shifts=n_null_shifts, seed=seed)
-            if n_null_shifts > 0 else {"n_shifts": 0}
+            if n_null_shifts > 0
+            else {"n_shifts": 0, "null_skipped": True, "emp_p_net": 1.0, "emp_p_sharpe": 1.0}
         )
-        t_oos = time_oos_split(sim["nav"], ann_factor=252.0) if run_oos_checks else {}
+        t_oos = (
+            time_oos_split(sim["nav"], ann_factor=252.0, bench_nav=bench_60_40["nav"], dates=panel.dates, event_year=2008)
+            if run_oos_checks else {}
+        )
+        s_oos = (
+            symbol_half_split_us(panel, spec, cell.params, fee=fee, lag=cell.lag, seed=seed)
+            if run_oos_checks else {}
+        )
         benchmarks = {
-            "static_60_40_net": float(bench["metrics"]["net_return"]),
-            "static_60_40_sharpe": float(bench["metrics"]["sharpe"]),
+            "static_ew_net": float(bench_ew["metrics"]["net_return"]),
+            "static_ew_sharpe": float(bench_ew["metrics"]["sharpe"]),
+            "static_60_40_net": float(bench_60_40["metrics"]["net_return"]),
+            "static_60_40_sharpe": float(bench_60_40["metrics"]["sharpe"]),
             "btc_or_spy_net": spy_net,
             "beats_static_benchmark": bool(
-                sim["metrics"]["net_return"] > bench["metrics"]["net_return"]
-                and sim["metrics"]["sharpe"] > bench["metrics"]["sharpe"]
+                sim["metrics"]["net_return"] > bench_60_40["metrics"]["net_return"]
+                and sim["metrics"]["sharpe"] > bench_60_40["metrics"]["sharpe"]
+                and sim["metrics"]["net_return"] > bench_ew["metrics"]["net_return"]
+                and sim["metrics"]["sharpe"] > bench_ew["metrics"]["sharpe"]
             ),
         }
-        oos_checks = t_oos
+        oos_checks = {
+            **t_oos,
+            **s_oos,
+            "concentration_pass": bool(sim["metrics"]["max_year_log_share"] <= 0.70),
+        }
 
     record = {
         "interface_version": INTERFACE_VERSION,
@@ -978,3 +1426,139 @@ def evaluate_cell(
         "counts_in_denominator": True,
     }
     return record
+
+
+def evaluate_cell_safe(
+    cell: CellSpec,
+    panel: CoinUniversePanel | UsEtfUniversePanel,
+    *,
+    n_null_shifts: int = 1000,
+    seed: int = 20261207,
+    run_oos_checks: bool = True,
+) -> dict[str, Any]:
+    """Fail-closed contract check + denominator-preserving runtime error wrapper for batch/smoke runs."""
+    spec = get_plugin(cell.plugin)
+    # Contract/identity/liquidity mismatches MUST still fail closed (never silently masked)
+    _verify_cell_contract(cell, spec, panel)
+    fee = (COIN_BASE_FEE if cell.market == "coin" else US_BASE_FEE) * float(cell.cost_mult)
+    try:
+        return evaluate_cell(cell, panel, n_null_shifts=n_null_shifts, seed=seed, run_oos_checks=run_oos_checks)
+    except (ValueError, ArithmeticError, FloatingPointError, RuntimeError) as exc:
+        return {
+            "interface_version": INTERFACE_VERSION,
+            "cell_id": cell.cell_id,
+            "pair_key": cell.pair_key,
+            "market": cell.market,
+            "plugin": cell.plugin,
+            "family_id": spec.family_id,
+            "category": spec.category,
+            "universe_mode": cell.universe_mode,
+            "scope_label": "TRAIN_ONLY_NOT_G",
+            "g_eligible": False,
+            "survivorship_warning": (
+                "SURVIVOR_ONLY_EXPLORATORY_ONLY" if cell.universe_mode == "survivor_only" else None
+            ),
+            "params": dict(cell.params),
+            "cost_mult": float(cell.cost_mult),
+            "fee_bps": float(fee * 10_000.0),
+            "lag": int(cell.lag),
+            "min_qvol_usd": float(cell.min_qvol_usd),
+            "delist_haircut": float(cell.delist_haircut),
+            "status": "ERROR",
+            "error": str(exc),
+            "metrics": {
+                "net_return": -1.0,
+                "cagr": -1.0,
+                "sharpe": 0.0,
+                "mdd": 1.0,
+                "calmar": 0.0,
+                "trades": 0,
+                "profit_factor": 0.0,
+                "ev_bp": 0.0,
+                "annual_turnover": 0.0,
+                "active_frac": 0.0,
+                "forced_delist_exits": 0,
+                "max_year_log_share": 1.0,
+                "skew": 0.0,
+                "ex_kurt": 0.0,
+                "n_obs": 0,
+            },
+            "benchmarks": {"beats_static_benchmark": False},
+            "oos_checks": {"time_oos_pass": False, "symbol_oos_pass": False, "concentration_pass": False},
+            "null_stats": {"n_shifts": 0, "null_skipped": True, "emp_p_net": 1.0, "emp_p_sharpe": 1.0},
+            "counts_in_denominator": True,
+        }
+
+
+def evaluate_cell_with_stress(
+    base_cell: CellSpec,
+    panel: CoinUniversePanel | UsEtfUniversePanel,
+    *,
+    n_null_shifts: int = 1000,
+    seed: int = 20261207,
+    run_oos_checks: bool = True,
+) -> dict[str, Any]:
+    """Evaluate base cell (1x cost, lag=1) together with 2x-cost and +1-bar-delay stress cells.
+
+    All 3 evaluated cells carry counts_in_denominator=True and are returned in all_records.
+    """
+    if not math.isclose(base_cell.cost_mult, 1.0, abs_tol=1e-12) or int(base_cell.lag) != 1:
+        raise ValueError("evaluate_cell_with_stress expects a base cell with cost_mult=1.0, lag=1")
+    cost2_cell = make_cell_spec(
+        market=base_cell.market,
+        plugin=base_cell.plugin,
+        universe_mode=base_cell.universe_mode,
+        params=base_cell.params,
+        cost_mult=2.0,
+        lag=1,
+        min_qvol_usd=base_cell.min_qvol_usd,
+        delist_haircut=base_cell.delist_haircut,
+    )
+    lag2_cell = make_cell_spec(
+        market=base_cell.market,
+        plugin=base_cell.plugin,
+        universe_mode=base_cell.universe_mode,
+        params=base_cell.params,
+        cost_mult=1.0,
+        lag=2,
+        min_qvol_usd=base_cell.min_qvol_usd,
+        delist_haircut=base_cell.delist_haircut,
+    )
+    base_rec = evaluate_cell_safe(base_cell, panel, n_null_shifts=n_null_shifts, seed=seed, run_oos_checks=run_oos_checks)
+    c2_rec = evaluate_cell_safe(cost2_cell, panel, n_null_shifts=n_null_shifts, seed=seed, run_oos_checks=False)
+    l2_rec = evaluate_cell_safe(lag2_cell, panel, n_null_shifts=n_null_shifts, seed=seed, run_oos_checks=False)
+
+    c2_ok = bool(
+        c2_rec["status"] == "OK"
+        and c2_rec["metrics"]["net_return"] > 0.0
+        and c2_rec["metrics"]["sharpe"] > 0.0
+        and c2_rec["benchmarks"].get("beats_static_benchmark", False)
+    )
+    l2_ok = bool(
+        l2_rec["status"] == "OK"
+        and l2_rec["metrics"]["net_return"] > 0.0
+        and l2_rec["metrics"]["sharpe"] > 0.0
+        and l2_rec["benchmarks"].get("beats_static_benchmark", False)
+    )
+    stress_retention = {
+        "cost_2x_cell_id": c2_rec["cell_id"],
+        "cost_2x_status": c2_rec["status"],
+        "cost_2x_net": float(c2_rec["metrics"]["net_return"]),
+        "cost_2x_sharpe": float(c2_rec["metrics"]["sharpe"]),
+        "cost_2x_beats_static": bool(c2_rec["benchmarks"].get("beats_static_benchmark", False)),
+        "cost_2x_pass": c2_ok,
+        "lag_2_cell_id": l2_rec["cell_id"],
+        "lag_2_status": l2_rec["status"],
+        "lag_2_net": float(l2_rec["metrics"]["net_return"]),
+        "lag_2_sharpe": float(l2_rec["metrics"]["sharpe"]),
+        "lag_2_beats_static": bool(l2_rec["benchmarks"].get("beats_static_benchmark", False)),
+        "lag_2_pass": l2_ok,
+        "stress_pass": bool(c2_ok and l2_ok),
+    }
+    base_rec["stress_retention"] = stress_retention
+    return {
+        "base_record": base_rec,
+        "cost_2x_record": c2_rec,
+        "lag_2_record": l2_rec,
+        "all_records": [base_rec, c2_rec, l2_rec],
+    }
