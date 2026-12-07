@@ -70,6 +70,8 @@ def parquet_train(entry, cutoff):
     if allowed not in path.parents or path.suffix != ".parquet":
         raise ValueError("only prepared cache/ba1_inputs TRAIN parquet is accepted")
     limit = date.fromisoformat(cutoff)
+    if limit >= date(2026, 6, 1):
+        raise ValueError("sealed date cutoff forbidden")
     with path.open("rb") as handle:
         parquet = pq.ParquetFile(handle)
         if parquet.schema_arrow.field("date").type != pa.date32():
@@ -187,6 +189,8 @@ def get_targets(panel, plugin, params, min_qvol_usd=0., allowed=None):
 def registered_targets(panel, plugin, params, min_qvol_usd, allowed=None):
     from ba2_loaders import CoinUniversePanel, UsEtfUniversePanel, compute_pit_liquidity_mask
 
+    if panel.dates.isna().any():
+        raise ValueError("NaT in panel dates")
     if (set(params) != set(plugin.axes) or
             any(encode(v) not in {encode(x) for x in plugin.axes[k]} for k, v in params.items())):
         raise ValueError("parameters outside the registered BA2 axes")
@@ -241,6 +245,9 @@ def registered_targets(panel, plugin, params, min_qvol_usd, allowed=None):
 
 class Execution:
     def __init__(self, panel, market, fee, lag, allowed, haircut=0.):
+        if (isinstance(fee, bool) or isinstance(haircut, bool)
+                or not (math.isfinite(fee) and fee >= 0 and math.isfinite(haircut) and 0 <= haircut <= 1)):
+            raise ValueError("invalid execution fee or delisting haircut")
         self.panel = panel
         self.market = market
         self.fee = fee
@@ -508,8 +515,9 @@ class Evaluator:
             weights[0, panel.symbols.index("SPY")] = .6
             weights[0, panel.symbols.index("IEF")] = .4
             balanced = float(engine.run(days[:1], weights)[-1]-1.)
-        null = null_scores(engine, days, targets, net, benchmark,
-                           int(cell["pair_id"], 16), self.config.get("null_draws", NULL_DRAWS), ann)
+        draws = self.config.get("null_draws", NULL_DRAWS)
+        null = null_scores(engine, days, targets, net, benchmark, int(cell["pair_id"], 16), draws, ann)
+        span = engine.final - engine.lag - start
         sharpe = engine.sharpe(nav, start+engine.lag, ann)
         symbols = self.symbol_excess(panel, cell, plugin)
         return dict(net=net, excess=net - benchmark, benchmark=benchmark,
@@ -523,5 +531,6 @@ class Evaluator:
                     symbol_split_valid=cell["market"] == "crypto" and len(symbols) == 2,
                     concentration=concentration(nav[start:], panel.dates[start:]),
                     returns=ret[start + engine.lag - 1:].tolist(),
+                    null_min_p=max(1 / span, 1 / (draws + 1)),
                     null=[value for value, _ in null],
                     null_sharpe_exceed=sum(value is None or value >= sharpe for _, value in null))

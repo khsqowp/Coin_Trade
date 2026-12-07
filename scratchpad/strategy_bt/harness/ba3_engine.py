@@ -52,8 +52,8 @@ class Panel:
                 or np.any(self.tradable & (np.cumsum(self.retire, axis=0) > 0))
                 or ((self.retire.sum(axis=0) > 0) & self.survivors).any()
                 or np.any(self.retire.sum(axis=0) > 1)
-                or not 0 <= self.haircut <= 1
-                or not np.isfinite(self.min_qvol_usd) or self.min_qvol_usd < 0):
+                or isinstance(self.haircut, bool) or not 0 <= self.haircut <= 1
+                or isinstance(self.min_qvol_usd, bool) or not np.isfinite(self.min_qvol_usd) or self.min_qvol_usd < 0):
             raise ValueError("invalid marks, funding, or retirement events")
         return replace(self, dates=dates)
 
@@ -114,6 +114,8 @@ def _signal(panel, score, rules, day, shifts, intent, entry_px):
 
 
 def _simulate(panel, rules, score, fee, lag, shifts, tape):
+    if isinstance(fee, bool) or not np.isfinite(fee) or fee < 0:
+        raise ValueError("invalid execution fee")
     t, n = panel.opens.shape
     b = len(rules)
     nav = np.ones((b, t))

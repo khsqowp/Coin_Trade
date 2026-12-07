@@ -1,4 +1,4 @@
-"""Single-instance BA3 driver. See REPORT_BA3_20261207.md for the input contract."""
+"""Sharded BA3 TRAIN driver. See REPORT_BA3_20261207.md for the input contract."""
 import argparse
 import hashlib
 from itertools import islice, product
@@ -10,6 +10,7 @@ import platform
 import shutil
 import sys
 from time import perf_counter
+from zipfile import ZipFile
 
 import numpy as np
 import pyarrow as pa
@@ -24,6 +25,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "orderblock_loop"))
 from research_paths import create_exclusive_data_file, require_trading_data_dir, require_within_trading_data
 from FX3_checkpoint import Checkpoints, atomic_json, run_lock, validate_artifacts
+from FX5_shards import import_phases, produce, reconcile_rows, shard_dir, shard_spec
 
 
 INTERFACE = "ba_interface/v1"
@@ -141,6 +143,14 @@ def load_panel(path, market, haircut, min_qvol_usd, train_end, sha256, calendar_
         raise ValueError("TRAIN snapshot requires separate pinned calendar and snapshot SHA-256 values")
     with path.open("rb") as handle:
         original = os.fstat(handle.fileno())
+        with ZipFile(handle) as archive:
+            names = archive.namelist()
+            if len(names) != len(set(names)):
+                raise ValueError("duplicate TRAIN NPZ member")
+            name_set = set(names)
+            if "dates.npy" not in name_set:
+                raise ValueError("missing required TRAIN NPZ member: ['dates.npy']")
+        handle.seek(0)
         # NPZ members open independently. Inspect only the calendar before hashing the payload.
         with np.load(handle, allow_pickle=False) as raw:
             dates = raw["dates"]
@@ -151,6 +161,10 @@ def load_panel(path, market, haircut, min_qvol_usd, train_end, sha256, calendar_
             if (dates[-1] != end or not np.array_equal(raw_dates.astype(str), dates.astype(str))
                     or calendar_digest(dates) != calendar_sha256):
                 raise ValueError("TRAIN snapshot and independently pinned calendar disagree")
+            required = {"dates.npy", "symbols.npy", "opens.npy", "closes.npy",
+                        "settlements.npy", "tradable.npy", "eligible.npy", "retire.npy", "survivors.npy"}
+            if not required <= name_set:
+                raise ValueError(f"missing required TRAIN NPZ member: {sorted(required - name_set)}")
             handle.seek(0)
             if hashlib.file_digest(handle, "sha256").hexdigest() != sha256:
                 raise ValueError("TRAIN snapshot checksum mismatch")
@@ -419,38 +433,69 @@ def registered_diagnostics(panel, source, plugin, cell, tape, days, nav, episode
 
 
 def registered_null(panel, tape, days, fee, lag, observed, ann, seed):
-    if len(days) < 2:
-        return dict(draws=0, unique_offsets=0, min_p=1., p_net=1., p_sharpe=1.)
-    shifts = np.random.default_rng(seed).integers(1, len(days), size=1000)
+    first = int(days[0]) if len(days) else 0
+    end = len(panel.dates) - 1 - lag
+    take = days < end
+    days = days[take]
+    span = end - first
+    if span < 2 or not len(days):
+        return dict(draws=0, unique_offsets=0, possible_shifts=0, min_p=1.,
+                    null_resolution_warning=True, p_net=1., p_sharpe=1.)
+    possible = span - 1
+    shifts = np.random.default_rng(seed).integers(1, span, size=1000)
     offsets, counts = np.unique(shifts, return_counts=True)
+    base_weights = tape[days]
     keys = ("net_return", "sharpe")
     exceed = np.zeros(2, dtype=int)
     for start in range(0, len(offsets), 128):
         group = offsets[start:start+128]
         targets = np.full((len(group), *tape.shape), np.nan)
-        shifted = tape[days[(np.arange(len(days)) - group[:, None]) % len(days)]]
-        targets[:, days] = np.where(panel.eligible[days], shifted, 0.)
+        for idx, shift in enumerate(group):
+            shifted = first + (days - first + int(shift)) % span
+            order = np.argsort(shifted)
+            s_days, s_weights = shifted[order], base_weights[order]
+            if s_days[0] != first:
+                s_days = np.r_[first, s_days]
+                s_weights = np.vstack((s_weights[-1], s_weights))
+            targets[idx, s_days] = np.where(panel.eligible[s_days], s_weights, 0.)
         nav, episodes = fixed_weights(panel, targets, fee, lag)
         null = metrics(nav, episodes, ann)
         weights = counts[start:start+len(group)]
         exceed += [(weights * ((null[k] >= observed[k] - 1e-12)
                                | ~np.isfinite(null[k]))).sum() for k in keys]
-    floor = 1. / len(days)
-    p_net, p_sharpe = np.maximum(floor, (exceed + 1) / 1001)
-    return dict(draws=len(shifts), unique_offsets=len(offsets), min_p=floor,
-                p_net=p_net, p_sharpe=p_sharpe)
+    floor = max(1. / span, 1. / (len(shifts) + 1))
+    p_net, p_sharpe = np.maximum(floor, (exceed + 1) / (len(shifts) + 1))
+    return dict(draws=int(len(shifts)), unique_offsets=int(len(offsets)),
+                possible_shifts=int(possible), min_p=float(floor),
+                null_resolution_warning=bool(possible < len(shifts)),
+                p_net=float(p_net), p_sharpe=float(p_sharpe))
 
 
-def registered_grid(panel, families):
+def registered_axes(panel, name, axes):
+    from ba2_registry import get_plugin
+
+    plugin = get_plugin(name)
+    mode = "survivor_only"
+    keys = sorted(axes)
+    if (panel.market != "us_etf" or not panel.survivors.all() or panel.min_qvol_usd != 0
+            or plugin.market != panel.market or not plugin.long_only
+            or mode not in plugin.supported_universe_modes or set(keys) != set(plugin.axes)
+            or any(not isinstance(axes[k], list) or not axes[k]
+                   or len({encode(v) for v in axes[k]}) != len(axes[k])
+                   or not {encode(v) for v in axes[k]} <= {encode(v) for v in plugin.axes[k]}
+                   for k in keys)):
+        raise ValueError(f"invalid registered BA3 family or axes: {name}")
+    return plugin, keys, math.prod(len(axes[key]) for key in keys)
+
+
+def registered_grid(panel, families, start=0, stop=None):
     """Expand registered US long-only axes and retain every planned scenario."""
     import pandas as pd
 
     from ba2_loaders import UsEtfUniversePanel
-    from ba2_registry import get_plugin, make_cell_spec
+    from ba2_registry import make_cell_spec
 
     panel = panel.validate()
-    if panel.market != "us_etf" or not panel.survivors.all() or panel.min_qvol_usd != 0:
-        raise ValueError("BA3 registered CLI grids require a US ETF survivor snapshot")
     dates = pd.DatetimeIndex(panel.dates, tz="UTC")
     opens = pd.DataFrame(panel.opens, index=dates, columns=panel.symbols)
     closes = pd.DataFrame(panel.closes, index=dates, columns=panel.symbols)
@@ -458,19 +503,14 @@ def registered_grid(panel, families):
     source = UsEtfUniversePanel(mode, panel.symbols, dates, opens, closes, opens, closes,
                                False, {}, eligible=panel.eligible)
     for name, axes in sorted(families.items()):
-        plugin = get_plugin(name)
-        keys = sorted(axes)
-        if (plugin.market != panel.market or not plugin.long_only
-                or mode not in plugin.supported_universe_modes or set(keys) != set(plugin.axes)
-                or any(not isinstance(axes[k], list) or not axes[k]
-                       or len({encode(v) for v in axes[k]}) != len(axes[k])
-                       or not {encode(v) for v in axes[k]} <= {encode(v) for v in plugin.axes[k]}
-                       for k in keys)):
-            raise ValueError(f"invalid registered BA3 family or axes: {name}")
-        for values in product(*(axes[key] for key in keys)):
+        plugin, keys, total = registered_axes(panel, name, axes)
+        lengths = tuple(map(len, (axes[key] for key in keys)))
+        for ordinal in range(start, total if stop is None else stop):
+            indexes = np.unravel_index(ordinal, lengths)
+            params = {key: axes[key][i] for key, i in zip(keys, indexes)}
             for mult, lag in SCENARIOS:
                 cell = make_cell_spec(market=panel.market, plugin=name, universe_mode=mode,
-                    params=dict(zip(keys, values)), cost_mult=mult, lag=lag,
+                    params=params, cost_mult=mult, lag=lag,
                     min_qvol_usd=panel.min_qvol_usd, delist_haircut=panel.haircut).to_dict()
                 yield registered_row(panel, source, cell, plugin)
 
@@ -479,7 +519,7 @@ def registered_row(panel, source, cell, plugin):
     mult, lag = cell["cost_mult"], cell["lag"]
     try:
         nav, ep, diagnostics = registered_execution(panel, source, cell, diagnostics=True)
-    except (ValueError, KeyError, ArithmeticError) as exc:
+    except (ValueError, KeyError, TypeError, ArithmeticError) as exc:
         if isinstance(exc, KeyError):
             status = "FAILED_MISSING_SYMBOL"
         else:
@@ -845,35 +885,42 @@ def exhaustive_checkpoint(writer, panel, score, family, axes, size, start, stop)
     return count
 
 
-def run_phases(checkpoints, panel, config, axes, coarse, scores, size, folds, smoke):
-    count, exhaustive, registered_count = 0, 0, 0
-    walk_results, sample, candidate_rows = [], [], []
+def registered_checkpoint(writer, panel, name, grid, size, start, stop):
+    count = 0
+    rows = registered_grid(panel, {name: grid}, start, stop)
+    while block := list(islice(rows, size)):
+        count += write_rows(writer, block)
+    return count
+
+
+def phase_plan(panel, config, axes, coarse, scores, size, folds, smoke):
+    from functools import partial
+
+    def walk_phase(writer, terrain, family, score, fold):
+        return walk_checkpoint(writer, terrain, panel, axes, coarse, {family: score}, size, folds, fold)
+
+    def exhaustive_phase(writer, _, family, score, start, stop):
+        return exhaustive_checkpoint(writer, panel, score, family, axes, size, start, stop)
+
+    def registered_phase(writer, _, name, grid, start, stop):
+        return registered_checkpoint(writer, panel, name, grid, size, start, stop)
+
     for family, score in scores.items():
         for fold in range(folds):
-            n, items, draws, candidates = checkpoints.phase(
-                lambda w, t: walk_checkpoint(w, t, panel, axes, coarse, {family: score}, size, folds, fold)
-            )
-            count += n
-            walk_results.extend(items)
-            sample = sorted(sample + draws, key=lambda pair: pair[0])[:256]
-            candidate_rows.extend(candidates)
+            yield "walk", partial(walk_phase, family=family, score=score, fold=fold)
     if config.get("exhaustive", smoke):
-        cells = math.prod(map(len, axes))
+        cells = math.prod(map(len, axes)) if axes else 0
         chunk = 65_536
         for family, score in scores.items():
             for start in range(0, cells, chunk):
-                exhaustive += checkpoints.phase(lambda w, _: exhaustive_checkpoint(
-                    w, panel, score, family, axes, size, start, min(start + chunk, cells)))
+                yield "exhaustive", partial(exhaustive_phase, family=family, score=score,
+                                            start=start, stop=min(start + chunk, cells))
     for name, grid in sorted(config.get("registered_families", {}).items()):
-        def run_registered(writer, _):
-            count = 0
-            rows = registered_grid(panel, {name: grid})
-            while block := list(islice(rows, size)):
-                count += write_rows(writer, block)
-            return count
-
-        registered_count += checkpoints.phase(run_registered)
-    control, bench = None, None
+        cells = registered_axes(panel, name, grid)[2]
+        chunk = 64
+        for start in range(0, cells, chunk):
+            yield "registered", partial(registered_phase, name=name, grid=grid,
+                                            start=start, stop=min(start + chunk, cells))
     if smoke:
         def control_phase(writer, _):
             n, result, _ = infer_gate(writer, (panel, scores["momentum"]),
@@ -881,10 +928,37 @@ def run_phases(checkpoints, panel, config, axes, coarse, scores, size, folds, sm
                 (0, 61, 121, np.arange(4), np.arange(4, 8)))
             return n, result
 
-        n, control = checkpoints.phase(control_phase)
-        count += n
-        bench = checkpoints.phase(lambda w, _: benchmark(synthetic(days=1095, n=54), w, size))
-        count += bench["cells"]
+        yield "control", control_phase
+        def benchmark_phase(writer, _):
+            result = benchmark(synthetic(days=1095, n=54), writer, size)
+            del result["seconds"]
+            return result
+
+        yield "benchmark", benchmark_phase
+
+
+def summarize_phases(checkpoints, plan, config):
+    count, exhaustive, registered_count = 0, 0, 0
+    walk_results, sample, candidate_rows = [], [], []
+    control, bench = None, None
+    for kind, compute in plan:
+        result = checkpoints.phase(compute)
+        if kind == "walk":
+            n, items, draws, candidates = result
+            count += n
+            walk_results.extend(items)
+            sample = sorted(sample + draws, key=lambda pair: pair[0])[:256]
+            candidate_rows.extend(candidates)
+        elif kind == "exhaustive":
+            exhaustive += result
+        elif kind == "registered":
+            registered_count += result
+        elif kind == "control":
+            n, control = result
+            count += n
+        elif kind == "benchmark":
+            bench = result
+            count += bench["cells"]
     count += exhaustive + registered_count
     lookup = {(item["family"], item["fold"]): item for item in walk_results}
     candidates = [(lookup[family, fold], np.asarray(series)) for family, fold, series in candidate_rows]
@@ -900,7 +974,11 @@ def main(argv=None):
     parser.add_argument("--out", required=True, help="new ba3_ directory below trading_data")
     parser.add_argument("--config", help="guarded JSON configuration for TRAIN-only NPZ")
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--shard", type=shard_spec, metavar="I/N")
+    parser.add_argument("--merge", type=int, metavar="N")
     args = parser.parse_args(argv)
+    if (args.merge is not None and args.merge < 1) or (args.shard and args.merge is not None):
+        parser.error("choose one shard or a positive merge count")
     root = require_trading_data_dir(os.environ.get("TRADING_DATA_DIR"))
     out = require_within_trading_data(Path(args.out))
     if not out.name.startswith("ba3_") or out == root:
@@ -918,8 +996,12 @@ def main(argv=None):
         with require_within_trading_data(Path(args.config)).open(encoding="utf-8") as f:
             config = json.load(f)
         calendar_sha = approved_calendar(config)
+        haircut_raw = config.get("delist_haircut", 0)
+        qvol_raw = config.get("min_qvol_usd", 0)
+        if isinstance(haircut_raw, bool) or isinstance(qvol_raw, bool):
+            raise ValueError("delist_haircut and min_qvol_usd must be numeric, not bool")
         panel = load_panel(Path(config["train_npz"]), config["market"],
-                           float(config.get("delist_haircut", 0)), float(config.get("min_qvol_usd", 0)),
+                           float(haircut_raw), float(qvol_raw),
                            config["train_end"], config["train_npz_sha256"],
                            calendar_sha)
     registered = config.get("registered_families", {})
@@ -948,29 +1030,49 @@ def main(argv=None):
         ("neighbor_median", pa.float64()), ("plateau", pa.bool_())])
     files = [HERE / name for name in ("ba3_run.py", "ba3_analysis.py", "ba3_engine.py", "FX3_checkpoint.py",
                                       "ba2_registry.py", "ba2_loaders.py", "ba2_adapters.py",
-                                      "ba2_plugins_us.py", "ba2_eval.py")]
+                                      "ba2_plugins_us.py", "ba2_eval.py", "FX5_shards.py")]
     identity = dict(config=config, smoke=args.smoke,
                     calendar_sha256=None if args.smoke else calendar_sha,
                     source={file.name: hashlib.sha256(file.read_bytes()).hexdigest() for file in files},
                     numpy=np.__version__, arrow=pa.__version__, machine=platform.machine())
+    plan = list(phase_plan(panel, config, axes, coarse, scores, size, folds, args.smoke))
+
+    def checkpoints_at(directory):
+        return Checkpoints(directory,
+            lambda name: PartWriter(directory, name, ROW, replay=True),
+            lambda name: PartWriter(directory, name, terrain_schema, replay=True), clean)
+
+    if args.shard:
+        index, count = args.shard
+        part = shard_dir(out, index, count)
+        part.parent.mkdir(exist_ok=True)
+        with run_lock(part, identity):
+            produce(checkpoints_at(part), plan, index, count)
+            marker = require_within_trading_data(part / "ba3_partial.json")
+            payload = dict(identity=identity, index=index, count=count,
+                           phases=list(range(index, len(plan), count)))
+            if not marker.exists():
+                atomic_json(marker, payload)
+            elif json.loads(marker.read_bytes()) != payload:
+                raise ValueError("BA3 partial identity mismatch")
+        print(marker)
+        return
+
     with run_lock(out, identity):
         finished = require_within_trading_data(out / "ba3_run.json")
         if finished.exists():
             manifest = json.loads(finished.read_bytes())
             validate_artifacts(out, manifest["artifacts"])
         else:
-            start = perf_counter()
-            checkpoints = Checkpoints(out,
-                lambda name: PartWriter(out, name, ROW, replay=True),
-                lambda name: PartWriter(out, name, terrain_schema, replay=True), clean)
-            manifest = run_phases(checkpoints, panel, config, axes, coarse, scores, size, folds, args.smoke)
+            if args.merge is not None:
+                import_phases(out, plan, identity, args.merge)
+            checkpoints = checkpoints_at(out)
+            manifest = summarize_phases(checkpoints, plan, config)
             artifacts = checkpoints.artifacts
-            if sum(info["rows"] for name, info in artifacts.items() if name.startswith("ba3_cells_")) != manifest["cells_counted_in_denominator"]:
-                raise RuntimeError("Parquet row count differs from trial denominator")
+            reconcile_rows(out, artifacts, manifest["cells_counted_in_denominator"])
             manifest.update(scope_label="SYNTHETIC_SMOKE" if args.smoke else "TRAIN_ONLY_NOT_G",
                             market=panel.market, train_cutoff=str(panel.dates[-1]),
-                            seconds=perf_counter()-start, machine=platform.machine(),
-                            artifacts=artifacts, config=config)
+                            machine=platform.machine(), artifacts=artifacts, config=config)
             atomic_json(finished, clean(manifest))
         print(finished, manifest["cells_counted_in_denominator"])
 

@@ -44,7 +44,7 @@ def grid_spec(config):
     if date.fromisoformat(end).isoformat() != end or end > CUTOFFS[market]:
         raise ValueError("TRAIN cutoff exceeded")
     gap = config["survivorship_gap"]
-    if isinstance(gap, bool) or not (0 < gap < math.inf):
+    if type(gap) not in (int, float) or not (0 < gap < math.inf):
         raise ValueError("survivorship_gap must be positive and finite")
     draws = config.get("null_draws", NULL_DRAWS)
     if type(draws) is not int or draws < NULL_DRAWS:
@@ -150,6 +150,10 @@ def validate_metrics(metrics, draws):
         raise ValueError("nonfinite cell evidence")
     if len(metrics["time"]) < 2 or len(metrics["symbols"]) != 2 or not metrics["concentration"]:
         raise ValueError("missing time, symbol or concentration evidence")
+    if "null_min_p" in metrics:
+        mp = metrics["null_min_p"]
+        if type(mp) not in (int, float) or not (math.isfinite(mp) and 0 < mp <= 1):
+            raise ValueError("invalid null_min_p")
 
 
 def checkpoint(output, number):
@@ -229,8 +233,9 @@ def run_shard(config, evaluate, output, index, count, batch, retry_failed=False)
                             if stats[key] is not None:
                                 stats[key] *= math.sqrt(252 / 365)
                     metrics["dsr"] = stats
+                    encode(metrics)
                     rows[i] = dict(id=cid, status="ok", metrics=metrics)
-                except (ValueError, ArithmeticError) as error:
+                except (ValueError, KeyError, TypeError, ArithmeticError) as error:
                     rows[i] = dict(id=cid, status="failed", error=str(error))
             if changed:
                 write_chunk(path, rows, batch)
@@ -262,6 +267,10 @@ def gates_for(m, market=None):
             "concentration": max(m["concentration"]) <= 0.70}
 
 
+def circular_p(metrics, draws):
+    return max((1 + metrics["null_exceed"]) / (draws + 1), metrics.get("null_min_p", 0.))
+
+
 def aggregate(config, output, count, batch):
     if count < 1:
         raise ValueError("shard count must be positive")
@@ -277,14 +286,13 @@ def aggregate(config, output, count, batch):
         for row in read_chunk(checkpoint(output, number), expected, batch):
             status[row["status"]] += 1
             if row["status"] == "ok":
-                histogram[row["metrics"]["null_exceed"]] += 1
+                histogram[circular_p(row["metrics"], draws)] += 1
     adjusted = {}
     rank = 0
     high = 0.
-    for exceed, frequency in sorted(histogram.items()):
-        p = (1 + exceed) / (draws + 1)
+    for p, frequency in sorted(histogram.items()):
         high = max(high, min(1., (trials - rank) * p))
-        adjusted[exceed] = high
+        adjusted[p] = high
         rank += frequency
     summary = dict(batch=batch, cells_counted_in_denominator=total, correction_denominator=trials,
                    status_counts=dict(status), cells=[], pairs=[], gate_pass_counts={})
@@ -323,9 +331,9 @@ def aggregate(config, output, count, batch):
                         # Independent symbol evidence remains a separate required gate.
                         del stress["symbols"]
                     gates[name] = all(stress.values())
-                p = (1 + m["null_exceed"]) / (draws + 1) if m else 1.
+                p = circular_p(m, draws) if m else 1.
                 b = min(1., p * trials)
-                h = adjusted[m["null_exceed"]] if m else 1.
+                h = adjusted[p] if m else 1.
                 dsr = m["dsr"] if m else {}
                 gates.update(circular=p <= .05, bonferroni=b <= .05, holm=h <= .05,
                              dsr=(dsr.get("dsr") or 0) >= .95, paired=pair_status == "PAIRED")

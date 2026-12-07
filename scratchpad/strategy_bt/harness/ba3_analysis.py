@@ -126,8 +126,12 @@ def circular_null(panel, score, rule, fee, lag, observed, ann, seed):
         nav, ep = thresholds(panel, score, np.tile(rule, (len(batch), 1)), fee, lag, batch)
         result = metrics(nav, ep, ann)
         exceed += [np.count_nonzero((result[k] >= observed[k]) | ~np.isfinite(result[k])) for k in keys]
+    possible = len(score) - 2
+    floor = max(1 / (len(offsets) + 1), 1 / (possible + 1))
+    p_net, p_sharpe = np.maximum(floor, (1 + exceed) / (len(offsets) + 1))
     return dict(n_shifts=len(offsets), unique_shifts=len(np.unique(offsets)),
-                emp_p_net=(1+exceed[0])/1001, emp_p_sharpe=(1+exceed[1])/1001)
+                possible_shifts=int(possible), min_achievable_p=float(floor),
+                emp_p_net=float(p_net), emp_p_sharpe=float(p_sharpe))
 
 
 def static_benchmarks(panel, fee, lag, ann):
