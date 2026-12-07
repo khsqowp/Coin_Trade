@@ -1,7 +1,6 @@
 """Closed-loop K2 decisions on K1's daily accounting clock."""
 from dataclasses import dataclass
-from math import fsum
-from math import nextafter
+from math import fsum, nextafter, ulp
 from types import MappingProxyType
 
 import numpy as np
@@ -79,12 +78,12 @@ class Book:
 
 def unlevered(target):
     """Correct rounding at the unit gross cap while preserving RM4's leverage guard."""
-    if 1.0 < target.gross <= 1.0 + 8 * np.finfo(float).eps:
+    if 1.0 < target.gross <= 1.0 + 8 * ulp(1.0):
         weights = dict(target.weights)
         largest = max(weights, key=weights.get)
         other = fsum(value for symbol, value in weights.items() if symbol != largest)
         weights[largest] = nextafter(1.0 - other, 0.0)
-        return PositionTarget(weights)
+        return PositionTarget(weights, target.hedge_symbols)
     return target
 
 
@@ -133,8 +132,8 @@ def execute(tree, panel: Panel, views: Views, fees, *, delay=1, cost=1, start=0,
             book.age += book.qty[0] > 0
             if day + 1 >= warmup and day + delay < end:
                 target = to_weights(tree, views.at(day, fields), book.position())
-                if any(weight < 0 for weight in target.weights.values()):
-                    raise ValueError("K2 position state and protection support long positions only")
+                if target.hedge_symbols or any(weight < 0 for weight in target.weights.values()):
+                    raise ValueError("K3 supports long allocations and residual cash only")
                 orders = kernel._orders([{day: unlevered(target)}])
                 weights = orders[day + delay][0][1]
                 weights *= panel.eligible[day]

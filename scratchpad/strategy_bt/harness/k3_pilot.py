@@ -1,5 +1,6 @@
 """K3 coin and US pilot. Uses pinned TRAIN inputs and writes one exclusive JSON."""
 import argparse
+from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import replace
 from hashlib import sha256
@@ -27,7 +28,8 @@ from s1_search import Budget, BudgetExhausted, Recorder, cell_id, staged_search
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
-AXES = {"lookback": ParamAxis(10, 50, 20, int), "threshold": ParamAxis(-1., 1., 1., float)}
+AXES = {"lookback": ParamAxis(10, 50, 10, int), "threshold": ParamAxis(-1., 1., .5, float)}
+COARSE_AXES = {name: replace(axis, step=2 * axis.step) for name, axis in AXES.items()}
 MODULES = {"coin": {"funding": "Indicator", "atr_stop": "Stop"},
            "us": {"ma_ratio": "Indicator", "inverse_vol": "Sizing"}}
 WINDOWS = {"coin": ("2020-11-01", "2023-11-01"), "us": ("2004-11-18", "2018-10-26")}
@@ -127,6 +129,7 @@ class IdentityLedger(TrialLedger):
         super().__init__()
         self.identities = {}
         self.rows = {}
+        self.records = {}
 
     def admit(self, key):
         return super().admit(self.identities[key].v21)
@@ -135,6 +138,7 @@ class IdentityLedger(TrialLedger):
         identity = self.identities[record.cell_id]
         record = replace(record, cell_id=identity.v21)
         super().update(record)
+        self.records[identity.v21] = record
         self.rows[identity.v21] = {"v2": identity.v2, "state": record.state.value,
                                    "failure_codes": [code.value for code in record.failure_codes]}
 
@@ -154,29 +158,64 @@ def fingerprint(panel, views, benchmarks, start, stop):
 
 class PilotRecorder(Recorder):
     def __init__(self, evaluator, versions):
-        super().__init__(evaluator, ledger=IdentityLedger(), budget=Budget(max_cells=2000))
+        super().__init__(self._evaluate, ledger=IdentityLedger(), budget=Budget(max_cells=2000))
+        self.evaluator = evaluator
         self.versions = versions
         self.sources = {}
         self.fingerprints = {}
         self.cells_by_id = {}
 
+    def _evaluate(self, cell):
+        try:
+            return self.evaluator(cell)
+        except Exception as exc:
+            return {"excess_vs_benchmark": None, "error": type(exc).__name__,
+                    "error_detail": str(exc)}
+
     def __call__(self, cell):
         cell = dict(cell)
-        cell["modules"] = sorted(cell.get("modules", MODULES[self.evaluate.market]))
+        if any(cell[name] not in axis.values() for name, axis in AXES.items()):
+            raise ValueError("cell is outside the declared K3 grid")
+        cell["modules"] = sorted(cell.get("modules", MODULES[self.evaluator.market]))
         key = cell_id(cell)
         if key not in self.ledger.identities:
             if self.cells >= self.budget.max_cells:
                 raise BudgetExhausted("cells")
             sample = cell.get("sample", "full")
             if sample not in self.fingerprints:
-                panel, views, start, end = self.evaluate.segment(cell)
-                self.fingerprints[sample] = fingerprint(panel, views, self.evaluate.benchmarks, start, end)
+                panel, views, start, end = self.evaluator.segment(cell)
+                self.fingerprints[sample] = fingerprint(panel, views, self.evaluator.benchmarks, start, end)
             scenario = Scenario(self.versions.cost.name, cell.get("cost", 1), cell.get("delay", 1))
-            identity = cell_identity(self.evaluate.tree_for(cell), ROOT, self.fingerprints[sample],
+            identity = cell_identity(self.evaluator.tree_for(cell), ROOT, self.fingerprints[sample],
                                      scenario, self.versions, self.sources)
             self.ledger.identities[key] = identity
             self.cells_by_id[identity.v21] = cell
         return super().__call__(cell)
+
+    def rows(self):
+        for key, cell in self.cells_by_id.items():
+            result = self.cache[cell_id(cell)]
+            yield {"v21": key, "cell": cell, **self.ledger.rows[key],
+                   "excess_vs_benchmark": result.get("excess_vs_benchmark"),
+                   "error": result.get("error"), "error_detail": result.get("error_detail")}
+
+
+def failure_counts(rows):
+    return {
+        "ledger_failure_counts": dict(Counter(code for row in rows for code in row["failure_codes"])),
+        "execution_failure_counts": dict(Counter(
+            f"{row['error']}: {row['error_detail']}" for row in rows if row["error"])),
+    }
+
+
+def axis_manifest(market):
+    return {**{name: list(axis.values()) for name, axis in AXES.items()},
+            **{module: [False, True] for module in sorted(MODULES[market])}}
+
+
+def axis_hash(market):
+    payload = json.dumps(axis_manifest(market), sort_keys=True, separators=(",", ":"))
+    return sha256(payload.encode()).hexdigest()
 
 
 def null_test(evaluator, cell, chunk=50):
@@ -216,7 +255,8 @@ def versions_for(market):
         Component("k1+k3-closed-loop", source_hash(HERE / "k3_exec.py", ROOT)),
         Component("rm1+rm1b", source_hash(HERE / "k3_evaluate.py", ROOT)),
         Component(f"{market}-{FEES[market]}", "1"),
-        Component("k3-train-only", source_hash(HERE / "k3_pilot.py", ROOT)))
+        Component(f"k3-train-only/axes-sha256:{axis_hash(market)}",
+                  source_hash(HERE / "k3_pilot.py", ROOT)))
 
 
 def summarize_candidate(evaluator, recorder, params):
@@ -241,23 +281,22 @@ def run_market(market):
                           FEES[market], start=253 if market == "us" else 0)
     versions = versions_for(market)
     recorder = PilotRecorder(evaluator, versions)
-    search = staged_search(AXES, recorder, divisors=(1, 2), max_seeds=1, min_excess=1e-12)
+    search = staged_search(COARSE_AXES, recorder, divisors=(1, 2), max_seeds=1, min_excess=1e-12)
     print(f"{market}: search {search['status']}, {recorder.cells} cells", flush=True)
     ranked = [(recorder(cell)["excess_vs_benchmark"], cell)
-              for cell in ({name: value for name, value in zip(AXES, pair)}
-              for pair in product(*(axis.values() for axis in AXES.values())))]
+              for cell in ({name: value for name, value in zip(COARSE_AXES, pair)}
+              for pair in product(*(axis.values() for axis in COARSE_AXES.values())))]
     ranked = sorted((item for item in ranked if item[0] is not None), key=lambda item: -item[0])
     plateaus = search["final_plateaus"]
     params = plateaus[0]["params"] if plateaus else (ranked[0][1] if ranked else None)
     candidate = summarize_candidate(evaluator, recorder, params) if params is not None else None
+    rows = list(recorder.rows())
     return {"status": "TRAIN_ONLY_NOT_G", "market": market, "provenance": provenance,
+            "axes": axis_manifest(market), "axes_sha256": axis_hash(market),
             "versions": {key: vars(value) for key, value in vars(versions).items()},
             "symbol_halves": halves, "search": search, "candidate": candidate,
             "diagnostic_only": not bool(plateaus), **recorder.ledger.summary(),
-            "cells": [{"v21": key, "cell": cell, **recorder.ledger.rows[key],
-                       "excess_vs_benchmark": recorder.cache[cell_id(cell)].get("excess_vs_benchmark"),
-                       "error": recorder.cache[cell_id(cell)].get("error")}
-                      for key, cell in recorder.cells_by_id.items()]}
+            **failure_counts(rows), "cells": rows}
 
 
 def main():

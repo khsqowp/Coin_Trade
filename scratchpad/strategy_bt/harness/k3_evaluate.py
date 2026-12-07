@@ -102,10 +102,10 @@ class Evaluator:
         nav, _, result = self.run(cell)
         return self.score(nav, result)
 
-    def score(self, nav, result):
+    def score(self, nav, result, *, exclude_year=None):
         validate_nav(nav, self.market)
         annual = ANNUAL[self.market]
-        summary, regime, yearly = {}, {}, {}
+        summary, regime, yearly, excluded = {}, {}, {}, {}
         for name, benchmark in self.benchmarks.items():
             data = pd.concat([nav.rename("strategy"), benchmark.rename("benchmark")], axis=1)
             common = data.dropna()
@@ -116,13 +116,19 @@ class Evaluator:
             paired = common.pct_change().iloc[1:]
             summary[name] = _relative(paired, annual)
             summary[name]["dates"] = [str(common.index[k].date()) for k in (0, -1)]
-            regime[name] = relative_by_regime(paired, self.labels, annual)
-            yearly[name] = years(paired)
+            if exclude_year is None:
+                regime[name] = relative_by_regime(paired, self.labels, annual)
+                yearly[name] = years(paired)
+            else:
+                excluded[name] = _relative(paired.loc[paired.index.year != exclude_year], annual)
         metrics = _metrics(nav.pct_change().iloc[1:], annual)
         count, wins, losses, forced = result.episodes.sum(axis=(1, 2))
         metrics.update({"closed_episodes": int(count), "forced_exits": int(forced),
                         "profit_factor": float(wins / losses) if losses else None})
-        return {"metrics": metrics, "excess_vs_benchmark": min(
-                    row["excess_cagr"] for row in summary.values()),
-                "benchmarks": summary, "regime_metrics": regime, "year_metrics": yearly,
+        report = {"metrics": metrics, "excess_vs_benchmark": min(
+                    row["excess_cagr"] for row in summary.values()), "benchmarks": summary}
+        if exclude_year is not None:
+            return {**report, "benchmarks_excluding_year": excluded, "excess_excluding_year":
+                    min(row["excess_cagr"] for row in excluded.values())}
+        return {**report, "regime_metrics": regime, "year_metrics": yearly,
                 "nav": nav.tolist(), "dates": [str(d.date()) for d in nav.index]}
