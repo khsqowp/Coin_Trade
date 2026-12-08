@@ -15,7 +15,7 @@ run() {
     "$repo/.venv/bin/python" -B -m pip install --only-binary=:all: --no-deps \
         --requirement "$harness/z12_requirements.txt" || return $?
     "$repo/.venv/bin/python" -B -m pip check || return $?
-    "$repo/.venv/bin/python" -B "$harness/z12_standalone_run.py" inputs inputs/batch.json results \
+    "$repo/.venv/bin/python" -B "$harness/z12_standalone_run.py" "$Z12_JOB_ROOT/inputs" "$Z12_JOB_ROOT/inputs/batch.json" "$Z12_JOB_ROOT/results" \
         --workers "$(nproc)"
 }
 # Guard each setup stage because invoking a function in an OR list suppresses errexit.

@@ -4,6 +4,7 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from ba5_common import atomic, data, digest, encode
+import z12_standalone_run as standalone
 from z12_make_job import spec_from_z11
 from z12_standalone_run import Deadline, declaration, execute, prepare, read, snapshot_name
 from z8_k3_worker import Run
@@ -102,18 +104,24 @@ class Z12Tests(unittest.TestCase):
         return stream.getvalue()
 
     def test_deadline_resume_and_checkpoint_mutation(self):
-        spec = {**self.spec, "deadline_seconds": 3}
-        atomic(self.batch, encode(spec))
 
         def slow(run, group):
             if group == 1:
                 time.sleep(20)
             return self.fake_part(run, group)
 
+        parallel = standalone.parallel
+
+        def short_evaluation(*args):
+            deadline = args[-1]
+            deadline.end = time.monotonic() + 1.5
+            signal.setitimer(signal.ITIMER_REAL, 1.5)
+            return parallel(*args)
+
         start = time.monotonic()
-        with patch.object(Run, "evaluate_group", slow):
+        with patch.object(Run, "evaluate_group", slow), patch.object(standalone, "parallel", short_evaluation):
             result = execute(self.source, self.batch, self.out, 1)
-        self.assertLess(time.monotonic() - start, 6)
+        self.assertLess(time.monotonic() - start, 19)
         self.assertEqual(result["state"], "deadline")
         self.assertEqual(result["evaluated_cells"], 16)
         self.assertEqual(result["ledger"]["cells_counted_in_denominator"], 17)

@@ -1,10 +1,12 @@
 """Assemble a Z12 job and emit its object inventory without calling AWS."""
 import argparse
 import ast
+from io import BytesIO
 import json
 from pathlib import Path
 import re
 import subprocess
+import tarfile
 
 from ba5_common import MAX_INPUT, atomic, data, digest, encode, repo_root
 from z12_standalone_run import declaration, read, snapshot_name
@@ -13,6 +15,8 @@ from z8_k3_worker import ARMS
 
 BASE = Path("scratchpad/strategy_bt")
 HARNESS = BASE / "harness"
+FROZEN = BASE / "aws_sprint/i_crypto_lane_s.py"
+FROZEN_SHA256 = "2280d0307cd5f0f5d5cf7147c832be375d7b0a68fc6eea33cd246baa592f685a"
 
 
 def spec_from_z11(source, deadline, shards, counts=None):
@@ -42,16 +46,21 @@ def archive(commit):
     bases = [HARNESS, BASE / "aws_sprint", BASE / "orderblock_loop"]
     tracked = set(git("ls-tree", "-r", "--name-only", commit, "--", *map(str, bases))
                   .decode().splitlines())
+    local_frozen = str(FROZEN) not in tracked
+    available = tracked | {str(FROZEN)}
     queue = [HARNESS / "z12_standalone_run.py", HARNESS / "z12_cloud_io.py"]
     included = {str(HARNESS / "z12_requirements.txt")}
     while queue:
         path = queue.pop()
         if str(path) in included:
             continue
-        if str(path) not in tracked:
+        if str(path) not in available:
             raise ValueError(f"required archive source needs a commit: {path}")
         included.add(str(path))
-        tree = ast.parse(git("show", f"{commit}:{path}"), filename=str(path))
+        raw = (repo_root() / path).read_bytes() if path == FROZEN and local_frozen else git("show", f"{commit}:{path}")
+        if path == FROZEN and digest(raw) != FROZEN_SHA256:
+            raise ValueError("frozen K3 dependency SHA-256 differs")
+        tree = ast.parse(raw, filename=str(path))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
                 names = [name.name for name in node.names]
@@ -63,13 +72,19 @@ def archive(commit):
                 for base in (path.parent, *bases):
                     stem = base.joinpath(*name.split("."))
                     match = next((p for p in (stem.with_suffix(".py"), stem / "__init__.py")
-                                  if str(p) in tracked), None)
+                                  if str(p) in available), None)
                     if match is not None:
                         queue.append(match)
                         break
-    if not included <= tracked:
+    if not included <= available:
         raise ValueError("archive requirements file needs a commit")
-    return git("archive", "--format=tar", commit, "--", *sorted(included)), sorted(included)
+    extra = (f"--prefix={FROZEN.parent}/", f"--add-file={FROZEN}", "--prefix=") if local_frozen else ()
+    blob = git("archive", "--format=tar", *extra, commit, "--", *sorted(included & tracked))
+    with tarfile.open(fileobj=BytesIO(blob), mode="r:") as bundle:
+        member = bundle.extractfile(str(FROZEN))
+        if member is None or digest(member.read()) != FROZEN_SHA256:
+            raise ValueError("archived frozen dependency SHA-256 differs")
+    return blob, sorted(included)
 
 
 def write(path, blob):
