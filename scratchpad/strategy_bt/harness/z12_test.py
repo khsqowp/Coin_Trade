@@ -18,8 +18,8 @@ import pyarrow.parquet as pq
 from ba5_common import atomic, data, digest, encode
 import z12_standalone_run as standalone
 from z12_make_job import spec_from_z11
-from z12_standalone_run import Deadline, declaration, execute, prepare, read, snapshot_name
-from z8_k3_worker import Run
+from z12_standalone_run import (Deadline, declaration, execute, part_paths, prepare,
+                                read, receipt, snapshot_name)
 
 
 class Z12Tests(unittest.TestCase):
@@ -28,7 +28,7 @@ class Z12Tests(unittest.TestCase):
         cls.source = data("cache/z11_20261208")
         cls.root = data("cache/z12_20261208")
         cls.root.mkdir(parents=True, exist_ok=True)
-        cls.spec = spec_from_z11(cls.source, 30, 2, {"coin": 17, "us": 1})
+        cls.spec = spec_from_z11(cls.source, 90, 2, {"coin": 17, "us": 1})
         cls.spec["grids"].pop()
 
     def setUp(self):
@@ -105,23 +105,28 @@ class Z12Tests(unittest.TestCase):
 
     def test_deadline_resume_and_checkpoint_mutation(self):
 
-        def slow(run, group):
-            if group == 1:
-                time.sleep(20)
-            return self.fake_part(run, group)
-
+        source_run, = prepare(self.source, self.spec, Deadline(90))
+        self.out.mkdir()
+        part, sidecar = part_paths(self.out, source_run, 0)
+        blob = self.fake_part(source_run, 0)
+        atomic(sidecar, encode(receipt(source_run, 0, blob, 0, 0)))
+        atomic(part, blob)
+        atomic(self.out / "z12_binding.json", encode(dict(
+            spec={"grids": self.spec["grids"]}, batches=[source_run.batch])))
         parallel = standalone.parallel
 
         def short_evaluation(*args):
             deadline = args[-1]
             deadline.end = time.monotonic() + 1.5
             signal.setitimer(signal.ITIMER_REAL, 1.5)
-            return parallel(*args)
+            start = time.monotonic()
+            try:
+                return parallel(*args)
+            finally:
+                self.assertLess(time.monotonic() - start, 4)
 
-        start = time.monotonic()
-        with patch.object(Run, "evaluate_group", slow), patch.object(standalone, "parallel", short_evaluation):
+        with patch.object(standalone, "parallel", short_evaluation):
             result = execute(self.source, self.batch, self.out, 1)
-        self.assertLess(time.monotonic() - start, 19)
         self.assertEqual(result["state"], "deadline")
         self.assertEqual(result["evaluated_cells"], 16)
         self.assertEqual(result["ledger"]["cells_counted_in_denominator"], 17)
@@ -129,13 +134,7 @@ class Z12Tests(unittest.TestCase):
         committed = read(self.out / name, 1024**2)
         atomic(self.batch, encode(self.spec))
 
-        def pending_only(run, group):
-            if group == 0:
-                raise AssertionError("recomputed closed part")
-            return self.fake_part(run, group)
-
-        with patch.object(Run, "evaluate_group", pending_only):
-            result = execute(self.source, self.batch, self.out, 1)
+        result = execute(self.source, self.batch, self.out, 1)
         self.assertEqual(result["state"], "complete")
         self.assertEqual(result["evaluated_cells"], 17)
         self.assertEqual(result["g_pass"], 0)

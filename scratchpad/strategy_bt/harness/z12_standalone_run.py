@@ -124,11 +124,11 @@ def check_existing(output, run, group):
         raise ValueError("checkpoint SHA-256 or receipt mismatch")
 
 
-def worker(output, runs, slot, slots, shards):
+def worker(input_dir, spec, output, slot, slots, deadline):
     try:
-        for run in runs:
-            for shard in range(slot, shards, slots):
-                for group in run.grid.groups_for(shard, shards):
+        for run in prepare(input_dir, spec, deadline):
+            for shard in range(slot, spec["shards"], slots):
+                for group in run.grid.groups_for(shard, spec["shards"]):
                     run.budget.check()
                     part, sidecar = part_paths(output, run, group)
                     if part.exists():
@@ -144,13 +144,13 @@ def worker(output, runs, slot, slots, shards):
         raise SystemExit(124) from None
 
 
-def parallel(output, runs, shards, workers, deadline):
+def parallel(input_dir, spec, output, runs, workers, deadline):
     children = []
-    slots = min(workers, shards, max(run.grid.groups for run in runs))
+    slots = min(workers, spec["shards"], max(run.grid.groups for run in runs))
     try:
         for slot in range(slots):
-            process = mp.get_context("fork").Process(
-                target=worker, args=(output, runs, slot, slots, shards))
+            process = mp.get_context("spawn").Process(
+                target=worker, args=(input_dir, spec, output, slot, slots, deadline))
             # Ensure a pending timer cannot interrupt between start and registration.
             mask = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGALRM})
             try:
@@ -224,10 +224,10 @@ def execute(input_dir, batch, output, workers):
         output.mkdir(parents=True, exist_ok=True)
         with data(output / ".z12.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return run_locked(output, spec, runs, workers, deadline, started)
+            return run_locked(input_dir, output, spec, runs, workers, deadline, started)
 
 
-def run_locked(output, spec, runs, workers, deadline, started):
+def run_locked(input_dir, output, spec, runs, workers, deadline, started):
     binding = data(output / "z12_binding.json")
     pin = encode(dict(
         spec={key: value for key, value in spec.items() if key not in ("deadline_seconds", "shards")},
@@ -239,13 +239,16 @@ def run_locked(output, spec, runs, workers, deadline, started):
         if (output / "manifest.json").exists() or any(output.glob("z8_*.parquet")):
             raise ValueError("existing results have no Z12 batch binding")
         atomic(binding, pin)
+    pending = False
     for run in runs:
         for group in range(run.grid.groups):
             check_existing(output, run, group)
+            pending |= not part_paths(output, run, group)[0].exists()
     ledger, records = admitted(runs)
     state = "complete"
     try:
-        parallel(output, runs, spec["shards"], workers, deadline)
+        if pending:
+            parallel(input_dir, spec, output, runs, workers, deadline)
         deadline.check()
     except BudgetStop:
         state = "deadline"
