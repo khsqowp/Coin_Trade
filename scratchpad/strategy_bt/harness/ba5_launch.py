@@ -33,6 +33,16 @@ CODE = tuple(BASE + name for name in (
         "plugins_us", "ba5_common", "ba5_authority", "ba5_cost", "ba5_evidence", "ba5_worker")),
     "harness/ba5_run_shards.sh", "harness/ba5_bootstrap.sh",
 ))
+Z8_CODE = tuple(BASE + "harness/" + name + ".py" for name in (
+    "FX3_checkpoint", "FX5_shards", "ba3_analysis", "ba3_engine", "ba3_run",
+    "ba5_collect", "ba5_launch", "ba5_teardown", "ba6_ingest", "ba6_surface",
+    "k1_kernel", "k1_view", "k2_atoms", "k2_common", "k2_compose", "k2_executor", "k2_indicators",
+    "k3_evaluate", "k3_exec", "k3_hash", "k3_pilot", "rm0_contract", "rm1_benchmark",
+    "rm1_regime", "rm1_rescore", "rm1b_nav", "rm1b_rescore", "rm3_registry", "rm4_position",
+    "s1_ablation", "s1_search", "y1_route", "y2_store", "y3_batch", "y3_bench", "z2_backfill_y3",
+    "z3_cli", "z3_route", "z8_transport", "z8_k3_worker", "z8_inputs", "z8_budget", "z8_collect_merge", "z8_promote",
+))
+
 PATTERNS = {
     "run_id": r"ba5-[a-z0-9-]{1,48}",
     "region": r"[a-z]{2}-[a-z]+-[0-9]", "account": r"[0-9]{12}",
@@ -62,14 +72,14 @@ def settings(spec):
     return limits(spec)
 
 
-def code_bundle():
+def code_bundle(extra=()):
     """Capture the exact requested source files, including untracked frozen dependencies."""
     from research_paths import require_within_repository
 
     snapshots = {}
     buffer = BytesIO()
     with tarfile.open(fileobj=buffer, mode="w") as archive:
-        for name in CODE:
+        for name in (*CODE, *extra):
             path = require_within_repository(REPO / name)
             if not path.is_file() or path.stat().st_size > 1024**2:
                 raise ValueError(f"invalid allowlisted source: {name}")
@@ -137,7 +147,7 @@ def _validate_execution_contract(config, limit):
                     raise ValueError("each crypto delisting must name Binance delisted provenance")
 
 
-def prepare(spec, source=None):
+def prepare(spec, source=None, *, z8=None):
     from ba1_batch import grid_size
     from ba1_panel import batch_identity
 
@@ -162,15 +172,28 @@ def prepare(spec, source=None):
         raise ValueError("set checkpoint_groups to 1..128 for interruption recovery")
     _validate_execution_contract(config, limit)
     cells = grid_size(config)
+    if z8 is not None and cells > 400:
+        raise ValueError("Z8 primary BA1 mapping grid exceeds 400 declared cells")
     if source is not None:
         verify_train_source(source, config)
     panel, metadata = panel_snapshot(config, require_all=True)
-    code, boot, sources = code_bundle()
+    extra = ()
+    z8_payloads = {}
+    if z8 is not None:
+        from z8_transport import capture_inputs, grids, promotion_configs
+        from z8_budget import RunBudget
+        list(grids(z8))
+        promotion_configs(config, z8, verify_panel=True, payloads=z8_payloads)
+        budget = RunBudget.from_plan(spec, time.time() + runtime - 1)
+        z8_payloads.update(capture_inputs(z8, budget))
+        extra = Z8_CODE
+    code, boot, sources = code_bundle(extra) if extra else code_bundle()
     batch = batch_identity(config)
     if any(digest((REPO / name).read_bytes()) != value for name, value in sources.items()):
         raise ValueError("code changed during plan creation")
     payloads = {"input/code.tar": code, "input/panel.parquet": panel,
                 "input/config.json": encode(config)}
+    payloads.update(z8_payloads)
     inputs = {key: dict(bytes=len(blob), sha256=digest(blob)) for key, blob in payloads.items()}
     inputs["input/panel.parquet"].update(metadata, destination=config["panel"]["path"])
     plan = dict(spec, schema="ba5/v1", scope_label=SCOPE, g_eligible=False, inputs=inputs,
@@ -178,6 +201,12 @@ def prepare(spec, source=None):
                 planned_cells=cells, cells_counted_in_denominator=0,
                 input_bytes=sum(len(blob) for blob in payloads.values()),
                 batch=batch, sources=sources, cost_table=estimate(cells, spec["shards"]))
+    if z8 is not None:
+        plan["z8"] = z8
+        plan["planned_cells"] = sum(item["count"] for item in z8["grids"])
+        plan["stage_one_cells"] = plan["planned_cells"]
+        plan["stage_two_candidate_limit_per_market"] = z8["promotion"]["limit"]
+        plan.pop("cost_table")
     if source is not None:
         verify_train_source(source, config, metadata)
         plan["train_source"] = source
@@ -316,11 +345,21 @@ def supervise(ec2, store, plan, boot, deadline, known, *, token=None,
 
 def recover(ec2, store, plan, config, output, known=(), *, cleanup_deadline):
     terminate(ec2, plan["run_id"], known, cleanup_deadline=cleanup_deadline)
-    if json.loads(store.get("claim.json"))["plan_sha256"] != digest(encode(plan)):
+    claim = json.loads(store.get("claim.json"))
+    if claim["plan_sha256"] != digest(encode(plan)):
         raise ValueError("stored run claim differs from approved plan")
-    report = collect(store, config, output, plan["batch"], plan["shards"],
-                     source=plan["train_source"])
-    purge(store)
+    if "z8" in plan:
+        from ba5_collect import collect_z8
+        deadline = claim["deadline"]
+        report = collect_z8(store, config, output, plan, deadline, cleanup_until=cleanup_deadline)
+    else:
+        report = collect(store, config, output, plan["batch"], plan["shards"],
+                         source=plan["train_source"])
+    if "z8" in plan:
+        verified = {name for inventory in report["batches"].values() for name in inventory}
+        purge(store, z8_parts=verified | report["followup_parts"].keys(), z8_inputs=plan["inputs"])
+    else:
+        purge(store)
     return report
 
 
@@ -390,6 +429,7 @@ def build_parser():
     parser.add_argument("--plan-out")
     parser.add_argument("--cleanup", action="store_true")
     parser.add_argument("--recovery-plan", help="saved --plan-out receipt for cleanup without reading panel")
+    parser.add_argument("--z8-spec", help="plan-pinned Z8 grid and promotion declaration")
     return parser
 
 
@@ -425,7 +465,15 @@ def main(argv=None):
         if len(raw_source) > 1024**2:
             raise ValueError("TRAIN source inventory exceeds 1 MiB")
         source = json.loads(raw_source)
-    plan, config, payloads, boot = prepare(json.loads(data(args.spec).read_bytes()), source)
+    spec = json.loads(data(args.spec).read_bytes())
+    if args.z8_spec:
+        with data(args.z8_spec).open("rb") as handle:
+            raw_z8 = handle.read(1024**2 + 1)
+        if len(raw_z8) > 1024**2:
+            raise ValueError("Z8 declaration exceeds 1 MiB")
+        plan, config, payloads, boot = prepare(spec, source, z8=json.loads(raw_z8))
+    else:
+        plan, config, payloads, boot = prepare(spec, source)
     report = dict(plan=plan, plan_sha256=digest(encode(plan)),
                   mode="dry-run" if not args.execute else "execute")
     if args.plan_out:

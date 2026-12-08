@@ -118,15 +118,20 @@ def drop_orphans(ec2, run_id):
     return not volumes and not interfaces
 
 
-def purge(store):
+def purge(store, *, z8_parts=(), z8_inputs=()):
     # Caller retains a verified local copy before deleting checkpoints.
     # Keep the tiny immutable claim so a run ID cannot be replayed.
     run_id = validate_run_id(getattr(store, "run_id", store.prefix.removeprefix("ba5/").removesuffix("/")))
     if store.prefix != f"ba5/{run_id}/":
         raise ValueError("store prefix does not match validated run_id")
+    z8_keys = {"results/" + name for name in z8_parts
+               if re.fullmatch(r"z8_(?:coin|us)_(?:[0-9]{8}|followup_[0-9]{3})\.parquet", name)}
+    z8_keys.update(key for key in z8_inputs if re.fullmatch(
+        r"input/z8_(?:k3_(?:coin|us)\.parquet|secondary_(?:config\.json|panel\.parquet))", key))
     for key in list(store.keys()):
         if (key in {"input/code.tar", "input/config.json", "input/panel.parquet",
                     "input/job.json", "input/worker_approval.json", "results/done.json"}
+                or key in z8_keys
                 or key.startswith("results/") and PART.fullmatch(key.removeprefix("results/"))):
             store.client.delete_object(**store.args(key))
 

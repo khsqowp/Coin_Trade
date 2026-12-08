@@ -134,3 +134,10 @@ if __name__ == "__main__":
     with data(args.attestation).open("rb") as handle:
         token = json.loads(handle.read(1024**2))
     print(attest_ba6_manifest(args.output, token))
+
+
+def collect_z8(store, config, output, plan, deadline, *, cleanup_until, knowledge_root=None):
+    """Route Z8 recovery through the shared envelope and Parquet ledger."""
+    from z8_transport import collect
+    return collect(store, config, output, plan, deadline, cleanup_until=cleanup_until,
+                   knowledge_root=knowledge_root)

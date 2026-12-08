@@ -122,7 +122,14 @@ def main(argv):
         source = require_within_repository(repo_root() / name)
         if digest(source.read_bytes()) != sha:
             raise ValueError("AMI code differs from approved plan")
+    if "z8" in plan:
+        from z8_budget import RunBudget
+        RunBudget.from_plan(plan, deadline, cleanup_until=authority.claims["cleanup_until"]).check()
     config, config_path = install_inputs(store, plan, work)
+    if "z8" in plan:
+        from z8_transport import work as work_z8
+        return work_z8(store, config, data(work / "z8_checkpoints"), plan, deadline,
+                       cleanup_until=authority.claims["cleanup_until"])
     # BA1's chunk writer uses a fixed ba1_ output namespace inside this BA5 run.
     output = data(work / "ba1_checkpoints")
     output.mkdir(exist_ok=True)
