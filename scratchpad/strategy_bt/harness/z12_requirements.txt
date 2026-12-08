@@ -5,3 +5,7 @@ python-dateutil==2.9.0.post0
 scipy==1.18.1
 six==1.17.0
 tzdata==2026.6
+exchange_calendars==4.13.4
+korean_lunar_calendar==0.4.0
+pyluach==2.3.0
+toolz==1.2.0
