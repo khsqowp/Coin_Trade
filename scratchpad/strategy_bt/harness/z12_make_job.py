@@ -49,6 +49,8 @@ def archive(commit):
     local_frozen = str(FROZEN) not in tracked
     available = tracked | {str(FROZEN)}
     queue = [HARNESS / "z12_standalone_run.py", HARNESS / "z12_cloud_io.py"]
+    if str(HARNESS / "z15_checkpoint.py") in tracked:
+        queue.append(HARNESS / "z15_checkpoint.py")
     included = {str(HARNESS / "z12_requirements.txt")}
     while queue:
         path = queue.pop()
@@ -124,6 +126,17 @@ def make(source, output, run_id, spec, commit=None):
         files["code.tar"], code_paths = archive(commit)
         files["job.sh"] = git("show", f"{commit}:{HARNESS}/z12_job.sh")
         files["z12_cloud_io.py"] = git("show", f"{commit}:{HARNESS}/z12_cloud_io.py")
+    if any(grid.plan is not None for _, grid in plan):
+        if not commit or str(HARNESS / "z15_checkpoint.py") not in code_paths:
+            raise ValueError("r3 requires a committed checkpoint uploader")
+        template = git("show", f"{commit}:{HARNESS}/z12_userdata.sh.tpl").decode()
+        sums = "\n".join(f"{digest(files[name])}  {name}" for name in
+                         ("code.tar", "batch.json", *(snapshot_name(grid.market) for _, grid in plan)))
+        userdata = template.replace("@RUN@", run_id).replace("@SUMS@", sums).encode()
+        if len(userdata) > 16384:
+            raise ValueError("r3 user-data exceeds EC2 limit")
+        write(output / "userdata.sh", userdata)
+        results.extend(("progress.json", "boot.log"))
     output.mkdir(parents=True, exist_ok=True)
     for name, blob in files.items():
         write(output / name, blob)
@@ -134,6 +147,9 @@ def make(source, output, run_id, spec, commit=None):
                      job_env_key=f"{prefix}/input/job.env",
                      marker_key=f"{prefix}/results/status.json",
                      put={name: f"{prefix}/results/{name}" for name in results})
+    if any(grid.plan is not None for _, grid in plan):
+        inventory["userdata"] = dict(file=str(output / "userdata.sh"), sha256=digest(userdata),
+                                     bytes=len(userdata))
     write(output / "inventory.json", encode(inventory))
     return inventory
 

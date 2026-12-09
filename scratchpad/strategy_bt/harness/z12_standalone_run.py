@@ -55,7 +55,7 @@ def read(path, limit):
 def declaration(spec):
     if set(spec) != {"deadline_seconds", "shards", "grids"}:
         raise ValueError("invalid Z12 batch fields")
-    for key, cap in (("deadline_seconds", 7200), ("shards", 256)):
+    for key, cap in (("deadline_seconds", 30000), ("shards", 256)):
         if type(spec[key]) is not int or not 1 <= spec[key] <= cap:
             raise ValueError(f"invalid {key}")
     entries = spec["grids"]
@@ -63,7 +63,7 @@ def declaration(spec):
         raise ValueError("Z12 needs one or two grids")
     seen = set()
     for entry in entries:
-        if set(entry) != {"market", "count", "axes", "scenarios", "input_sha256", "input_bytes"}:
+        if set(entry) - {"expansion"} != {"market", "count", "axes", "scenarios", "input_sha256", "input_bytes"}:
             raise ValueError("invalid Z12 grid fields")
         market = entry["market"]
         if market not in ("coin", "us") or market in seen:
@@ -80,7 +80,7 @@ def declaration(spec):
             raise ValueError("malformed scenarios")
         seen.add(market)
         yield entry, Grid(market, entry["count"], axes=dict(Space.restore(entry["axes"]).axes),
-                          arms=scenarios)
+                          arms=scenarios, expansion=entry.get("expansion"))
 
 
 def snapshot_name(market):
@@ -104,11 +104,22 @@ def part_paths(output, run, group):
     return part, data(part.with_suffix(".receipt.json"))
 
 
-def receipt(run, group, blob, cpu, wall):
+def receipt(run, group, blob, cpu, wall, timing=None):
     rows = run.decode(blob, group)
+    details = {}
+    if timing is not None:
+        counts = {}
+        for row in rows:
+            kind = "expansion" if "combination" in json.loads(row["cell"]) else "precision"
+            counts[kind] = counts.get(kind, 0) + 1
+        if set(timing) != set(counts) or any(
+                stat["cells"] != counts[kind] or not math.isfinite(stat["cpu_seconds"])
+                or not 0 <= stat["cpu_seconds"] <= cpu for kind, stat in timing.items()):
+            raise ValueError("invalid r3 timing receipt")
+        details["timing"] = timing
     return dict(batch=run.batch, sha256=digest(blob), cells=len(rows), bytes=len(blob),
                 cpu_seconds=cpu, wall_seconds=wall, cell_ids=[row["cell_id"] for row in rows],
-                failed_ids=[row["cell_id"] for row in rows if row["status"] == "failed"])
+                failed_ids=[row["cell_id"] for row in rows if row["status"] == "failed"], **details)
 
 
 def check_existing(output, run, group):
@@ -120,7 +131,7 @@ def check_existing(output, run, group):
     if any(type(value) not in (int, float) or not math.isfinite(value) or value < 0
            for value in (cpu, wall)):
         raise ValueError("invalid checkpoint timing")
-    if saved != receipt(run, group, read(part, MAX_PART), cpu, wall):
+    if saved != receipt(run, group, read(part, MAX_PART), cpu, wall, saved.get("timing")):
         raise ValueError("checkpoint SHA-256 or receipt mismatch")
 
 
@@ -134,9 +145,10 @@ def worker(input_dir, spec, output, slot, slots, deadline):
                     if part.exists():
                         continue
                     cpu, wall = time.process_time(), time.monotonic()
-                    blob = run.evaluate_group(group)
+                    timing = {} if run.grid.plan else None
+                    blob = run.evaluate_group(group, timing)
                     result = receipt(run, group, blob, time.process_time() - cpu,
-                                     time.monotonic() - wall)
+                                     time.monotonic() - wall, timing)
                     atomic(sidecar, encode(result))
                     run.budget.check()
                     atomic(part, blob)  # The atomic rename commits the pair.
