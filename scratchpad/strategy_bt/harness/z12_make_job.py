@@ -126,6 +126,7 @@ def make(source, output, run_id, spec, commit=None):
         files["code.tar"], code_paths = archive(commit)
         files["job.sh"] = git("show", f"{commit}:{HARNESS}/z12_job.sh")
         files["z12_cloud_io.py"] = git("show", f"{commit}:{HARNESS}/z12_cloud_io.py")
+    userdata = None
     if any(grid.plan is not None for _, grid in plan):
         if not commit or str(HARNESS / "z15_checkpoint.py") not in code_paths:
             raise ValueError("r3 requires a committed checkpoint uploader")
@@ -135,9 +136,10 @@ def make(source, output, run_id, spec, commit=None):
         userdata = template.replace("@RUN@", run_id).replace("@SUMS@", sums).encode()
         if len(userdata) > 16384:
             raise ValueError("r3 user-data exceeds EC2 limit")
-        write(output / "userdata.sh", userdata)
         results.extend(("progress.json", "boot.log"))
     output.mkdir(parents=True, exist_ok=True)
+    if userdata is not None:
+        write(output / "userdata.sh", userdata)
     for name, blob in files.items():
         write(output / name, blob)
     inventory = dict(run_id=run_id, commit=commit, code_paths=code_paths,
@@ -147,7 +149,7 @@ def make(source, output, run_id, spec, commit=None):
                      job_env_key=f"{prefix}/input/job.env",
                      marker_key=f"{prefix}/results/status.json",
                      put={name: f"{prefix}/results/{name}" for name in results})
-    if any(grid.plan is not None for _, grid in plan):
+    if userdata is not None:
         inventory["userdata"] = dict(file=str(output / "userdata.sh"), sha256=digest(userdata),
                                      bytes=len(userdata))
     write(output / "inventory.json", encode(inventory))
