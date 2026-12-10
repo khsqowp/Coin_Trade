@@ -113,12 +113,16 @@ def parallel(input_dir, spec, output, runs, workers, deadline):
             child.join()
 
 
-def execute(input_dir, batch, output, workers):
+def execute(input_dir, batch, output, workers, deadline_seconds=None):
     started = time.monotonic()
     input_dir, batch, output = map(data, (input_dir, batch, output))
     spec_bytes = read(batch, 16 * 1024**2)
     spec = json.loads(spec_bytes)
     list(declaration(spec))
+    if deadline_seconds is not None:
+        if type(deadline_seconds) is not int or not 1 <= deadline_seconds <= spec["deadline_seconds"]:
+            raise ValueError("resume deadline must be within the declared budget")
+        spec["deadline_seconds"] = deadline_seconds
     if type(workers) is not int or not 1 <= workers <= 256:
         raise ValueError("invalid worker count")
     deadline = Deadline(spec["deadline_seconds"])
@@ -174,9 +178,10 @@ def main():
     parser.add_argument("batch", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--workers", type=int, default=len(os.sched_getaffinity(0)))
+    parser.add_argument("--deadline-seconds", type=int, help="shorten this attempt without changing the batch")
     args = parser.parse_args()
     try:
-        manifest = execute(args.input_dir, args.batch, args.output, args.workers)
+        manifest = execute(args.input_dir, args.batch, args.output, args.workers, args.deadline_seconds)
     except BudgetStop:
         return 124
     print(json.dumps({key: manifest[key] for key in
