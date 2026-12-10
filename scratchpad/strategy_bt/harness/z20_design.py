@@ -1,5 +1,6 @@
 """Freeze r6 candidates and audit every arm against historical TRAIN admissions."""
 
+import argparse
 from contextlib import closing
 from hashlib import file_digest
 from itertools import product
@@ -112,13 +113,33 @@ def consume(rows, ids, arms, stats, manifest, aliases):
     stats["aliases"] = sum(cid in aliases for cid in observed)
 
 
-def ledger_candidates(candidates, by_id, arms, run):
+def ledger_coordinate(row, grid_arms):
+    doc = json.loads(row["cell_json"] or "{}")
+    cell = doc.get("cell")
+    if not isinstance(cell, dict) or type(cell.get("threshold")) not in (int, float):
+        return None
+    if not any(name in cell for name in ("modules", "combination")):
+        return None
+    tick = cell["threshold"] * 80
+    if abs(tick - round(tick)) > 1e-9:
+        return None
+    saved = json.loads(row["scenario_json"] or "{}")
+    scenario = (cell.get("sample") or saved.get("sample") or "full",
+                cell.get("cost") or saved.get("cost") or 1,
+                cell.get("delay") or saved.get("delay") or 1)
+    if scenario in grid_arms:
+        return canonical(key(cell)), grid_arms.index(scenario)
+    return None
+
+
+def ledger_candidates(candidates, by_id, arms, grid_arms, legacy_only=False):
     store = ChunkStore()
     manifest = store._manifest()
     ids, legacy = set(), set()
-    grid_arms = run.grid.arms
     for entry in manifest["parts"]["cells"]:
         path = data(store.root / entry["file"])
+        if legacy_only and known_batch_part(path):
+            continue
         with path.open("rb") as stream:
             if file_digest(stream, "sha256").hexdigest() != entry["sha256"]:
                 raise ValueError("TrialLedger part hash mismatch")
@@ -126,25 +147,31 @@ def ledger_candidates(candidates, by_id, arms, run):
         if table.metadata.num_rows != entry["rows"]:
             raise ValueError("TrialLedger part length mismatch")
         for batch in table.iter_batches(batch_size=2048, use_threads=False, columns=[
-                "key", "v2", "market", "scope", "cell_json"]):
+                "key", "v2", "market", "scope", "cell_json", "scenario_json"]):
             for row in batch.to_pylist():
                 if row["key"] in by_id or row["v2"] in by_id:
                     ids.add(by_id.get(row["key"], by_id.get(row["v2"])))
                 if row["market"] != "coin" or row["scope"].startswith("z17:"):
                     continue
-                doc = json.loads(row["cell_json"] or "{}")
-                cell = doc.get("cell")
-                if not isinstance(cell, dict) or not {"threshold", "lookback"} <= cell.keys():
-                    continue
-                if not any(name in cell for name in ("modules", "combination")):
-                    continue
-                coordinate = canonical(key(cell))
-                scenario = tuple(cell.get(k) for k in ("sample", "cost", "delay"))
-                if coordinate in candidates and scenario in grid_arms:
-                    arm = grid_arms.index(scenario)
-                    legacy.add(coordinate)
-                    arms.add((coordinate, arm))
+                hit = ledger_coordinate(row, grid_arms)
+                if hit and hit[0] in candidates:
+                    legacy.add(hit[0])
+                    arms.add(hit)
     return ids, legacy, sum(p["rows"] for p in manifest["parts"]["cells"])
+
+
+def known_batch_part(path):
+    metadata = pq.ParquetFile(path).metadata
+    for index in range(metadata.num_columns):
+        if metadata.schema.column(index).name == "scope":
+            break
+    else:
+        return False
+    for group in range(metadata.num_row_groups):
+        stats = metadata.row_group(group).column(index).statistics
+        if not stats or not stats.has_min_max or not stats.min.startswith("z17:") or not stats.max.startswith("z17:"):
+            return False
+    return True
 
 
 def ranked(rows):
@@ -231,8 +258,42 @@ def audit_run(run, history_ids):
     return ids, points
 
 
+def reconcile_legacy(directory):
+    """Recheck legacy scenario encodings without recomputing the r6 identities."""
+    plan_path = directory / "z20_spec_r6.json"
+    raw = read(plan_path, 16 * 1024**2)
+    batch = json.loads(raw)
+    stats = json.loads(read(directory / "z20_design.json", 65536))
+    if digest(raw) != stats["sha256"]:
+        raise ValueError("r6 audited spec differs")
+    _, grid = next(declaration(batch))
+    points = [(n, tick, top, grid.plan.families[family]) for family, n, tick, top in grid.plan.points]
+    _, legacy, _ = ledger_candidates({canonical(p) for p in points}, {}, set(), grid.arms, legacy_only=True)
+    counts = {}
+    start = 0
+    for area in CAPS:
+        end = start + stats["per_area"][area] // 7
+        counts[area] = sum(canonical(p) not in legacy for p in points[start:end]) * 7
+        start = end
+    assert start == len(points)
+    kept = [p for p in points if canonical(p) not in legacy]
+    entry, = batch["grids"]
+    final = make_spec({"grids": [{k: v for k, v in entry.items() if k != "r6"}]}, kept)
+    stats.update(cells=len(kept)*7, settings=len(kept), per_area=counts,
+                 legacy_recheck_excluded=len(legacy)*7, sha256=digest(encode(final)),
+                 estimated_hours=len(kept)*7/63000)
+    atomic(plan_path, encode(final))
+    atomic(directory / "z20_design.json", encode(stats))
+    print(stats, flush=True)
+
+
 def main():
     directory = root()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--reconcile-legacy", action="store_true")
+    if parser.parse_args().reconcile_legacy:
+        reconcile_legacy(directory)
+        return
     parent = data(r5_root() / "job_r5")
     base = json.loads(read(parent / "batch.json", 16 * 1024**2))
     old, ids, historic_stats = historic(directory.parent)
@@ -246,7 +307,7 @@ def main():
     by_id, arms = audit_run(run, ids)
     print("candidate scenario ID coverage", len(arms), flush=True)
     candidates = {point for point, _ in arms}
-    exact, legacy, ledger_rows = ledger_candidates(candidates, by_id, old, run)
+    exact, legacy, ledger_rows = ledger_candidates(candidates, by_id, old, run.grid.arms)
     excluded = exact | legacy
     chosen = {area: [p for p in group if canonical(p) not in excluded] for area, group in chosen.items()}
     kept = [p for area in chosen.values() for p in area]
