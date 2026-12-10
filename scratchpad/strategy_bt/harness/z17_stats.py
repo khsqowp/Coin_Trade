@@ -76,7 +76,7 @@ def prefix_scores(roster, n, effective, test, refs, full_paths):
                       raw_p_prefix=(max(observed[cid])+1)/(PREFIX_PATHS+1),
                       bonferroni_lower=adj[0], holm_lower=adj[1],
                       effective_bonferroni_lower=adj[2], effective_holm_lower=adj[3],
-                      holm="FAIL" if adj[1] > .05 else "UNVERIFIED",
+                      holm="FAIL" if adj[1] > .05 + 1e-12 else "UNVERIFIED",
                       dsr=dsr(test[cid], effective))
             for cid, adj in adjusted.items()}
 

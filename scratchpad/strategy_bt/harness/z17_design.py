@@ -1,6 +1,7 @@
 """Rank TRAIN regions and exclude the entire declared r3/r4 coordinate sets."""
 import argparse
 from collections import Counter, defaultdict
+from functools import lru_cache
 from hashlib import sha256
 from itertools import product
 import json
@@ -72,15 +73,20 @@ def variants(combo, allowed):
             if (c := combo[:idx] + (value,) + combo[idx + 1:]) in allowed]
 
 
+@lru_cache(maxsize=6)
+def relative_offsets(radius, movable):
+    looks = range(-radius, radius + 1) if movable else (0,)
+    offsets = product(looks, range(-4 * radius, 4 * radius + 1), (-1, 0, 1))
+    return sorted(offsets, key=lambda p: (abs(p[0]) + abs(p[1])/4 + abs(p[2]), p))
+
+
 def neighborhood(row, radius, allowed, extend):
     look, threshold, top, combo = row["key"]
     combo = tuple(combo)
     tick = round(threshold * 80)
     center = look or (20 if combo and combo[0] == "k2_momentum" else 0)
-    looks = range(-radius, radius + 1) if center else (0,)
-    offsets = product(looks, range(-4 * radius, 4 * radius + 1), (-1, 0, 1))
     choices = [combo] + (variants(combo, allowed) if extend else [])
-    for dn, dt, dk in sorted(offsets, key=lambda p: (abs(p[0]) + abs(p[1])/4 + abs(p[2]), p)):
+    for dn, dt, dk in relative_offsets(radius, bool(center)):
         n, t, k = center + dn, tick + dt, top + dk
         if (n == 0 or 5 <= n <= 60) and -160 <= t <= 160 and 1 <= k <= 10:
             for variant in choices:
