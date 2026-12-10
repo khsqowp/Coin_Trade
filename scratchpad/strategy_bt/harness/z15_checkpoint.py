@@ -13,7 +13,7 @@ def stage(results, staging):
     if not binding.exists():
         return
     staging.mkdir(parents=True, exist_ok=True)
-    atomic(staging / binding.name, read(binding, 1024**2))
+    atomic(staging / binding.name, read(binding, 16 * 1024**2))
     completed = 0
     for part in sorted(results.glob("z8_*.parquet")):
         sidecar = part.with_suffix(".receipt.json")
