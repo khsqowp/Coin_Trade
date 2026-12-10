@@ -93,7 +93,10 @@ def market_points(rows, excluded, cap):
     ranked = sorted((r for r in rows if r["margins"][0] > 0), key=rank)
     eligible = {tuple(r["key"][3]) for r in rows if r["status"] != "PRUNED_NO_EDGE"}
     near = [r for r in ranked if rank(r)[0] < 2]
-    for seeds, radius, extend in ((near, 1, False), (near, 10, True), (ranked, 10, True)):
+    nearby_families = {tuple(r["key"][3]) for r in near}
+    nearby_families |= {v for combo in nearby_families for v in variants(combo, eligible)}
+    related = [r for r in ranked if tuple(r["key"][3]) in nearby_families]
+    for seeds, radius, extend in ((near, 1, False), (near, 10, True), (related, 15, False)):
         for row in seeds:
             for coord in neighborhood(row, radius, eligible, extend):
                 canon = economic(coord)
