@@ -34,6 +34,11 @@ def main():
             expected_sums[name] = record["sha256"]
         print(name, record["bytes"], record["sha256"])
     assert {name: sha for sha, name in (line.split() for line in sums)} == expected_sums
+    batch = json.loads(read(job / "batch.json", 1024**2))
+    checkpoint_binding = json.dumps({"spec": {"grids": batch["grids"]},
+                                     "batches": ["0" * 64 for _ in batch["grids"]]},
+                                    separators=(",", ":")).encode()
+    assert len(checkpoint_binding) <= 1024**2
     for token in ('shutdown -h +420', 'sleep 300', 'Z12_JOB_ROOT=$TRADING_DATA_DIR/z12/r5',
                   'B=s3://coin-sprint-302263081555-apne2/z12/r5', 'harness/z17_run.py',
                   'z15_checkpoint.py" "$Z12_JOB_ROOT/results" "$Z12_JOB_ROOT/upload"'):
@@ -43,7 +48,6 @@ def main():
         names = tar.getnames()
         for name in ("z17_run.py", "z17_worker.py", "z17_tree.py", "z17_plan.py", "z15_checkpoint.py"):
             assert str(HARNESS / name) in names
-    assert (job / "batch.json").stat().st_size < 512 * 1024
     print("userdata.sh", (job / "userdata.sh").stat().st_size, file_hash(job / "userdata.sh"))
     print("inventory.json", (job / "inventory.json").stat().st_size, file_hash(job / "inventory.json"))
 

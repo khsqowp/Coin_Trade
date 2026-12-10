@@ -190,10 +190,16 @@ def main():
     counts = validate(batch, old)
     atomic(data(root() / "z17_spec_r5.json"), encode(batch))
     atomic(data(root() / "z17_rankings.json"), encode(stats))
-    effective = sum(7 * rates.get(rate_name(market, p), RATES[rate_name(market, p)])
-                    / RATES[rate_name(market, p)] for market, points in chosen.items() for p in points)
-    summary = dict(cells=counts, duplicate_cells=0, lower_hours=effective / 81400,
-                   upper_hours=effective / 75000, batch_sha256=sha256(encode(batch)).hexdigest())
+    by_type = Counter()
+    for market, points in chosen.items():
+        for point in points:
+            by_type[rate_name(market, point)] += 7
+    effective = sum(count * rates.get(kind, RATES[kind]) / RATES[kind]
+                    for kind, count in by_type.items())
+    summary = dict(cells=counts, by_type=by_type, duplicate_cells=0,
+                   family_counts={m: len({p[3] for p in points}) for m, points in chosen.items()},
+                   lower_hours=effective / 81400, upper_hours=effective / 75000,
+                   batch_sha256=sha256(encode(batch)).hexdigest())
     atomic(data(root() / "z17_design.json"), encode(summary))
     print(summary, flush=True)
 
