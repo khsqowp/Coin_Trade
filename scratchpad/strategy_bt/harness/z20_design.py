@@ -88,7 +88,7 @@ def historic(cache):
         else:
             with closing(readonly(dbs[rid] / "staging.sqlite3")) as db:
                 rows = ((canonical(unpack_point(raw)), arm, cid) for raw, arm, cid in db.execute(
-                    "SELECT coord,arm,id FROM arms WHERE round=? AND market='coin'", (rid,)))
+                    "SELECT coord,arm,id FROM arms NOT INDEXED WHERE round=? AND market='coin'", (rid,)))
                 consume(rows, ids, arms, stats[rid], manifest, aliases)
     if not set(aliases) <= manifest_ids or not set(aliases.values()) <= manifest_ids:
         raise ValueError("Z19 alias IDs are absent from pinned manifests")
@@ -124,7 +124,7 @@ def ledger_candidates(candidates, by_id, arms, run):
         if table.metadata.num_rows != entry["rows"]:
             raise ValueError("TrialLedger part length mismatch")
         for batch in table.iter_batches(batch_size=2048, use_threads=False, columns=[
-                "key", "v2", "market", "scope", "cell_json", "data_hash"]):
+                "key", "v2", "market", "scope", "cell_json"]):
             for row in batch.to_pylist():
                 if row["key"] in by_id or row["v2"] in by_id:
                     ids.add(by_id.get(row["key"], by_id.get(row["v2"])))
@@ -182,7 +182,7 @@ def choose(seeds, old):
     selected = {}
     seen = {point for point, _ in old}
     for area, cap in CAPS.items():
-        dn, dt, dk = {"plateau": (4, 8, 1), "reserve": (8, 16, 2)}.get(area, (2, 3, 0))
+        dn, dt, dk = {"plateau": (4, 8, 1), "reserve": (8, 16, 2), "weight": (4, 10, 1)}.get(area, (2, 3, 0))
         offsets = sorted(product(range(-dn, dn+1), range(-dt, dt+1), range(-dk, dk+1)),
                          key=lambda p: (abs(p[0])*4 + abs(p[1]) + abs(p[2])*4, p))
         chosen = []
