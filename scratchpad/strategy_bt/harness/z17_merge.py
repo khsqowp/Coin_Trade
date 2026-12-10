@@ -4,6 +4,7 @@ from hashlib import file_digest
 from itertools import islice
 import json
 import os
+import resource
 
 import pyarrow.parquet as pq
 
@@ -190,12 +191,17 @@ def main():
                 items = (json.loads(blob) for blob, in
                          db.execute("SELECT payload FROM cells WHERE round=? ORDER BY id", (round_id,)))
             totals = Counter()
+            replay = Counter()
             for batch in chunks(items):
                 append(store, batch, totals)
+                append(store, batch, replay)
             groups[round_id] = totals
+            groups[round_id]["verified_replay"] = replay["replay_or_already_scored"]
+            if replay["new"] or replay["upgraded"]:
+                raise ValueError("merge replay attempted a write")
             print(round_id, totals, flush=True)
         result = ledger_snapshot(store, {"enriched_by": "z17_merge"})
-    atomic(data(root() / "z17_merge.json"), encode(dict(groups=groups, **result)))
+    atomic(data(root() / "z17_merge.json"), encode(dict(groups=groups, peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss, **result)))
     print(result, flush=True)
 
 

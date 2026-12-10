@@ -4,6 +4,7 @@ from functools import lru_cache
 import json
 from math import fsum, isclose, isfinite, log1p
 import os
+import resource
 from pathlib import Path
 import sqlite3
 
@@ -34,8 +35,26 @@ def source(round_id):
     if round_id == "r3":
         return cache / "z12_20261208/aws_r3/res", cache / "z15_20261208/job_r3"
     base = cache / "z16_20261209"
-    alternatives = tuple(map(data, (base / "aws_r4/res", cache / "z12_20261208/aws_r4/res")))
-    return next((p for p in alternatives if (p / "manifest.json").is_file()), alternatives[0]), base / "job_r4"
+    primary = base / "aws_r4/res"
+    z12 = cache / "z12_20261208"
+    candidates = (primary, z12 / "aws_r4/res", z12 / "aws_r4_full/res",
+                  z12 / "aws_r4_partial/res")
+    fallback = None
+    for candidate in candidates:
+        direct_parent = data(candidate.parent)
+        if candidate.is_symlink():
+            target = Path(os.path.normpath(direct_parent / candidate.readlink()))
+            try:
+                candidate = data(target)
+            except RuntimeError:
+                continue
+        if not data(candidate / "manifest.json").is_file():
+            continue
+        fallback = fallback or candidate
+        run_log = data(candidate / "run.log")
+        if run_log.is_file() and json.loads(read(run_log, 8192))["state"] == "complete":
+            return candidate, base / "job_r4"
+    return fallback or data(primary), base / "job_r4"
 
 
 def key(cell):
@@ -194,6 +213,7 @@ def main():
                     records = classify(db, round_id, market)
                     atomic(data(root() / f"{round_id}_{market}.json"), encode(records))
                     print(round_id, market, Counter(r["status"] for r in records), flush=True)
+        print("audit_peak_rss_kib", resource.getrusage(resource.RUSAGE_SELF).ru_maxrss, flush=True)
 
 
 if __name__ == "__main__":
