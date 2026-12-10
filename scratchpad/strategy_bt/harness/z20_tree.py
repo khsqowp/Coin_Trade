@@ -38,12 +38,12 @@ def tree_factory(market):
             if stop == "fixed":
                 exits["stop"] = node("k2_stop_fixed", {"pct": .06})
             elif stop == "atr" or axis == "atr":
-                exits["stop"] = atr_stop(value if axis == "atr" else 2.)
+                exits["stop"] = atr_stop(float(value) if axis == "atr" else 2.)
             if take:
                 exits["take_profit"] = node("k2_take_profit_fixed", {"pct": .12})
             if hold or axis == "hold":
                 exits["hold"] = node("k2_holding_period", {"max_bars": value if axis == "hold" else 10})
-            edges = {"exit": node("k2_exit_or", {}, **exits)}
+            edges = {"exit": node("k2_exit_or", {}, **exits)} if exits else {}
         else:
             score = node("k2_momentum", {"lookback": lookback, "sign": 1})
             if "funding" in modules:

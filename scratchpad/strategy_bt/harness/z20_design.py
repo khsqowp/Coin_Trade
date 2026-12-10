@@ -64,7 +64,8 @@ def historic(cache):
     aliases = json.loads(read(r5_results() / "z19_aliases.json", 16 * 1024**2))["mapping"]
     all_r2 = None
     for rid, pin in ROUND_SHA.items():
-        path = data(aws / f"aws_{rid}/res/manifest.json")
+        folder = "aws_r4_final" if rid == "r4" else f"aws_{rid}"
+        path = data(aws / folder / "res/manifest.json")
         raw = read(path, 256 * 1024**2)
         if digest(raw) != pin:
             raise ValueError(f"{rid} manifest hash changed")
@@ -92,6 +93,7 @@ def historic(cache):
                 consume(rows, ids, arms, stats[rid], manifest, aliases)
     if not set(aliases) <= manifest_ids or not set(aliases.values()) <= manifest_ids:
         raise ValueError("Z19 alias IDs are absent from pinned manifests")
+    print("historical scenario ID coverage", stats, flush=True)
     return arms, manifest_ids, stats
 
 
@@ -237,10 +239,12 @@ def main():
     with closing(readonly(r5_results() / "staging.sqlite3")) as db:
         seeds = ranked(classify_r5(db))
     chosen = choose(seeds, old)
+    print("allocated settings", {k: len(v) for k, v in chosen.items()}, flush=True)
     points = [p for area in chosen.values() for p in area]
     batch = make_spec(base, points)
     run, = prepare(parent, batch, Deadline(7200))
     by_id, arms = audit_run(run, ids)
+    print("candidate scenario ID coverage", len(arms), flush=True)
     candidates = {point for point, _ in arms}
     exact, legacy, ledger_rows = ledger_candidates(candidates, by_id, old, run)
     excluded = exact | legacy
