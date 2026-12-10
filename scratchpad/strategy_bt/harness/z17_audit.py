@@ -154,11 +154,13 @@ def stage(db, round_id):
         raise ValueError("batch binding mismatch")
     names = {r.part(g) for r in runs for g in range(r.grid.groups)}
     ids = manifest["declared_cell_ids"]
+    cpu = fsum(part["cpu_seconds"] for part in manifest["parts"].values())
     if (set(manifest["parts"]) != names or len(ids) != sum(r.grid.total for r in runs)
             or len(set(ids)) != len(ids) or manifest["failed_cells"] != 0
             or manifest["evaluated_cells"] != len(ids)
             or manifest["ledger"]["cells_counted_in_denominator"] != len(ids)
             or manifest["ledger"]["cost_micros"] != 0
+            or not isclose(cpu, manifest["ledger"]["cpu_seconds"], rel_tol=1e-12)
             or manifest["state"] != "complete"):
         raise ValueError("incomplete or inconsistent results")
     position = 0
