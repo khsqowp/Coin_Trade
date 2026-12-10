@@ -36,7 +36,7 @@ def main():
     path = data(root() / "z17_sample_batch.json")
     atomic(path, encode(sample))
     manifest = execute(source("r3")[1], path, root() / "sample", 2)
-        raise ValueError("r5 resume changed the verified sample")
+    if manifest["failed_cells"]:
         raise RuntimeError("r5 sample has failed cells")
     output = data(root() / "sample")
     upload = data(root() / "sample_upload")
