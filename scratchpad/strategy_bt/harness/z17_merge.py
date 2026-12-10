@@ -50,6 +50,9 @@ class ChunkStore(MergeStore):
 
 
 def projection(row, pin, sequence=0):
+    if not row["denominator"]:
+        return (pin, sequence, row["scope"], row["v2"], row["data_hash"], False,
+                TrialState.UNTESTED, row["market"], (), 0.0)
     status = row["status"]
     if status == "STALE":
         status = "FAILED" if row["failure_code"] else "SCREENED"

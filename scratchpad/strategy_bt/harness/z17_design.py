@@ -153,6 +153,8 @@ def calibrated_prefix(market, points, rates, budget):
 
 
 def main():
+    if len(list(data(root()).glob("r4_*.json"))) not in (0, 2):
+        raise ValueError("r4 market audit is incomplete")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--calibrated", action="store_true")
     args = parser.parse_args()
