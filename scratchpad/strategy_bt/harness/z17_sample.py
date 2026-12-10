@@ -3,6 +3,7 @@ from collections import defaultdict
 import json
 
 from ba5_common import atomic, data, encode
+from z15_checkpoint import stage
 from z17_audit import root, source
 from z17_design import RATES, make_spec
 from z17_run import declaration, execute
@@ -36,7 +37,25 @@ def main():
     atomic(path, encode(sample))
     manifest = execute(source("r3")[1], path, root() / "sample", 2)
     if manifest["failed_cells"]:
+    output = data(root() / "sample")
+    upload = data(root() / "sample_upload")
+    stage(output, upload)
+    for name in manifest["parts"]:
+        if not (upload / name).samefile(output / name):
+            raise ValueError("checkpoint did not stage the closed r5 part")
+    resumed = execute(source("r3")[1], path, output, 2)
+    if resumed["parts"] != manifest["parts"] or resumed["ledger"] != manifest["ledger"]:
+        raise ValueError("r5 resume changed the verified sample")
         raise RuntimeError("r5 sample has failed cells")
+    output = data(root() / "sample")
+    upload = data(root() / "sample_upload")
+    stage(output, upload)
+    for name in manifest["parts"]:
+        if not (upload / name).samefile(output / name):
+            raise ValueError("checkpoint did not stage the closed r5 part")
+    resumed = execute(source("r3")[1], path, output, 2)
+    if resumed["parts"] != manifest["parts"] or resumed["ledger"] != manifest["ledger"]:
+        raise ValueError("r5 resume changed the verified sample")
     measured = defaultdict(lambda: [0, 0.])
     for part, receipt in manifest["parts"].items():
         for kind, stats in receipt["timing"].items():
@@ -55,6 +74,7 @@ def main():
     effective = sum(count * rates[kind] / RATES[kind] for kind, count in counts.items())
     stats = dict(cells=dict(counts), sample_cells=manifest["evaluated_cells"],
                  failed_cells=manifest["failed_cells"], measured_cpu=measured,
+                 checkpoint_parts=len(manifest["parts"]), resumed_exact=True,
                  rates=rates, lower_hours=effective / 81400, upper_hours=effective / 75000,
                  weighted_cpu_seconds=sum(count * rates[kind] for kind, count in counts.items()))
     atomic(data(root() / "z17_sample.json"), encode(stats))
