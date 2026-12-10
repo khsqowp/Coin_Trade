@@ -1,5 +1,5 @@
 #!/bin/bash
-# Z12 IAM-role user-data v2. Render @RUN@ and @SUMS@ from the job inventory.
+# Z17 r5 IAM-role boot script.
 set -Eeuo pipefail
 shutdown -h +420
 repo=/home/noroot/CODE/Coin_Trade

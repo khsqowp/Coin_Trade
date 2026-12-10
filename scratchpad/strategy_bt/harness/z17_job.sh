@@ -16,7 +16,7 @@ run() {
         --requirement "$harness/z12_requirements.txt" || return $?
     "$repo/.venv/bin/python" -B -m pip check || return $?
     "$repo/.venv/bin/python" -B "$harness/z17_run.py" "$Z12_JOB_ROOT/inputs" "$Z12_JOB_ROOT/inputs/batch.json" "$Z12_JOB_ROOT/results" \
-        --workers "$(nproc)"
+        --workers "$(getconf _NPROCESSORS_ONLN)"
 }
 # Guard each setup stage because invoking a function in an OR list suppresses errexit.
 code=0
