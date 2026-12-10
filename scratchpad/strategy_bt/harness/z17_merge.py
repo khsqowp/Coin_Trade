@@ -192,7 +192,7 @@ def main():
                 items = sample_rows()
             else:
                 items = (json.loads(blob) for blob, in
-                         db.execute("SELECT payload FROM cells WHERE round=? ORDER BY id", (round_id,)))
+                         db.execute("SELECT payload FROM cells NOT INDEXED WHERE round=?", (round_id,)))
             totals = Counter()
             replay = Counter()
             for batch in chunks(items):

@@ -173,7 +173,7 @@ def stage(db, round_id):
 def classify(db, round_id, market):
     grouped = defaultdict(dict)
     for k, arm, cell_id, scores, years in db.execute(
-            "SELECT coord,arm,id,scores,years FROM arms WHERE round=? AND market=?",
+            "SELECT coord,arm,id,scores,years FROM arms NOT INDEXED WHERE round=? AND market=?",
             (round_id, market)):
         n, t, top, combo = json.loads(k)
         grouped[n, t, top, tuple(combo)][arm] = cell_id, json.loads(scores), json.loads(years)
