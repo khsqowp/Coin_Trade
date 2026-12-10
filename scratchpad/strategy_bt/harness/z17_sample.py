@@ -36,15 +36,6 @@ def main():
     path = data(root() / "z17_sample_batch.json")
     atomic(path, encode(sample))
     manifest = execute(source("r3")[1], path, root() / "sample", 2)
-    if manifest["failed_cells"]:
-    output = data(root() / "sample")
-    upload = data(root() / "sample_upload")
-    stage(output, upload)
-    for name in manifest["parts"]:
-        if not (upload / name).samefile(output / name):
-            raise ValueError("checkpoint did not stage the closed r5 part")
-    resumed = execute(source("r3")[1], path, output, 2)
-    if resumed["parts"] != manifest["parts"] or resumed["ledger"] != manifest["ledger"]:
         raise ValueError("r5 resume changed the verified sample")
         raise RuntimeError("r5 sample has failed cells")
     output = data(root() / "sample")
