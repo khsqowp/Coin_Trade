@@ -9,7 +9,7 @@ from pathlib import Path
 import signal
 import time
 
-from ba5_common import data, encode
+from ba5_common import atomic, data, encode
 
 from z8_budget import BudgetStop
 from z12_standalone_run import (Deadline, admitted, check_existing, part_paths,
