@@ -86,3 +86,11 @@ Definitions:
 - Report: harness/REPORT_Z76_20261215.md (path: scratchpad/strategy_bt/harness/). Top line is one line with the verdict label. Then DQ table, cell table with G1 to G9, mutant table, year concentration, turnover, traded-value capacity, skipped months, and the list of what cannot be tested without paid data (PIT constituents, market capitalization, investor flows, fundamentals, unlinked delistings).
 - Output JSON in trading_data (not in git): Z76_run_20261215.json and Z76_dq_20261215.json.
 - Run through /home/noroot/bin/safe_run --mem 3G with TRADING_DATA_DIR=/home/noroot/CODE/Coin_Trade/trading_data; peak memory under 3 GB; 1 to 2 workers.
+
+## 11. Pre-result clarification C1 (supersedes the 500-row threshold in section 2)
+Written after a descriptive calendar check (no strategy output) and before any Z76 strategy computation, and committed before the run.
+- The 500-row threshold that defines trading calendar C is replaced by: C = dates in 2014-06-01 to 2018-09-28 on which at least 300 rows exist across the two stock files.
+- Reason: the descriptive check found that every date in the window has 361 or more rows, so the 500-row threshold would drop about 60 real KRX trading days in June and July 2014 (stock coverage was ramping up). The KS11 dates in the window and the stock-file dates are identical (1,062 dates each), so C under the 300-row rule equals the KS11 calendar in the window.
+- Consequence: DQ1 is then a check that KS11 has every stock-file date. It passes by construction on the current data; this is stated, not a hidden pass.
+- The decision calendar is the stock-file date calendar (as in Z71), and month-end decisions use the last date in each month.
+- No other rule changes.
