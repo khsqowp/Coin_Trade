@@ -249,8 +249,9 @@ def main() -> None:
     dest.write_text(json.dumps(out, ensure_ascii=False, indent=1, default=float), encoding="utf-8")
     for vname in variants:
         for r in out["variants"][vname]:
-            print(vname, r["cell"], f"CAGR {r[cagr_net]:.4f} mkt {bench[market][cagr]:.4f}",
-                  f"p {r[p_one_sided]:.3f} holm {r[p_holm]:.3f}", r["verdict"])
+            cm = bench["market"]["cagr"]
+            print(vname, r["cell"], "CAGR %.4f mkt %.4f" % (r["cagr_net"], cm),
+                  "p %.3f holm %.3f" % (r["p_one_sided"], r["p_holm"]), r["verdict"])
     print("WROTE", dest, file=sys.stderr)
 
 
