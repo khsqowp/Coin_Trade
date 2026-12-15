@@ -94,6 +94,15 @@ class Z63Tests(unittest.TestCase):
         self.assertTrue(np.all(hold[hours != 0]))
         self.assertTrue(np.allclose(w[0], 0.2))
 
+    def test_gap_fill_and_hold_flags(self):
+        opens = np.full((12, 2), 100.)
+        closes = np.full((12, 2), 100.)
+        opens[5, 0] = np.nan
+        closes[8, 1] = np.nan
+        opens_f, closes_f, gap = m.fill_gaps(opens, closes)
+        self.assertEqual(opens_f[5, 0], 100.)
+        self.assertEqual(set(np.flatnonzero(gap)), {5, 9, 10})
+
     # mutation tests: each mutant must be caught by the matching assertion
     def test_mutation_cost_removed_is_detected(self):
         with self.assertRaises(AssertionError):

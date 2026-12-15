@@ -21,6 +21,19 @@ BENCHMARKS = ("btc", "btc_cash", "ew_daily")
 HOUR_MS = 3_600_000
 
 
+def fill_gaps(opens, closes):
+    """Amendment A1: carry listed symbols across missing hours; gap[i] holds the portfolio at bar i."""
+    listed = np.isfinite(opens).cumsum(axis=0) > 0
+    open_missing = listed & ~np.isfinite(opens)
+    close_missing = listed & ~np.isfinite(closes)
+    gap = np.zeros(opens.shape[0], dtype=bool)
+    gap[1:] = (open_missing[1:] | close_missing[:-1]).any(axis=1)
+    gap[2:] |= close_missing[:-2].any(axis=1)
+    opens_f = pd.DataFrame(opens).ffill().to_numpy()
+    closes_f = pd.DataFrame(closes).ffill().to_numpy()
+    return opens_f, closes_f, gap
+
+
 def known_returns(closes, shift=1):
     """Return of bar i-shift is known at the decision time i (open of bar i)."""
     bar = np.full_like(closes, np.nan)
@@ -128,6 +141,7 @@ def run(panel, name, group, cost_bp, delay, eval_from, kind="cell", shift=1, sig
     else:
         w, hold = benchmark_weights(panel, name)
     w, hold = shifted(w, hold, delay)
+    hold = hold | panel.get("gap", np.zeros(hold.shape, dtype=bool))
     early = panel["axis"] < eval_from
     w = w.copy()
     w[early] = 0

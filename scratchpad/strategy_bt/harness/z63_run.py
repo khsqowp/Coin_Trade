@@ -17,6 +17,7 @@ from z41_model import describe, excess_positive
 from z60_run import archive
 
 PIN = "c1199314e7ee067f58c48c407db04de3594d44c7918a50d3f84c84e3fa7d9c8a"
+AMEND_PIN = "1ddf0b194de9fb3d24313ccdea44d372642bf8825950828a96ff8322178cf927"
 TRAIN_VERDICT_SHA = "5c1f728648a153ea3cf3cfd74367b37617e168c76609711bf92939c22fe261c1"
 TRAIN_LEDGER_SHA = "c46914915965c2180cba2ac0bb2672fe687eba258a3153a9f68a13fa97a075b5"
 TRAIN_VERDICT = "cache/z41_20261214/train_verdict.json"
@@ -86,10 +87,12 @@ def build_panel(frames, start, end):
             audit[sym] = None
             continue
         first = present[0]
-        if not (np.isfinite(opens[first:, j]).all() and np.isfinite(closes[first:, j]).all()):
-            raise ValueError(f"missing hourly bars after listing: {sym}")
-        audit[sym] = dict(first_bar=str(axis[first]), bars=int(present.size))
-    panel = dict(axis=axis.asi8 // 1_000_000, opens=opens, closes=closes)
+        audit[sym] = dict(first_bar=str(axis[first]), bars=int(present.size),
+                          missing_open=int((~np.isfinite(opens[first:, j])).sum()),
+                          missing_close=int((~np.isfinite(closes[first:, j])).sum()))
+    opens_f, closes_f, gap = m.fill_gaps(opens, closes)
+    audit["gap_bars"] = int(gap.sum())
+    panel = dict(axis=axis.asi8 // 1_000_000, opens=opens_f, closes=closes_f, gap=gap)
     return panel, audit
 
 
@@ -155,6 +158,8 @@ def main():
     args = parser.parse_args()
     if digest(Path(__file__).with_name("z63_prereg.md").read_bytes()) != PIN:
         raise ValueError("preregistration changed")
+    if digest(Path(__file__).with_name("z63_prereg_amend1.md").read_bytes()) != AMEND_PIN:
+        raise ValueError("amendment changed")
     top, trace = select()
     print(f"Z63 preflight: pin ok, {len(top)} cells selected from Z41 TRAIN", flush=True)
     if args.preflight:
