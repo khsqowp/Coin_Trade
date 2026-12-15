@@ -92,7 +92,7 @@ def build_panel(frames, start, end):
                           missing_close=int((~np.isfinite(closes[first:, j])).sum()))
     opens_f, closes_f, gap = m.fill_gaps(opens, closes)
     audit["gap_bars"] = int(gap.sum())
-    panel = dict(axis=axis.asi8 // 1_000_000, opens=opens_f, closes=closes_f, gap=gap)
+    panel = dict(axis=axis.as_unit("ms").asi8, opens=opens_f, closes=closes_f, gap=gap)
     return panel, audit
 
 
@@ -171,6 +171,8 @@ def main():
         frames = load_frames(start, end, manifest)
         panel, audit = build_panel(frames, start, end)
         results = window_results(panel, ms(eval_from))
+        if not any(v["turnover"] > 0 for block in results.values() for v in block.values()):
+            raise ValueError("zero-activity run: check units and masks")
         atomic(root / f"{window}_results.json", encode(dict(window=window, audit=audit, results=results)))
         if window == "A":
             rows = verdict(results, trace)

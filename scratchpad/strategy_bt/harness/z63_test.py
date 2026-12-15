@@ -103,6 +103,15 @@ class Z63Tests(unittest.TestCase):
         self.assertEqual(opens_f[5, 0], 100.)
         self.assertEqual(set(np.flatnonzero(gap)), {5, 9, 10})
 
+    def test_panel_axis_is_milliseconds(self):
+        import pandas as pd
+        import z63_run
+        frame = pd.DataFrame({1: [100.], 4: [100.]}, index=pd.DatetimeIndex([pd.Timestamp("2020-01-01 01:00", tz="UTC")]))
+        frames = {sym: frame for sym in m.SYMBOLS}
+        panel, _ = z63_run.build_panel(frames, "2020-01-01 00:00", "2020-01-01 03:00")
+        self.assertEqual(int(panel["axis"][0]), z63_run.ms("2020-01-01 00:00"))
+        self.assertEqual(int(panel["axis"][1] - panel["axis"][0]), 3_600_000)
+
     # mutation tests: each mutant must be caught by the matching assertion
     def test_mutation_cost_removed_is_detected(self):
         with self.assertRaises(AssertionError):
