@@ -1,1 +1,235 @@
-{"start_kst":"2026-12-14T01:00","end_kst":"2026-12-17T01:00","rounds":[{"id":"R1","runs":["r11","r12"],"lanes":["Z24","Z25"],"status":"design"}],"shared_denominator":3860256,"g_pass":0}
+{
+    "start_kst": "2026-12-14T01:00",
+    "end_kst": "2026-12-17T01:00",
+    "rounds": [
+        {
+            "id": "R1",
+            "runs": {
+                "r11": {
+                    "lane": "Z24",
+                    "cells": 467495,
+                    "instance": "i-080a2609352d231fa",
+                    "launched_kst": "2026-12-14T01:26",
+                    "expected_h": 5.5,
+                    "status": "running"
+                },
+                "r12": {
+                    "lane": "Z25",
+                    "paths": 100893753344,
+                    "instance": "i-095db769078d2bc7e",
+                    "launched_kst": "2026-12-14T01:26",
+                    "expected_h": 5.5,
+                    "status": "running"
+                }
+            }
+        },
+        {
+            "id": "R2",
+            "runs": {
+                "r13": {
+                    "lane": "Z26",
+                    "cells": 145397,
+                    "instance": "i-059d9c543f08ff88a",
+                    "launched_kst": "2026-12-14T01:55",
+                    "expected_h": 5.5,
+                    "status": "running"
+                },
+                "r14": {
+                    "lane": "Z27",
+                    "cells": 431886,
+                    "instance": "i-0a69997a6482b61d9",
+                    "launched_kst": "2026-12-14T01:55",
+                    "expected_h": 5.5,
+                    "status": "running"
+                }
+            }
+        },
+        {
+            "id": "R3",
+            "runs": {
+                "r15": {
+                    "lane": "Z28",
+                    "cells": 467495,
+                    "instance": "i-04efb6de5a6e808c0",
+                    "launched_kst": "2026-12-14T02:50",
+                    "status": "running"
+                },
+                "r16": {
+                    "lane": "Z29",
+                    "cells": 456848,
+                    "instance": "i-0a6c419a51b0b92b5",
+                    "launched_kst": "2026-12-14T02:50",
+                    "status": "running"
+                }
+            }
+        },
+        {
+            "id": "R4",
+            "runs": {
+                "r17": {
+                    "lane": "Z30",
+                    "cells": 451745,
+                    "instance": "i-0c8c88641f60d8363",
+                    "launched_kst": "2026-12-14T04:55",
+                    "status": "running"
+                },
+                "r18": {
+                    "lane": "Z31",
+                    "cells": 429968,
+                    "instance": "i-059aa913cb368b1af",
+                    "launched_kst": "2026-12-14T04:55",
+                    "status": "running"
+                }
+            }
+        },
+        {
+            "id": "R10",
+            "lanes": [
+                "Z40",
+                "Z41",
+                "Z42",
+                "Z43",
+                "Z44",
+                "Z45"
+            ],
+            "runs": {
+                "local": {
+                    "lane": "Z40-Z45",
+                    "instance": "none (local server)"
+                }
+            },
+            "status": "done",
+            "result": "all REJECT; TRAIN and pre-sample 0 pass each; G 0"
+        },
+        {
+            "id": "R11",
+            "lanes": [
+                "Z46",
+                "Z47",
+                "Z48",
+                "Z49_absent",
+                "Z50"
+            ],
+            "runs": {
+                "r46": {
+                    "lane": "Z46",
+                    "instance": "i-0edd4daabea2e08a0",
+                    "type": "c6i.4xlarge",
+                    "launched_utc": "2026-12-15T02:01",
+                    "duration": "~1 min",
+                    "first_attempt": {
+                        "instance": "i-0e78952da06cb5fa7",
+                        "type": "c7i.4xlarge",
+                        "failure": "benchmark NAV<=0 bug (fixed 8010752)"
+                    },
+                    "status": "done",
+                    "result": "0/11520, G 0"
+                },
+                "local": {
+                    "lane": "Z47,Z48,Z50",
+                    "instance": "none (local server)"
+                }
+            },
+            "status": "done",
+            "result": "Z46 REJECT (0/11520); Z47 REJECT 0/18; Z48 meta NOT_EVALUABLE; Z50 data-only NOT_EVALUABLE; Z49 has no report or commit"
+        },
+        {
+            "id": "R12",
+            "lanes": [
+                "Z51",
+                "Z52",
+                "Z53",
+                "Z54"
+            ],
+            "runs": {
+                "local": {
+                    "lane": "Z51-Z54",
+                    "instance": "none (local server)"
+                }
+            },
+            "status": "done",
+            "result": "all REJECT (Z51 0/62, Z52 0/18, Z53 0/6, Z54 0/4); G 0"
+        },
+        {
+            "id": "R13",
+            "lanes": [
+                "Z55",
+                "Z56",
+                "Z57",
+                "Z58",
+                "Z59",
+                "Z60"
+            ],
+            "runs": {
+                "r55": {
+                    "lane": "Z55",
+                    "instance": "i-06c736d9196148edb",
+                    "type": "c7i.4xlarge on-demand",
+                    "launched_kst": "2026-12-15T18:09",
+                    "ended_kst": "2026-12-15T23:09",
+                    "spot_first_attempt": {
+                        "instance": "i-0b4a02d67c950af56",
+                        "reclaimed_kst": "2026-12-15T18:04",
+                        "lost_min": 71,
+                        "reason": "capacity shortage, no result"
+                    },
+                    "bootstrap_paths": 913280,
+                    "status": "done",
+                    "result": "0/26, G 0, holdout unopened"
+                },
+                "local": {
+                    "lane": "Z56-Z60",
+                    "instance": "none (local server)"
+                }
+            },
+            "status": "done",
+            "result": "Z55 REJECT 0/26; Z56 REJECT 0/7 Holm; Z57 REJECT 0/108; Z58 REJECT 0/25 new, 0/20 spot; Z59 REJECT 0/30; Z60 REJECT 0/40 (integrity caveat: prereg after Phase A results)"
+        },
+        {
+            "id": "R14",
+            "lanes": [
+                "Z61",
+                "Z62",
+                "Z63",
+                "Z64",
+                "Z65",
+                "Z66",
+                "Z67",
+                "Z68",
+                "Z69",
+                "Z70",
+                "Z71"
+            ],
+            "runs": {
+                "local": {
+                    "lane": "Z61-Z71",
+                    "instance": "none (local server)"
+                }
+            },
+            "status": "done",
+            "result": "Z61 audit agreed (not a strategy test); Z62 cannot distinguish from luck; Z63 REJECT 0/20; Z64 REJECT 0/16; Z65 REJECT 0/15; Z66 VALIDATION_REQUIRED 8/15 (screen only, 1927-1992); Z67 REJECT 0 confirmed (55 screen passes, FWER invalid); Z68 REJECT 0/144; Z69 VALIDATION_REQUIRED 11/13 (same data, not independent); Z70 REJECT CONTRADICTING 0/11; Z71 BLOCKED at DQ gates, 0/8 evaluated; G 0"
+        }
+    ],
+    "shared_denominator": 3860256,
+    "g_pass": 0,
+    "agent_note": "Codex usage limit until 05:47 KST; Z28/Z29 finished by AGY (Gemini, --dangerously-skip-permissions)",
+    "log": [
+        {
+            "t": "2026-12-14 13:15 KST",
+            "note": "r13 done+unpacked; r20 done (pre-sample 58 cands: 57 NO_EDGE, 1 SPLIT_FAIL, 0 pass); r15 resumed i-01671f5b4264a32ee, r19 resumed i-00b7869d07034a748 (both reclaimed once, ~3h idle gap); shared merges z29/z30 exit137, z31 thrash killed -> lane Z35 memory-compact merge; lanes Z36 (r21 large pre-sample confirmation), Z37 (low-turnover signals); Z33 done (39 IC-sig signals, 0 net-positive after 6bp)"
+        },
+        {
+            "t": "2026-12-15 KST (lane Z72)",
+            "note": "registry rows 325-355 logged for Z40-Z71 (Z49 absent; r46 folded into Z46, r55 into Z55); rounds R10-R14 appended; holdout never opened; G pass 0"
+        }
+    ],
+    "shared_merge": {
+        "status": "DONE 14:10 KST",
+        "cells": 7263586,
+        "r21_separate_ledger_cells": 140000,
+        "sha256_internal": "c7740fb156da3647fc4135b94244071d4349101edef1e61b4893f2af6577abde",
+        "source": "REPORT_Z56_20261215.md"
+    },
+    "shared_denominator_latest": 7263586,
+    "holdout": "never opened"
+}
