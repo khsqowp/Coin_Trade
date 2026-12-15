@@ -12,7 +12,7 @@ from ba5_common import atomic, data, digest, encode
 from rm0_contract import TrialLedger, TrialRecord, TrialState
 from z44_z46_worker import GRID, K, group, references
 
-PIN = "a4041df3abb6ee9d4b14a2bc7e1a42dd58548c7a696b56f7372ff85bec95b763"
+PIN = "efcfa16228400c0ff3d7711709b53ed5525a21acba897e1f1c3c9e214619b85e"
 JOB = "cache/z44_20261214/job_r46"
 DENOMS = (4327751, 5205418)
 

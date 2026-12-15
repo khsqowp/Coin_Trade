@@ -87,7 +87,7 @@ def seal(job, inputs):
             raise ValueError(name)
     if archive() != data(inputs/"code.tar").read_bytes():
         raise ValueError("archive changed")
-    atomic(job/"JOB_READY.txt", encode(dict(run="r46", k=K, smoke=manifest, ast=issues,
+    atomic(job/"JOB_READY.txt", encode(dict(ready=True, status="READY", run="r46", k=K, smoke=manifest, ast=issues,
            code_tar_sha256=inventory["input"]["code.tar"]["sha256"],
            inventory_sha256=digest(encode(inventory)), aws_called=False, g_pass=0))+b"\n")
 

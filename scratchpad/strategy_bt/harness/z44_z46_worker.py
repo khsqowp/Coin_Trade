@@ -97,6 +97,26 @@ def daily(r):
     return np.diff(np.r_[0., r.cumsum()[24::24], r.sum()])
 
 
+def equal_weight(price, rates, first):
+    """Daily UTC rebalance over listed symbols. Funding on current NAV, one-way COST on traded value."""
+    out = np.ones(len(price))
+    held = np.zeros(price.shape[1])
+    nav = 1.
+    for t in range(len(price)):
+        if t and held.any():
+            held = held*(price[t]/price[t-1])*(1-rates[t])
+            nav = held.sum()
+        listed = first <= t
+        if listed.any() and (t % 24 == 0 or (first == t).any()):
+            m = listed.sum()
+            traded = np.abs(np.where(listed, nav/m, 0.) - held).sum()
+            nav -= COST*traded
+            held = np.where(listed, nav/m, 0.)
+        out[t] = nav
+    out[-1] -= COST*out[-1]
+    return out
+
+
 def references(bars, spot):
     ratio = spot/spot[0]
     nav = np.vstack([ratio, (1+ratio)/2])
@@ -105,14 +125,8 @@ def references(bars, spot):
     if not bars[-1, :, 8].all():
         raise ValueError("benchmark boundary")
     first = bars[:, :, 8].argmax(axis=0)
-    active = np.arange(len(bars))[:, None] >= first
     price, rates = marks(bars)
-    q = np.where(active, price/price[first, np.arange(4)], 1.)
-    f = q*rates
-    f[np.arange(len(bars))[:, None] <= first] = 0.
-    ew = (q-f.cumsum(axis=0)-COST*active).mean(axis=1)
-    ew[-1] -= COST*q[-1].mean()
-    all_nav = np.vstack([nav, ew])
+    all_nav = np.vstack([nav, equal_weight(price, rates, first)])
     if not np.isfinite(all_nav).all():
         raise ArithmeticError("nonfinite benchmark NAV")
     if (all_nav <= 0).any():

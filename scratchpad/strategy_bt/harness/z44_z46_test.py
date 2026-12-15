@@ -92,6 +92,42 @@ class Tests(unittest.TestCase):
         with self.assertRaisesRegex(ArithmeticError, "nonpositive benchmark NAV"):
             w.references(a, spot)
 
+    def flat(self, n=48):
+        a = np.ones((n, 4, 9))
+        a[:, :, 6] = 0.
+        return a
+
+    def test_ew_nav_positive_under_trend_and_funding(self):
+        n = 24*365*3
+        a = self.flat(n)
+        a[:, :, 0] = a[:, :, 1] = a[:, :, 2] = a[:, :, 3] = np.exp(np.linspace(0, 2.5, n))[:, None]
+        a[::8, :, 6] = .0001
+        refs = w.references(a, np.ones(n))
+        self.assertTrue(np.isfinite(refs).all())
+        self.assertTrue(np.isfinite(refs[2].sum()))
+
+    def test_ew_entry_exit_cost_only(self):
+        refs = w.references(self.flat(), np.ones(48))
+        self.assertAlmostEqual(refs[2].sum(), 2*np.log(1-w.COST))
+
+    def test_ew_rebalance_cost(self):
+        a = self.flat()
+        a[12:, 0, 0] = a[12:, 0, 1] = a[12:, 0, 2] = a[12:, 0, 3] = 2.
+        C = w.COST
+        nav = (1-C)*1.25 - C*(1-C)*6/16
+        refs = w.references(a, np.ones(48))
+        self.assertAlmostEqual(refs[2].sum(), np.log(nav*(1-C)))
+
+    def test_ew_missing_symbol_excluded(self):
+        a = self.flat()
+        a[:24, 3, 0] = a[:24, 3, 1] = a[:24, 3, 2] = a[:24, 3, 3] = 1e6
+        a[:24, 3, 7:] = 0.
+        a[:24, 3, 8] = 0.
+        C = w.COST
+        expected = (1-C)**2*(1-C/2)
+        refs = w.references(a, np.ones(48))
+        self.assertAlmostEqual(refs[2].sum(), np.log(expected))
+
     def test_mutants(self):
         src = Path(w.__file__).read_text()
         for before, after, test in [
