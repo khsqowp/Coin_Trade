@@ -12,7 +12,7 @@ from ba5_common import atomic, data, digest, encode
 from rm0_contract import TrialLedger, TrialRecord, TrialState
 from z44_z46_worker import GRID, K, group, references
 
-PIN = "21027d28bab7ee9ba952e0ff5ab681769024feaf36073da41f6e529c25f2c966"
+PIN = "a4041df3abb6ee9d4b14a2bc7e1a42dd58548c7a696b56f7372ff85bec95b763"
 JOB = "cache/z44_20261214/job_r46"
 DENOMS = (4327751, 5205418)
 
@@ -89,10 +89,15 @@ def main():
         parser.add_argument(arg, type=Path)
     parser.add_argument("--workers", type=int, required=True)
     parser.add_argument("--smoke", action="store_true")
+    parser.add_argument("--snapshot-smoke", action="store_true")
     a = parser.parse_args()
+    if a.snapshot_smoke and not a.smoke:
+        parser.error("--snapshot-smoke requires --smoke")
     root = data(JOB if a.smoke else "z12/r46")
     inputs = data(root/"inputs")
     output = data(root/("smoke" if a.smoke else "results"))
+    if a.snapshot_smoke:
+        output = data(root/"snapshot_smoke")
     if (a.inputs, a.batch, a.output) != (inputs, inputs/"batch.json", output):
         raise ValueError("unbound paths")
     if not a.smoke and (os.getenv("Z46_CLOUD_RUNTIME") != "1" or
@@ -111,15 +116,19 @@ def main():
     cells = [c for c in GRID if c[3:] == (6, 24, 0., 4)] if a.smoke else GRID
     results, hashes = {}, {}
     for i, phase in enumerate(("train", "early")):
-        arrays = fixture(i) if a.smoke else snapshot(inputs, phase, spec)
+        arrays = fixture(i) if a.smoke and not a.snapshot_smoke else snapshot(inputs, phase, spec)
+        # Fail fast: a failed TRAIN phase must not go on to score the later sample.
         results[phase], hashes[phase] = evaluate(arrays, phase, cells, a.workers, ledger, output)
+        if a.snapshot_smoke:
+            print(phase, len(arrays[0]), len(cells), "OK")
     both = [dict(cell=c, train=results["train"][c]["pass"], early=results["early"][c]["pass"],
                  joint=all(results[p][c]["pass"] for p in results)) for c in cells]
-    manifest = dict(k=len(cells), hashes=hashes, g_pass=0, smoke=a.smoke, denominators=DENOMS,
+    manifest = dict(snapshot_smoke=a.snapshot_smoke, pin=PIN, k=len(cells), hashes=hashes, g_pass=0, smoke=a.smoke, denominators=DENOMS,
                     ledger=ledger.summary(), joint=sum(r["joint"] for r in both))
     atomic(output/"decisions.json", encode(both))
     atomic(output/"manifest.json", encode(manifest))
-    print(manifest)
+    if not a.snapshot_smoke:
+        print(manifest)
 
 
 if __name__ == "__main__":

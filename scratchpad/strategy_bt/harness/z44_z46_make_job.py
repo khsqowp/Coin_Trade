@@ -77,8 +77,9 @@ def seal(job, inputs):
     issues = [x for f in HERE.glob("z44_z46_*.py") for x in undefined_names(f)]
     if issues:
         raise ValueError(issues)
-    manifest = json.loads(data(job/"smoke/manifest.json").read_bytes())
-    if not manifest["smoke"] or manifest["ledger"]["cells_counted_in_denominator"] != 106:
+    manifest = json.loads(data(job/"snapshot_smoke/manifest.json").read_bytes())
+    if (not manifest["smoke"] or not manifest["snapshot_smoke"] or manifest["pin"] != PIN
+            or manifest["ledger"]["cells_counted_in_denominator"] != 106):
         raise ValueError("smoke")
     inventory = json.loads(data(job/"inventory.json").read_bytes())
     for name, item in inventory["input"].items():
@@ -87,9 +88,24 @@ def seal(job, inputs):
     if archive() != data(inputs/"code.tar").read_bytes():
         raise ValueError("archive changed")
     atomic(job/"JOB_READY.txt", encode(dict(run="r46", k=K, smoke=manifest, ast=issues,
+           code_tar_sha256=inventory["input"]["code.tar"]["sha256"],
            inventory_sha256=digest(encode(inventory)), aws_called=False, g_pass=0))+b"\n")
+
+
+def block(job, inputs, reason):
+    """Mark the rebuilt package as not runnable. Never claims readiness."""
+    inventory = json.loads(data(job/"inventory.json").read_bytes())
+    code = inventory["input"]["code.tar"]["sha256"]
+    if archive() != data(inputs/"code.tar").read_bytes() or digest(archive()) != code:
+        raise ValueError("archive changed")
+    atomic(job/"JOB_READY.txt", encode(dict(ready=False, run="r46", status="BLOCKED", reason=reason,
+           code_tar_sha256=code, inventory_sha256=digest(encode(inventory)), pin=PIN,
+           aws_called=False, g_pass=0))+b"\n")
 
 
 if __name__ == "__main__":
     root = data(JOB)
-    {"build": build, "seal": seal}[sys.argv[1]](root, data(root/"inputs"))
+    if sys.argv[1] == "block":
+        block(root, data(root/"inputs"), sys.argv[2])
+    else:
+        {"build": build, "seal": seal}[sys.argv[1]](root, data(root/"inputs"))

@@ -50,7 +50,22 @@ def orders(score, cell, subset, size):
             yield t[i], ready, ids[leaders[i]]
 
 
-def path(bars, trades):
+def marks(bars):
+    """Keep execution flags and signal inputs intact. Never backfill a listing."""
+    valid = bars[:, :, 8] == 1
+    last = np.maximum.accumulate(np.where(valid, np.arange(len(bars))[:, None], -1), axis=0)
+    price = bars[:, :, 0].copy()
+    i, j = np.where(~valid & (last >= 0))
+    price[i, j] = bars[last[i, j], j, 3]
+    price[last < 0] = 1.
+    rates = np.where(valid, bars[:, :, 6], 0.)
+    if not (np.isfinite(price).all() and (price > 0).all() and np.isfinite(rates).all()):
+        raise ValueError("invalid valuation input")
+    return price, rates
+
+
+def path(bars, trades, valuation=None):
+    price, rates = marks(bars) if valuation is None else valuation
     # Each interval has fixed units. Funding at the exit belongs to the old book.
     returns = np.zeros(len(bars))
     funding = 0.
@@ -64,9 +79,9 @@ def path(bars, trades):
         available = end
         if end == len(bars):
             raise ValueError("missing executable open")
-        p = bars[start:end+1, j, 0]
+        p = price[start:end+1, j]
         ratio = p[1:]/p[0]
-        paid = ratio*bars[start+1:end+1, j, 6]
+        paid = ratio*rates[start+1:end+1, j]
         nav = ratio-COST-paid.cumsum()
         nav[-1] -= COST*ratio[-1]
         if not np.all(nav > 0):
@@ -91,14 +106,19 @@ def references(bars, spot):
         raise ValueError("benchmark boundary")
     first = bars[:, :, 8].argmax(axis=0)
     active = np.arange(len(bars))[:, None] >= first
-    q = np.where(active, bars[:, :, 0]/bars[first, np.arange(4), 0], 1.)
-    f = q*bars[:, :, 6]
+    price, rates = marks(bars)
+    q = np.where(active, price/price[first, np.arange(4)], 1.)
+    f = q*rates
     f[np.arange(len(bars))[:, None] <= first] = 0.
     ew = (q-f.cumsum(axis=0)-COST*active).mean(axis=1)
     ew[-1] -= COST*q[-1].mean()
     all_nav = np.vstack([nav, ew])
-    if not (all_nav > 0).all():
-        raise ArithmeticError("benchmark NAV")
+    if not np.isfinite(all_nav).all():
+        raise ArithmeticError("nonfinite benchmark NAV")
+    if (all_nav <= 0).any():
+        row, hour = np.argwhere(all_nav <= 0)[0]
+        raise ArithmeticError(f"nonpositive benchmark NAV: row={row}, hour={hour}, "
+                              f"count={(all_nav[row] <= 0).sum()}")
     return np.array([daily(np.diff(np.log(v), prepend=0.)) for v in all_nav])
 
 
@@ -125,11 +145,12 @@ def group(args):
     bars, refs, years, cells = args
     width, _, mode, n = cells[0][:4]
     score = scores(bars, width, mode, n)
+    valuation = marks(bars)
     rows = []
     for cell in cells:
         subsets = [range(4)] if cell[1] < 2 else [range(4), (0, 2), (1, 3)]
         for part, subset in enumerate(subsets):
-            r, count, funding = path(bars, orders(score, cell, subset, len(bars)))
+            r, count, funding = path(bars, orders(score, cell, subset, len(bars)), valuation)
             rows.append(dict(cell=cell, part=part, trades=count, funding=funding,
                              **metrics(r, refs, years)))
     return rows

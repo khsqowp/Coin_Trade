@@ -52,11 +52,51 @@ class Tests(unittest.TestCase):
         a[:48, 2, 0] *= 50
         np.testing.assert_equal(refs, w.references(a, a[:, 0, 0]))
 
+    def test_nan_gap(self):
+        a, spot, _ = fixture(2)
+        a[22, 2, 3] = 1.25
+        a[23:26, 2, :7] = np.nan
+        a[23:26, 2, 7:] = 0
+        expected = a.copy()
+        expected[23:26, 2, 0] = 1.25
+        expected[23:26, 2, 6] = 0.
+        expected[23:26, 2, 8] = 1
+        np.testing.assert_equal(w.references(a, spot), w.references(expected, spot))
+        actual = w.path(a, [(0, 24, 2), (24, 48, 2)])
+        target = w.path(expected, [(0, 26, 2)])
+        np.testing.assert_equal(actual[0], target[0])
+        self.assertEqual(actual[1:], target[1:])
+        self.assertTrue(np.isnan(a[23, 2, 0]))
+
+    def test_snapshot_gap_layout(self):
+        # Server layout: open carried, high/low/close NaN, settlement still listed.
+        a, spot, _ = fixture(4)
+        a[100:103, 3, 0] = a[99, 3, 3]
+        a[100:103, 3, 1:4] = np.nan
+        a[100:103, 3, 7:] = 0
+        a[100:103, 3, 6] = .002
+        quiet = a.copy()
+        quiet[100:103, 3, 6] = 0.
+        np.testing.assert_equal(w.references(a, spot), w.references(quiet, spot))
+        actual, target = w.path(a, [(96, 120, 3)]), w.path(quiet, [(96, 120, 3)])
+        np.testing.assert_equal(actual[0], target[0])
+        self.assertEqual(actual[1:], target[1:])
+        for width in (1, 4):
+            for mode in range(5):
+                s = w.scores(a, width, mode, 6)
+                self.assertFalse(np.isinf(s).any())
+
+    def test_insolvent_benchmark(self):
+        a, spot, _ = fixture(3)
+        a[12, :, 6] = 2.
+        with self.assertRaisesRegex(ArithmeticError, "nonpositive benchmark NAV"):
+            w.references(a, spot)
+
     def test_mutants(self):
         src = Path(w.__file__).read_text()
         for before, after, test in [
             ("COST = .0006", "COST = 0", self.test_cost),
-            ("ratio*bars", "0*ratio*bars", self.test_cost),
+            ("ratio*rates", "0*ratio*rates", self.test_cost),
             ("ready = t[i]+hold", "ready = t[i]", self.test_hold),
             ("s.shift().replace", "s.replace", self.test_causal),
         ]:
