@@ -11,7 +11,8 @@
                     "instance": "i-080a2609352d231fa",
                     "launched_kst": "2026-12-14T01:26",
                     "expected_h": 5.5,
-                    "status": "running"
+                    "status": "unknown-verify",
+                    "evidence": "REPORT_Z24_20261214.md is JOB_READY only. Cell evaluation result not confirmed by any report"
                 },
                 "r12": {
                     "lane": "Z25",
@@ -19,7 +20,8 @@
                     "instance": "i-095db769078d2bc7e",
                     "launched_kst": "2026-12-14T01:26",
                     "expected_h": 5.5,
-                    "status": "running"
+                    "status": "unknown-verify",
+                    "evidence": "REPORT_Z25_20261214.md is JOB_READY. Batch statistical pass count stated as not confirmed"
                 }
             }
         },
@@ -32,7 +34,8 @@
                     "instance": "i-059d9c543f08ff88a",
                     "launched_kst": "2026-12-14T01:55",
                     "expected_h": 5.5,
-                    "status": "running"
+                    "status": "partial",
+                    "evidence": "REPORT_Z56_20261215.md: Z26 56 of 145,397 cells"
                 },
                 "r14": {
                     "lane": "Z27",
@@ -40,7 +43,8 @@
                     "instance": "i-0a69997a6482b61d9",
                     "launched_kst": "2026-12-14T01:55",
                     "expected_h": 5.5,
-                    "status": "running"
+                    "status": "partial",
+                    "evidence": "REPORT_Z56_20261215.md: Z27 14 settings only; Z35 snapshot denominator 4,759,637 not used"
                 }
             }
         },
@@ -52,14 +56,16 @@
                     "cells": 467495,
                     "instance": "i-04efb6de5a6e808c0",
                     "launched_kst": "2026-12-14T02:50",
-                    "status": "running"
+                    "status": "partial",
+                    "evidence": "REPORT_Z56_20261215.md: Z28 14 complete settings only"
                 },
                 "r16": {
                     "lane": "Z29",
                     "cells": 456848,
                     "instance": "i-0a6c419a51b0b92b5",
                     "launched_kst": "2026-12-14T02:50",
-                    "status": "running"
+                    "status": "partial",
+                    "evidence": "REPORT_Z56_20261215.md: Z29 14 settings only"
                 }
             }
         },
@@ -71,14 +77,16 @@
                     "cells": 451745,
                     "instance": "i-0c8c88641f60d8363",
                     "launched_kst": "2026-12-14T04:55",
-                    "status": "running"
+                    "status": "partial",
+                    "evidence": "REPORT_Z56_20261215.md: Z30 14 complete settings only"
                 },
                 "r18": {
                     "lane": "Z31",
                     "cells": 429968,
                     "instance": "i-059aa913cb368b1af",
                     "launched_kst": "2026-12-14T04:55",
-                    "status": "running"
+                    "status": "partial",
+                    "evidence": "REPORT_Z56_20261215.md: Z31 5 of 15,356 settings"
                 }
             }
         },
@@ -208,9 +216,39 @@
             },
             "status": "done",
             "result": "Z61 audit agreed (not a strategy test); Z62 cannot distinguish from luck; Z63 REJECT 0/20; Z64 REJECT 0/16; Z65 REJECT 0/15; Z66 VALIDATION_REQUIRED 8/15 (screen only, 1927-1992); Z67 REJECT 0 confirmed (55 screen passes, FWER invalid); Z68 REJECT 0/144; Z69 VALIDATION_REQUIRED 11/13 (same data, not independent); Z70 REJECT CONTRADICTING 0/11; Z71 BLOCKED at DQ gates, 0/8 evaluated; G 0"
+        },
+        {
+            "id": "R15",
+            "lanes": [
+                "Z74"
+            ],
+            "runs": {
+                "local": {
+                    "lane": "Z74",
+                    "instance": "none (local server)"
+                }
+            },
+            "status": "done",
+            "result": "CONTRADICTED. S1 0/44, S3 Holm 0, family p 0.186. G 0. No registry row yet",
+            "report": "scratchpad/strategy_bt/harness/REPORT_Z74_20261215.md"
+        },
+        {
+            "id": "R16",
+            "lanes": [
+                "Z76"
+            ],
+            "runs": {
+                "local": {
+                    "lane": "Z76",
+                    "instance": "none (local server)"
+                }
+            },
+            "status": "done",
+            "result": "NO RESULT. Mutation check failed (M2 4/8, M3 2/8, M4 2/8; 6/8 required). Survivorship coverage 38.8%, verdict capped at INCONCLUSIVE. No registry row yet",
+            "report": "scratchpad/strategy_bt/harness/REPORT_Z76_20261215.md"
         }
     ],
-    "shared_denominator": 3860256,
+    "shared_denominator": 7263586,
     "g_pass": 0,
     "agent_note": "Codex usage limit until 05:47 KST; Z28/Z29 finished by AGY (Gemini, --dangerously-skip-permissions)",
     "log": [
@@ -221,6 +259,14 @@
         {
             "t": "2026-12-15 KST (lane Z72)",
             "note": "registry rows 325-355 logged for Z40-Z71 (Z49 absent; r46 folded into Z46, r55 into Z55); rounds R10-R14 appended; holdout never opened; G pass 0"
+        },
+        {
+            "t": "2026-12-16 KST (lane T3, docs)",
+            "note": "Added docs/research/DENOMINATORS.md. Updated CLOSED_DIRECTIONS (Z72, Z74, Z75, Z76, Z69 correction, status date). Appended registry annotation rows 357 (row 65) and 358 (row 66) via log_experiment; INDEX.md regenerated by the generator. Round statuses r11-r18 corrected from stale running to unknown-verify or partial. No experiments run; holdout not opened"
+        },
+        {
+            "t": "2026-12-16 KST (lane Z75)",
+            "note": "Z75: no prereg, report or registry row found on the server. Result unknown-verify"
         }
     ],
     "shared_merge": {
@@ -231,5 +277,33 @@
         "source": "REPORT_Z56_20261215.md"
     },
     "shared_denominator_latest": 7263586,
-    "holdout": "never opened"
+    "holdout": "never opened",
+    "shared_denominator_note": "2026-12-14 value was 3860256 (stale). Updated 2026-12-16 by lane T3 to the shared merge value 7263586 (REPORT_Z56_20261215.md)",
+    "debate_summary_20261216": [
+        "3-party debate: ledger consistency issues confirmed",
+        "Denominators mixed: 7263586 shared, 140000 separate R21 ledger, 4327751 and 5205418 user cumulative sensitivity, 3860256 past shared",
+        "Reports add their own cells to cumulative denominators in different ways (Z51 +62, Z57 +108, Z37 +600, Z39 +298)",
+        "LOOP_STATE shared_denominator was stale (3860256); fixed to 7263586",
+        "Registry row 65 bar differs from G; annotated as VALIDATION_REQUIRED (row 357). Row 66 TRX annotated as discontinued (row 358)",
+        "Z69 header says CONFIRMED but status is VALIDATION_REQUIRED (same stock data)",
+        "Z74 and Z76 have no registry rows; Z75 has no artifacts on the server",
+        "Details: docs/research/DENOMINATORS.md and docs/research/CLOSED_DIRECTIONS.md"
+    ],
+    "user_goal_20261216": {
+        "date": "2026-12-16",
+        "text": "상승장보다 많이 버는 것",
+        "note": "user goal redefinition as relayed by lane T3 instructions; not independently verified"
+    },
+    "tick_lanes_20261216": {
+        "T1": {
+            "started": "2026-12-16",
+            "status": "unknown-verify",
+            "note": "new tick data lane start recorded per lane T3 instructions; server run status not verified"
+        },
+        "T2": {
+            "started": "2026-12-16",
+            "status": "unknown-verify",
+            "note": "new tick data lane start recorded per lane T3 instructions; server run status not verified"
+        }
+    }
 }
