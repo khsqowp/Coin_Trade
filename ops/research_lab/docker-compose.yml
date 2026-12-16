@@ -1,0 +1,41 @@
+# Isolated research worker. Project name research_lab, never shares a project with live trading.
+# Launch:  JOB_DIR=<abs job dir> docker compose -p research_lab -f ops/research_lab/docker-compose.yml up -d
+name: research_lab
+services:
+  research_worker:
+    image: research_lab:1
+    build: .
+    container_name: research_worker
+    init: true
+    restart: unless-stopped        # safe: entrypoint resumes from checkpoints and idles when the job is finished
+    stop_grace_period: 60s
+    mem_limit: 6g
+    memswap_limit: 6g              # equal to mem_limit = no swap
+    cpus: 8
+    pids_limit: 512
+    oom_score_adj: 500             # host OOM killer picks this before collectors / live trading (score 0)
+    read_only: true
+    tmpfs:
+      - /tmp:size=512m,uid=1000,gid=1000   # counts against the 6g cap
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      TRADING_DATA_DIR: /home/noroot/CODE/Coin_Trade/trading_data
+      JOB_DIR: ${JOB_DIR:-}
+      WORKERS: ${WORKERS:-2}
+      PER_WORKER_PEAK_MB: ${PER_WORKER_PEAK_MB:-2048}
+      MEM_CAP_MB: "6144"
+    volumes:
+      - /home/noroot/CODE/Coin_Trade:/home/noroot/CODE/Coin_Trade:ro
+      - /home/noroot/CODE/Coin_Trade/scratchpad/strategy_bt:/home/noroot/CODE/Coin_Trade/scratchpad/strategy_bt:rw   # harness output
+      - /mnt/hdd2tb/trading_data:/mnt/hdd2tb/trading_data:rw     # repo trading_data is a symlink to this path
+      - /mnt/hdd2tb/tick_archive:/mnt/hdd2tb/tick_archive:ro
+    healthcheck:
+      test: ["CMD-SHELL", "find /tmp/heartbeat -mmin -2 | grep -q ."]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: json-file
+      options: {max-size: "20m", max-file: "5"}
