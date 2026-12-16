@@ -1,13 +1,16 @@
-"""T2 engine: 1-minute perp panel, one-bar execution lag, costs, funding, liquidation approximation.
+"""T2 engine v2: 1-minute perp panel, one-bar execution lag, costs, funding, liquidation approximation.
 
-Fixed conventions (mirrored in harness/t2_prereg.md):
+Fixed conventions (mirrored in harness/t2_prereg.md, v2):
 - A signal computed from data through close of bar k is executed at open of bar k+1 (lag 1).
 - Six symbol sleeves, each 1/S of equity. Target exposure w (multiple of sleeve equity, |w| <= 3).
-- Fees: perp 7 bp per side (5 bp taker + 2 bp slippage) on |change in exposure|; spot 12 bp (10 + 2).
+- Fees: perp 7 bp per side on |change in exposure|; spot 12 bp at benchmark ends.
 - Funding: exposure * funding rate at settlement bars (positive rate: longs pay).
-- Liquidation approximation: sleeve wiped (-1/S) in bar k when |w|*adverse >= 1-MMR,
-  adverse = worst intrabar move (gap or open-to-close) against the position. No re-entry state.
+- Liquidation approximation: sleeve wiped (-1/S) in bar k when |w|*adverse >= 1-MMR. No re-entry state.
 - Exposure is held constant (no drift rebalancing); the gap return is earned on the previously held exposure.
+
+v2 change (2026-12-16, before any DEV result was viewed): the v1 timing null shifted the daily strategy
+series and compared its MEAN excess, which is invariant to circular shifts (always equals obs, p = 1).
+Timing nulls now shift the EXPOSURE path against fixed market returns and recompute P&L.
 """
 from __future__ import annotations
 
@@ -34,6 +37,10 @@ SYMBOLS = ("BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT", "XRPUSDT", "DOGEUSDT")
 DEV_START_MS = int(np.datetime64("2026-10-28T00:00:00", "ms").astype(np.int64))
 CONFIRM_START_MS = int(np.datetime64("2026-12-01T00:00:00", "ms").astype(np.int64))
 REQUIRED = ("ts", "symbols", "open", "close", "spot_close", "funding")
+HAC_LAG = 2
+BOOT_BLOCK = 3
+BOOT_B = 2000
+TIMING_MIN_SHIFT = 2
 
 
 def frozen() -> bool:
@@ -140,12 +147,23 @@ def max_drawdown(daily_r: np.ndarray) -> float:
     return float(np.max(1.0 - eq / peak))
 
 
+def hac_t(x: np.ndarray, lag: int = HAC_LAG):
+    """Mean, Newey-West (Bartlett) standard error and t of a daily series."""
+    n = len(x)
+    m = float(x.mean())
+    e = x - m
+    v = float((e * e).sum() / n)
+    for j in range(1, lag + 1):
+        v += 2.0 * (1.0 - j / (lag + 1)) * float((e[j:] * e[:-j]).sum() / n)
+    se = math.sqrt(max(v, 0.0) / n)
+    t = m / se if se > 0 else 0.0
+    return m, se, t
+
+
 def stats(sd: np.ndarray, bd: np.ndarray) -> dict:
     x = sd - bd
     n = len(x)
-    mean = float(x.mean())
-    se = float(x.std(ddof=1) / math.sqrt(n)) if n > 1 else float("nan")
-    t = mean / se if se and se > 0 else 0.0
+    mean, se, t = hac_t(x)
     up, down = bd > 0, bd < 0
     cap_up = float(sd[up].mean() / bd[up].mean()) if up.any() and bd[up].mean() != 0 else float("nan")
     cap_dn = float(sd[down].mean() / bd[down].mean()) if down.any() and bd[down].mean() != 0 else float("nan")
@@ -155,13 +173,47 @@ def stats(sd: np.ndarray, bd: np.ndarray) -> dict:
                 capture_up=cap_up, capture_down=cap_dn, max_dd=max_drawdown(sd), bench_max_dd=max_drawdown(bd))
 
 
-def shift_null(sd: np.ndarray, bd: np.ndarray, min_shift: int = 2) -> float:
-    """Circular day-shift null on the strategy leg (timing-skill test). Returns one-sided p."""
-    n = len(sd)
-    obs = float((sd - bd).mean())
-    shifts = range(min_shift, n - min_shift + 1)
-    null = np.array([float((np.roll(sd, k) - bd).mean()) for k in shifts])
+def check_sensitive(null: np.ndarray, obs: float, tol: float = 1e-12) -> None:
+    """Refuse a timing null whose statistic does not move under the shift (e.g. circularly shifted daily returns)."""
+    spread = float(np.max(np.abs(np.asarray(null) - obs)))
+    if spread <= tol:
+        raise ValueError("timing statistic is invariant to the shift; it cannot test timing")
+
+
+def timing_null(w: np.ndarray, p: dict, bench_day: np.ndarray, min_shift: int = TIMING_MIN_SHIFT):
+    """Shift the EXPOSURE path by whole days against fixed market returns; recompute strategy P&L each time.
+
+    Returns (observed mean excess, null mean excesses over shifts k in [min_shift, n-min_shift]).
+    """
+    n = len(bench_day)
+    obs = float((daily(bar_returns(w, p), p["ts"]) - bench_day).mean())
+    null = []
+    for k in range(min_shift, n - min_shift + 1):
+        ws = np.roll(w, k * MIN_PER_DAY, axis=0)
+        null.append(float((daily(bar_returns(ws, p), p["ts"]) - bench_day).mean()))
+    null = np.array(null)
+    check_sensitive(null, obs)
+    return obs, null
+
+
+def timing_p(w: np.ndarray, p: dict, bench_day: np.ndarray, min_shift: int = TIMING_MIN_SHIFT) -> float:
+    """One-sided timing p-value over whole-day exposure shifts (finalists only)."""
+    obs, null = timing_null(w, p, bench_day, min_shift)
     return float((np.sum(null >= obs) + 1) / (len(null) + 1))
+
+
+def block_bootstrap_p(sd: np.ndarray, bd: np.ndarray, block: int = BOOT_BLOCK, B: int = BOOT_B, seed: int = 0):
+    """Two-sided p for zero mean excess via a centred circular day-block bootstrap (finalists only)."""
+    x = sd - bd
+    n = len(x)
+    obs = float(x.mean())
+    xc = x - obs
+    rng = np.random.default_rng(seed)
+    nb = -(-n // block)
+    starts = rng.integers(0, n, size=(B, nb))
+    idx = (starts[:, :, None] + np.arange(block)[None, None, :]).reshape(B, -1)[:, :n] % n
+    boot = xc[idx].mean(1)
+    return float((np.sum(np.abs(boot) >= abs(obs)) + 1) / (B + 1))
 
 
 def holm(p: np.ndarray) -> np.ndarray:

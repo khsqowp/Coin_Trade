@@ -1,7 +1,7 @@
-"""T2 DEV grid worker. Loads only the DEV slice (CONFIRM refused by the loader) and writes raw cell rows.
+"""T2 DEV grid worker v2. Loads only the DEV slice (CONFIRM refused by the loader) and writes raw cell rows.
 
 Usage: t2_worker.py PANEL_NPZ OUT_DIR --shard K --nshards N [--workers W] [--limit-groups M]
-Holm and shift-null verdicts are computed in the analysis step over all shards, not here.
+Holm over all shards and finalist checks (block bootstrap, timing shift) run in the analysis step.
 """
 import argparse
 import csv
@@ -22,8 +22,10 @@ _PANEL = None
 _BENCH = None
 _GROUPS = None
 FIELDS = ["cell_id", "group", "fam", "params", "h", "L", "subset", "n_days", "excess_mean", "excess_se", "t",
-          "p_norm", "p_shift", "strat_total", "bench_total", "capture_up", "capture_down", "max_dd",
-          "bench_max_dd", "trades", "liq_events"]
+          "p_norm", "strat_total", "bench_total", "capture_up", "capture_down", "max_dd", "bench_max_dd",
+          "trades", "liq_events"]
+NUMERIC = ("n_days", "excess_mean", "excess_se", "t", "p_norm", "strat_total", "bench_total", "capture_up",
+           "capture_down", "max_dd", "bench_max_dd", "trades", "liq_events")
 
 
 def _init(panel_path):
@@ -34,14 +36,12 @@ def _init(panel_path):
 
 
 def _run(i):
-    rows = G.run_group(_PANEL, _GROUPS[i], _BENCH)
     out = []
-    for r in rows:
+    for r in G.run_group(_PANEL, _GROUPS[i], _BENCH):
         subset = "-".join(str(x) for x in r["subset"])
         rec = dict(cell_id=f"g{i}-L{r['L']}-s{subset}", group=i, fam=r["fam"],
                    params=json.dumps(r["params"], sort_keys=True), h=r["h"], L=r["L"], subset=subset)
-        for k in ("n_days", "excess_mean", "excess_se", "t", "p_norm", "p_shift", "strat_total", "bench_total",
-                  "capture_up", "capture_down", "max_dd", "bench_max_dd", "trades", "liq_events"):
+        for k in NUMERIC:
             rec[k] = r[k]
         out.append(rec)
     return out

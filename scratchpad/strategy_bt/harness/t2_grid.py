@@ -1,18 +1,22 @@
-"""T2 grid: families, parameter sets, and per-cell DEV evaluation. Every signal uses data through bar close."""
+"""T2 grid v2: families, parameter sets, per-cell DEV evaluation, and finalist-only checks.
+
+Cell stage: HAC t, Holm over all cells. Finalist stage (top DEV passers only): day-block bootstrap and
+whole-day exposure-shift timing test. Every signal uses data through bar close."""
 from __future__ import annotations
 
 import itertools
 
 import numpy as np
+import pandas as pd
 
-from t2_core import (ANNUAL_MIN, bar_returns_full, daily, features, holm, roll_mean, roll_std, shift,
-                     shift_null, stats)
+from t2_core import (ANNUAL_MIN, bar_returns_full, block_bootstrap_p, daily, features, holm, roll_mean, roll_std,
+                     shift, stats, timing_p)
 
 SYMS = 6
 LB = [60 * k for k in (1, 2, 3, 4, 6, 8, 12, 16, 24, 36, 48, 72, 96, 120, 168)]  # 1h..7d in 1m bars
 LB_TREND = [60 * k for k in range(1, 169)]  # dense 1h steps up to 7d for trend family A
 LEVERAGE = (0.5, 1.0, 2.0, 3.0)
-SMOOTH = (1, 15, 60, 240)  # causal trailing-mean of the signal (minimum-hold proxy)
+SMOOTH = (1, 15, 60, 240)  # causal trailing mean of the signal (minimum-hold proxy)
 SUBSETS = [(i,) for i in range(SYMS)] + list(itertools.combinations(range(SYMS), 2)) + [tuple(range(SYMS))]
 MODES = ("long", "ls")
 
@@ -42,29 +46,18 @@ def sig_dual(f, l1, l2, mode):
 
 def sig_donch(f, n, vw, tv):
     c = f["c"]
-    hi = _clean_nan_frame(c, lambda d: d.rolling(n).max().shift(1))
-    lo = _clean_nan_frame(c, lambda d: d.rolling(n).min().shift(1))
+    hi = pd.DataFrame(c).rolling(n).max().shift(1).to_numpy()
+    lo = pd.DataFrame(c).rolling(n).min().shift(1).to_numpy()
     st = np.where(c > hi, 1.0, np.where(c < lo, -1.0, np.nan))
-    state = _ffill0(st)
+    state = pd.DataFrame(st).ffill().fillna(0.0).to_numpy()
     vol = roll_std(f["r1"], vw) * np.sqrt(ANNUAL_MIN)
     scale = np.clip(np.divide(tv, vol, out=np.zeros_like(vol), where=vol > 0), 0, 1)
     return _clean(scale) * state
 
 
-def _clean_nan_frame(c, fn):
-    import pandas as pd
-    return fn(pd.DataFrame(c)).to_numpy()
-
-
-def _ffill0(st):
-    import pandas as pd
-    return pd.DataFrame(st).ffill().fillna(0.0).to_numpy()
-
-
 def sig_carry(f, fw, thr, mode):
     m = roll_mean(f["fund"], fw)
-    crowd = np.where(np.abs(m) > thr, -np.sign(m), 0.0)
-    s = _clean(crowd)
+    s = _clean(np.where(np.abs(m) > thr, -np.sign(m), 0.0))
     if mode == "contra_trend":  # crowded side is faded only when the 1-day trend already turned
         tr = _sign0(lagdiff(f["lc"], 1440))
         s = np.where(np.sign(tr) == np.sign(s), s, 0.0)
@@ -93,7 +86,7 @@ def sig_regime(f, n, thr, lb):
 
 
 def groups():
-    """Enumerate (family, params, smoothing). Returns list of dicts; order is deterministic."""
+    """Enumerate (family, params, smoothing) in deterministic order."""
     out = []
     for lb, mode, h in itertools.product(LB_TREND, MODES, SMOOTH):
         out.append(dict(fam="A_trend", p=dict(lb=lb, mode=mode), h=h, subsets="ts"))
@@ -150,20 +143,22 @@ def subsets_for(g):
     return SUBSETS if g["subsets"] == "ts" else [tuple(range(SYMS))]
 
 
+def cell_weights(s_unit, L, subset):
+    return L * s_unit * mask_for(subset)[None, :]
+
+
 def evaluate(p, bench_day, s_unit, L, subset):
-    """One cell. Returns a flat dict of DEV statistics. Costs and funding are inside bar_returns_full."""
-    w = L * s_unit * mask_for(subset)[None, :]
+    """One cell (cell stage only: HAC t, costs and funding inside bar_returns_full)."""
+    w = cell_weights(s_unit, L, subset)
     r, liq = bar_returns_full(w, p)
     sd = daily(r, p["ts"])
     st = stats(sd, bench_day)
     st["trades"] = int(np.count_nonzero(np.diff(w, axis=0)))
     st["liq_events"] = liq
-    st["p_shift"] = shift_null(sd, bench_day)
     return st
 
 
 def run_group(p, g, bench_day):
-    """All (leverage, subset) cells of one group. Returns list of row dicts."""
     s = unit_signal(features(p), g)
     rows = []
     for L, subset in itertools.product(LEVERAGE, subsets_for(g)):
@@ -173,6 +168,14 @@ def run_group(p, g, bench_day):
     return rows
 
 
+def finalist_checks(p, g, L, subset, bench_day):
+    """Finalist-only: block-bootstrap p and whole-day exposure-shift timing p. Not run on the full grid."""
+    s = unit_signal(features(p), g)
+    w = cell_weights(s, L, subset)
+    sd = daily(bar_returns_full(w, p)[0], p["ts"])
+    return dict(boot_p=block_bootstrap_p(sd, bench_day), timing_p=timing_p(w, p, bench_day))
+
+
 def cell_count():
     total = 0
     for g in groups():
@@ -180,13 +183,13 @@ def cell_count():
     return total
 
 
-def dev_verdicts(rows):
-    """Holm across all cells; pass = Holm p <= .05 AND shift p <= .05 AND prereg filters. PROVISIONAL only."""
+def cell_verdicts(rows):
+    """Cell stage: Holm across all cells on HAC p, plus prereg filters. Passing here is NOT a verdict."""
     p = np.array([r["p_norm"] for r in rows], dtype=float)
     adj = holm(p)
     out = []
     for r, a in zip(rows, adj):
-        ok = (a <= 0.05 and r["p_shift"] <= 0.05 and r["capture_up"] >= 1.0 and r["trades"] >= 30
+        ok = (a <= 0.05 and r["capture_up"] >= 1.0 and r["trades"] >= 30
               and r["max_dd"] <= 0.40 and r["excess_mean"] > 0)
-        out.append(dict(holm_p=float(a), pass_filters=bool(ok)))
+        out.append(dict(holm_p=float(a), pass_cell=bool(ok)))
     return out
