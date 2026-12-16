@@ -58,12 +58,12 @@ def test_validate_rejects_gap_and_symbol_order():
     bad = dict(p, ts=p["ts"].copy())
     bad["ts"][10] += C.MS_MIN
     try:
-        C.validate(bad)
+        C.validate_grid(bad)
         raise AssertionError("gap accepted")
     except ValueError:
         pass
     try:
-        C.validate(dict(p, symbols=tuple(reversed(C.SYMBOLS))))
+        C.validate_grid(dict(p, symbols=tuple(reversed(C.SYMBOLS))))
         raise AssertionError("order accepted")
     except ValueError:
         pass
@@ -204,15 +204,20 @@ def test_invariant_null_is_rejected():
         pass
 
 
+def day_list(p, w):
+    """(day panel, day exposure) pairs and the benchmark daily series for a continuous synthetic window."""
+    offs = list(range(0, len(p["ts"]), C.MIN_PER_DAY))
+    days = [({k: p[k][o:o + C.MIN_PER_DAY] for k in ("ts", "open", "close", "spot_close", "funding")}
+             | {"symbols": p["symbols"]}, w[o:o + C.MIN_PER_DAY]) for o in offs]
+    return days, C.daily_days(C.benchmark_bar(p), offs), offs
+
+
 def test_timing_oracle_all_31_shifts_sensitive_and_small_p():
-    """Scenario (a): future-knowing exposure. Every one of the 31 whole-day shifts must score below observed."""
+    """Scenario (a): future-knowing day exposure. All 31 whole-day shifts must score below observed (p = 1/32)."""
     p = dev_panel(seed=21, sigma=0.002)
-    bench = C.daily(C.benchmark_bar(p), p["ts"])
-    w = oracle_weights(p)
-    obs, null = C.timing_null(w, p, bench)
-    assert len(null) == 31, len(null)
-    assert np.all(null < obs), (obs, null.max())
-    assert C.timing_p(w, p, bench) == 1.0 / 32.0
+    days, bench, _ = day_list(p, oracle_weights(p))
+    assert len(days) == 34
+    assert C.timing_days(days, bench) == 1.0 / 32.0
 
 
 def test_timing_random_days_roughly_uniform():
@@ -220,11 +225,11 @@ def test_timing_random_days_roughly_uniform():
     p_vals = []
     for seed in range(40):
         p = dev_panel(seed=100 + seed, sigma=0.002)
-        bench = C.daily(C.benchmark_bar(p), p["ts"])
         rng = np.random.default_rng(seed)
         sign = np.where(rng.random(N_DAYS) < 0.5, 1.0, -1.0)
         w = np.repeat(sign, C.MIN_PER_DAY)[:, None] * np.ones((1, S))
-        p_vals.append(C.timing_p(w, p, bench))
+        days, bench, _ = day_list(p, w)
+        p_vals.append(C.timing_days(days, bench))
     v = np.array(p_vals)
     assert 0.3 <= v.mean() <= 0.7, v.mean()
     assert (v <= 0.05).mean() <= 0.2, (v <= 0.05).mean()
@@ -232,8 +237,9 @@ def test_timing_random_days_roughly_uniform():
 
 def test_block_bootstrap_detects_oracle_not_noise():
     p = dev_panel(seed=21, sigma=0.002)
-    bench = C.daily(C.benchmark_bar(p), p["ts"])
-    sd = C.daily(C.bar_returns(oracle_weights(p), p), p["ts"])
+    offs = list(range(0, len(p["ts"]), C.MIN_PER_DAY))
+    bench = C.daily_days(C.benchmark_bar(p), offs)
+    sd = C.daily_days(C.bar_returns(oracle_weights(p), p), offs)
     assert C.block_bootstrap_p(sd, bench) < 0.01
     rng = np.random.default_rng(4)
     noise_sd = bench + rng.normal(0, 0.01, size=N_DAYS)
@@ -242,10 +248,26 @@ def test_block_bootstrap_detects_oracle_not_noise():
 
 def test_finalist_checks_run_on_a_group():
     p = dev_panel(seed=31, sigma=0.002)
-    bench = C.daily(C.benchmark_bar(p), p["ts"])
-    g = G.groups()[0]
-    out = G.finalist_checks(p, g, 1.0, (0, 1, 2, 3, 4, 5), bench)
+    offs = list(range(0, len(p["ts"]), C.MIN_PER_DAY))
+    segs = [dict(panel=p, offsets=offs, bench=C.daily_days(C.benchmark_bar(p), offs))]
+    out = G.finalist_checks(segs, G.groups()[0], 1.0, (0, 1, 2, 3, 4, 5))
     assert 0.0 < out["boot_p"] <= 1.0 and 0.0 < out["timing_p"] <= 1.0
+
+
+def test_segments_and_complete_days_skip_missing_minutes():
+    """A missing run must split segments; no return is computed across it; only whole inside-days count."""
+    p = synth(T=3 * 1440, seed=5, sigma=0.001)
+    for k in ("open", "close", "spot_close"):
+        p[k][1000:1100] = np.nan  # six-symbol common gap, 100 minutes
+    segs = C.segment_list(p)
+    assert segs == [(0, 1000), (1100, 3 * 1440)], segs
+    assert C.day_offsets(0, 1000) == []  # no complete day before the gap
+    assert C.day_offsets(1100, 3 * 1440) == [340, 1780]  # complete days [1440,2880) and [2880,4320), local offsets
+    try:
+        C.validate_segment(C.slice_panel(p, 0, 3 * 1440))
+        raise AssertionError("NaN inside a segment accepted")
+    except ValueError:
+        pass
 
 
 def test_grid_cell_count_is_frozen_value():

@@ -9,8 +9,8 @@ import itertools
 import numpy as np
 import pandas as pd
 
-from t2_core import (ANNUAL_MIN, bar_returns_full, block_bootstrap_p, daily, features, holm, roll_mean, roll_std,
-                     shift, stats, timing_p)
+from t2_core import (ANNUAL_MIN, bar_returns_full, block_bootstrap_p, daily_days, features, holm, roll_mean,
+                     roll_std, shift, stats, timing_days)
 
 SYMS = 6
 LB = [60 * k for k in (1, 2, 3, 4, 6, 8, 12, 16, 24, 36, 48, 72, 96, 120, 168)]  # 1h..7d in 1m bars
@@ -147,33 +147,52 @@ def cell_weights(s_unit, L, subset):
     return L * s_unit * mask_for(subset)[None, :]
 
 
-def evaluate(p, bench_day, s_unit, L, subset):
-    """One cell (cell stage only: HAC t, costs and funding inside bar_returns_full)."""
-    w = cell_weights(s_unit, L, subset)
-    r, liq = bar_returns_full(w, p)
-    sd = daily(r, p["ts"])
-    st = stats(sd, bench_day)
-    st["trades"] = int(np.count_nonzero(np.diff(w, axis=0)))
-    st["liq_events"] = liq
-    return st
+def cell_eval(segs, sig, L, subset):
+    """Pooled daily excess inputs for one cell across continuous segments (complete UTC days only)."""
+    sd_parts, bd_parts, trades, liq = [], [], 0, 0
+    for sg, s in zip(segs, sig):
+        w = cell_weights(s, L, subset)
+        r, lq = bar_returns_full(w, sg["panel"])
+        sd_parts.append(daily_days(r, sg["offsets"]))
+        bd_parts.append(sg["bench"])
+        trades += int(np.count_nonzero(np.diff(w, axis=0)))
+        liq += lq
+    return np.concatenate(sd_parts), np.concatenate(bd_parts), trades, liq
 
 
-def run_group(p, g, bench_day):
-    s = unit_signal(features(p), g)
+def run_group(segs, g):
+    """All (leverage, subset) cells of one group over the DEV continuous segments."""
+    sig = [unit_signal(features(sg["panel"]), g) for sg in segs]
     rows = []
     for L, subset in itertools.product(LEVERAGE, subsets_for(g)):
+        sd, bd, trades, liq = cell_eval(segs, sig, L, subset)
         row = dict(fam=g["fam"], params=g["p"], h=g["h"], L=L, subset=subset)
-        row.update(evaluate(p, bench_day, s, L, subset))
+        row.update(stats(sd, bd))
+        row.update(trades=trades, liq_events=liq)
         rows.append(row)
     return rows
 
 
-def finalist_checks(p, g, L, subset, bench_day):
-    """Finalist-only: block-bootstrap p and whole-day exposure-shift timing p. Not run on the full grid."""
-    s = unit_signal(features(p), g)
-    w = cell_weights(s, L, subset)
-    sd = daily(bar_returns_full(w, p)[0], p["ts"])
-    return dict(boot_p=block_bootstrap_p(sd, bench_day), timing_p=timing_p(w, p, bench_day))
+def finalist_checks(segs, g, L, subset):
+    """Finalist-only: block-bootstrap p on pooled complete days and day-level exposure-shift timing p."""
+    sig = [unit_signal(features(sg["panel"]), g) for sg in segs]
+    sd, bd, _, _ = cell_eval(segs, sig, L, subset)
+    days = []
+    for sg, s in zip(segs, sig):
+        w = cell_weights(s, L, subset)
+        for o in sg["offsets"]:
+            days.append((_day_slice(sg["panel"], o), w[o:o + 1440]))
+    return dict(boot_p=block_bootstrap_p(sd, bd), timing_p=timing_days(days, _bench_flat(segs)))
+
+
+def _day_slice(p, o):
+    from t2_core import MIN_PER_DAY
+    return {k: p[k][o:o + MIN_PER_DAY] for k in ("ts", "open", "close", "spot_close", "funding")} | {
+        "symbols": p["symbols"]}
+
+
+def _bench_flat(segs):
+    return np.concatenate([sg["bench"] for sg in segs])
 
 
 def cell_count():

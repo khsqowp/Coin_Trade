@@ -1,7 +1,7 @@
 """Build the T2 AWS job directory. Offline: no AWS client, no credentials, no instance launch.
 
 Usage: t2_make_job.py JOB_DIR --panel DEV_PANEL_NPZ --source-tar TICK_BARS_INPUT_TAR [--nshards 24] [--minutes 240]
-The instance receives only the DEV-filtered panel (t2_panel_1m.npz) and never the CONFIRM rows.
+The instance receives only the DEV-filtered panel (t2_panel_dev_1m.npz) and never the CONFIRM rows.
 """
 import argparse
 import hashlib
@@ -68,7 +68,7 @@ finish() {{
 }}
 trap finish EXIT
 dnf -y install python3.12 python3.12-pip
-aws s3 cp "$B/input/" inputs/ --recursive --exclude '*' --include code.tar --include t2_panel_1m.npz --include SHA256SUMS
+aws s3 cp "$B/input/" inputs/ --recursive --exclude '*' --include code.tar --include t2_panel_dev_1m.npz --include SHA256SUMS
 cat > inputs/SHA256SUMS.expected <<'EOT'
 {sums}
 EOT
@@ -80,7 +80,7 @@ python3.12 -B -m venv "$repo/.venv"
 export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1
 "$repo/.venv/bin/python" -B "{HARNESS}/t2_test.py" >tests.log 2>&1
 aws s3 cp tests.log "$B/shard{shard:03d}/tests.log"
-timeout {minutes * 60 - 1200} "$repo/.venv/bin/python" -B "{HARNESS}/t2_worker.py" inputs/t2_panel_1m.npz results \\
+timeout {minutes * 60 - 1200} "$repo/.venv/bin/python" -B "{HARNESS}/t2_worker.py" inputs/t2_panel_dev_1m.npz results \\
   --shard {shard} --nshards {nshards} --workers "$(getconf _NPROCESSORS_ONLN)" >run.log 2>&1
 """
 
@@ -93,7 +93,7 @@ def build(job: Path, panel: Path, source_tar: Path, nshards: int, minutes: int):
         raise ValueError(f"cell count changed: {cells}")
     panel_blob = panel.read_bytes()
     code_blob = code_tar()
-    inputs = {"code.tar": code_blob, "t2_panel_1m.npz": panel_blob}
+    inputs = {"code.tar": code_blob, "t2_panel_dev_1m.npz": panel_blob}
     sums = "\n".join(f"{sha(b)}  {n}" for n, b in inputs.items())
     (job / "inputs").mkdir(exist_ok=True)
     for name, blob in inputs.items():
@@ -110,7 +110,7 @@ def build(job: Path, panel: Path, source_tar: Path, nshards: int, minutes: int):
                  groups=len(groups), cells=cells, nshards=nshards, shard_scheme="group_index % nshards",
                  prereg_sha256=(HERE / "t2_prereg.sha256").read_text().strip(),
                  source_tar=dict(name=source_tar.name, sha256=sha(source_tar.read_bytes())),
-                 panel=dict(name="t2_panel_1m.npz", sha256=sha(panel_blob), bytes=len(panel_blob)),
+                 panel=dict(name="t2_panel_dev_1m.npz", sha256=sha(panel_blob), bytes=len(panel_blob)),
                  s3_prefix=f"{BUCKET}/{S3_PREFIX}", userdata_sha256=scripts)
     (job / "batch.json").write_text(json.dumps(batch, indent=1, sort_keys=True))
     (job / "SHA256SUMS").write_text(sums + "\n")

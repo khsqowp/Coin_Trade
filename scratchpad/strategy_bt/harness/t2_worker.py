@@ -18,8 +18,7 @@ sys.path.insert(0, str(HERE))
 import t2_core as C  # noqa: E402
 import t2_grid as G  # noqa: E402
 
-_PANEL = None
-_BENCH = None
+_SEGS = None
 _GROUPS = None
 FIELDS = ["cell_id", "group", "fam", "params", "h", "L", "subset", "n_days", "excess_mean", "excess_se", "t",
           "p_norm", "strat_total", "bench_total", "capture_up", "capture_down", "max_dd", "bench_max_dd",
@@ -28,16 +27,30 @@ NUMERIC = ("n_days", "excess_mean", "excess_se", "t", "p_norm", "strat_total", "
            "capture_down", "max_dd", "bench_max_dd", "trades", "liq_events")
 
 
+def build_segments(panel_path):
+    """Continuous fully-observed runs; complete UTC days only; benchmark computed inside each run."""
+    p = C.load_panel(panel_path)
+    segs = []
+    for a, b in C.segment_list(p):
+        sp = C.validate_segment(C.slice_panel(p, a, b))
+        offs = C.day_offsets(a, b)
+        if not offs:
+            continue
+        segs.append(dict(panel=sp, offsets=offs, bench=C.daily_days(C.benchmark_bar(sp), offs)))
+    if not segs:
+        raise ValueError("no complete days inside observed segments")
+    return segs
+
+
 def _init(panel_path):
-    global _PANEL, _BENCH, _GROUPS
-    _PANEL = C.load_panel(panel_path)
-    _BENCH = C.daily(C.benchmark_bar(_PANEL), _PANEL["ts"])
+    global _SEGS, _GROUPS
+    _SEGS = build_segments(panel_path)
     _GROUPS = G.groups()
 
 
 def _run(i):
     out = []
-    for r in G.run_group(_PANEL, _GROUPS[i], _BENCH):
+    for r in G.run_group(_SEGS, _GROUPS[i]):
         subset = "-".join(str(x) for x in r["subset"])
         rec = dict(cell_id=f"g{i}-L{r['L']}-s{subset}", group=i, fam=r["fam"],
                    params=json.dumps(r["params"], sort_keys=True), h=r["h"], L=r["L"], subset=subset)
@@ -61,6 +74,8 @@ def main(argv=None):
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     _init(a.panel)  # populates globals in the parent too, so fork children inherit them
+    n_days = sum(len(sg["offsets"]) for sg in _SEGS)
+    print(json.dumps(dict(segments=len(_SEGS), complete_days=n_days)), flush=True)
     idx = [i for i in range(len(_GROUPS)) if i % a.nshards == a.shard]
     if a.limit_groups:
         idx = idx[: a.limit_groups]
@@ -75,7 +90,7 @@ def main(argv=None):
                 for rec in rows:
                     wr.writerow(rec)
                     cells += 1
-    meta = dict(shard=a.shard, nshards=a.nshards, groups=len(idx), cells=cells, seconds=round(time.time() - t0, 1),
+    meta = dict(segments=len(_SEGS), complete_days=sum(len(sg["offsets"]) for sg in _SEGS), shard=a.shard, nshards=a.nshards, groups=len(idx), cells=cells, seconds=round(time.time() - t0, 1),
                 workers=a.workers, dev_only=True, prereg_sha256=(HERE / "t2_prereg.sha256").read_text().strip())
     (out / f"t2_dev_shard{a.shard:03d}.json").write_text(json.dumps(meta, indent=1))
     print(json.dumps(meta), flush=True)

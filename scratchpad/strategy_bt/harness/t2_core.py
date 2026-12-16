@@ -72,23 +72,64 @@ def load_panel(path, end_ms: int = CONFIRM_START_MS) -> dict:
         panel["symbols"] = tuple(str(s) for s in z["symbols"])
         if "taker_buy_ratio" in z.files:
             panel["taker_buy_ratio"] = z["taker_buy_ratio"][keep]
-    return validate(panel)
+    return validate_grid(panel)
 
 
-def validate(panel: dict) -> dict:
-    ts, o, c, sc = panel["ts"], panel["open"], panel["close"], panel["spot_close"]
+def validate_grid(panel: dict, day_aligned: bool = True) -> dict:
+    """Symbol order, strict 1m grid, optionally UTC-day aligned start. NaN (missing bars) is allowed here."""
+    ts, o = panel["ts"], panel["open"]
     if panel["symbols"] != SYMBOLS or o.shape[1] != len(SYMBOLS):
         raise ValueError(f"symbol order/count mismatch: {panel['symbols']}")
     if len(ts) == 0 or np.any(np.diff(ts) != MS_MIN):
-        raise ValueError("1m grid has gaps or is not strictly consecutive (no interpolation allowed)")
-    if ts[0] % MS_DAY != 0 or (len(ts) % MIN_PER_DAY) != 0:
-        raise ValueError("window must be whole UTC days")
-    for name, arr in (("open", o), ("close", c), ("spot_close", sc)):
-        if not (np.isfinite(arr).all() and (arr > 0).all()):
-            raise ValueError(f"{name} has non-finite or non-positive values")
-    if not np.isfinite(panel["funding"]).all():
-        raise ValueError("funding non-finite")
+        raise ValueError("1m grid has gaps or is not strictly consecutive")
+    if day_aligned and ts[0] % MS_DAY != 0:
+        raise ValueError("window must start on a UTC day boundary")
     return panel
+
+
+def validate_segment(p: dict) -> dict:
+    """A segment is a run where every bar is observed. Whole days are not required."""
+    validate_grid(p, day_aligned=False)
+    for name in ("open", "close", "spot_close"):
+        arr = p[name]
+        if not (np.isfinite(arr).all() and (arr > 0).all()):
+            raise ValueError(f"{name} has non-finite or non-positive values inside a segment")
+    if not np.isfinite(p["funding"]).all():
+        raise ValueError("funding non-finite inside a segment")
+    return p
+
+
+def segment_list(p: dict):
+    """Maximal runs [a, b) of minutes where all six symbols have valid open, close and spot close.
+    Missing minutes are never interpolated; returns are not computed across them."""
+    ok = (np.isfinite(p["open"]) & np.isfinite(p["close"]) & np.isfinite(p["spot_close"])
+          & (p["open"] > 0) & (p["close"] > 0) & (p["spot_close"] > 0)).all(1)
+    out, start = [], None
+    for i, v in enumerate(ok):
+        if v and start is None:
+            start = i
+        elif not v and start is not None:
+            out.append((start, i))
+            start = None
+    if start is not None:
+        out.append((start, len(ok)))
+    return out
+
+
+def slice_panel(p: dict, a: int, b: int) -> dict:
+    out = {k: p[k][a:b] for k in ("ts", "open", "close", "spot_close", "funding")}
+    out["symbols"] = p["symbols"]
+    return out
+
+
+def day_offsets(a: int, b: int):
+    """Local offsets (within [a,b)) of every complete UTC day inside the segment. Day starts are multiples of 1440."""
+    first = -(-a // MIN_PER_DAY) * MIN_PER_DAY
+    return [o - a for o in range(first, b - MIN_PER_DAY + 1, MIN_PER_DAY)]
+
+
+def daily_days(r_bar: np.ndarray, offsets) -> np.ndarray:
+    return np.array([np.prod(1.0 + r_bar[o:o + MIN_PER_DAY]) - 1.0 for o in offsets], dtype=float)
 
 
 def shift(x: np.ndarray, n: int) -> np.ndarray:
@@ -199,6 +240,29 @@ def timing_null(w: np.ndarray, p: dict, bench_day: np.ndarray, min_shift: int = 
 def timing_p(w: np.ndarray, p: dict, bench_day: np.ndarray, min_shift: int = TIMING_MIN_SHIFT) -> float:
     """One-sided timing p-value over whole-day exposure shifts (finalists only)."""
     obs, null = timing_null(w, p, bench_day, min_shift)
+    return float((np.sum(null >= obs) + 1) / (len(null) + 1))
+
+
+def timing_days(days, bench, min_shift: int = TIMING_MIN_SHIFT) -> float:
+    """Whole-day exposure-shift timing p (finalists). days: list of (panel_day, w_day) in time order.
+
+    Shift k moves each day's exposure path to the day k positions earlier (circular over the day list),
+    market prices and the benchmark stay fixed. Convention for observed and null alike: the first bar of a
+    day carries zero prior exposure. The statistic is the mean excess return, which MOVES under this shift.
+    """
+    n = len(days)
+
+    def stat(k: int) -> float:
+        out = np.empty(n)
+        for i, (pd_, _) in enumerate(days):
+            w_src = days[(i - k) % n][1]
+            r, _ = bar_returns_full(w_src, pd_)
+            out[i] = np.prod(1.0 + r) - 1.0
+        return float((out - bench).mean())
+
+    obs = stat(0)
+    null = np.array([stat(k) for k in range(min_shift, n - min_shift + 1)])
+    check_sensitive(null, obs)
     return float((np.sum(null >= obs) + 1) / (len(null) + 1))
 
 
