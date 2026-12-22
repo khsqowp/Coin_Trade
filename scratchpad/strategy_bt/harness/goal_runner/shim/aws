@@ -1,0 +1,29 @@
+#!/usr/bin/env python3
+# Local fake of `aws s3 ls|cp|sync` for runner tests. s3://b/k -> $FAKE_S3/b/k
+import os, sys, shutil, pathlib
+R = pathlib.Path(os.environ["FAKE_S3"])
+def loc(u): return R / u[5:]
+a = sys.argv[1:]
+assert a[0] == "s3", a
+cmd, args = a[1], [x for x in a[2:] if not x.startswith("--")]
+if cmd == "ls":
+    p = loc(args[0])
+    if args[0].endswith("/"):
+        if not p.is_dir(): sys.exit(1)
+        for c in sorted(p.iterdir()):
+            print(("                           PRE " + c.name + "/") if c.is_dir() else f"2026-12-22 00:00:00 {c.stat().st_size} {c.name}")
+    else:
+        sys.exit(0 if p.exists() else 1)
+elif cmd == "cp":
+    s, d = args
+    if s == "-":
+        dst = loc(d); dst.parent.mkdir(parents=True, exist_ok=True); dst.write_bytes(sys.stdin.buffer.read())
+    elif s.startswith("s3://"):
+        shutil.copyfile(loc(s), d)
+    else:
+        dst = loc(d); dst.parent.mkdir(parents=True, exist_ok=True); shutil.copyfile(s, dst)
+elif cmd == "sync":
+    s, d = args
+    dst = loc(d); shutil.copytree(s, dst, dirs_exist_ok=True)
+else:
+    sys.exit(2)
