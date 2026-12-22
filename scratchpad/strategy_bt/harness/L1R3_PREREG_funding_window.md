@@ -59,3 +59,14 @@ A cell that fails any criterion is reported as REJECT or FAIL. The job does not 
 ## 9. Stop conditions
 - Any NaN, empty cell, or ABORT in the real run gives non-zero exit. Output is not interpreted as a result.
 - Missing minute bars > 2% of events in any cell gives ABORT.
+
+## 10. Amendment A1 (2026-12-23, written before any oracle run or real read of the outcome; supersedes sections 4, 3 entry detail, 5 N_eff, 8 oracle sigma/structure)
+Reason: the L3 review (L3R3 / FIX items) and a cluster-aware power recheck. Both are on DEV data for power only, not for outcomes.
+1. Cells: only C1 (H=15, q=0.75) and C2 (H=15, q=0.90) are run. C3 and C4 (H=60) are dropped. Cluster-aware MDE for H=60 is 14.0 bp gross, above the 12 bp cost, so they cannot clear power.
+2. Entry bar and delay (explicit): decision bar = settlement minute t0 (its close is the last information used). Entry bar = minute t0+1, filled at its OPEN (1-bar delay after the decision bar). Exit = OPEN of minute t0+1+H. Gross = side x log(exit/entry).
+3. Power with delay included (DEV only, 612 events, 102 settlement clusters, 6 symbols): H=15 sigma(delayed 15m return) = 30.5 bp, mean pairwise cross-symbol correlation 0.78, design effect DEFF = 1+5*0.78 = 4.9, N_eff = 612/4.9 = 125 (clusters K = 102). Clustered MDE = 2.8 x sigma / sqrt(N_eff) = 7.6 bp gross < 12 bp cost: C1/C2 clear power. For H=60: sigma 55.7 bp, N_eff 123, clustered MDE 14.0 bp > 12 bp: fails. The iid MDE (3.5 / 6.3 bp) is shown for reference only and is not used.
+4. N_eff for class (a) is therefore about 125, not 612. Events of the same settlement across symbols form one cluster; the inference in section 5 uses clusters, so N_eff is about 125 and K = 102.
+5. Oracle (section 8) is revised: per-minute sigma = 30.5 bp / sqrt(15) = 7.9 bp; a shared market factor gives cross-symbol correlation 0.78 (the DEV value), so the oracle reproduces the clustering. Planted drift: 40 bp gross over the 15-minute window. HS = [15]. Gates unchanged: recovery >= 0.80 per cell, null false-pass <= 0.10 per cell (null uses cost 0).
+6. DEV-only enforcement: the loader filters bars and grid to [2026-10-28, 2026-12-01) and asserts max timestamp < 2026-12-01 UTC after filtering. The raw maxima (before the cut) are written to input_check.json as proof that CONFIRM-class rows exist in the source and were removed.
+7. Input hash: run.sh checks sha256 of the input tar against the value recorded in tick_bars_20261216/READY.txt (22e80cdb170f8145478873559782f72b16f63ea43a872a9dd13f593abc3dae34) and aborts on mismatch.
+8. Multiplicity: cells entered in this job = 2 (not 4). Registry rows for C3/C4 are not created; they are recorded here as dropped before any run.
