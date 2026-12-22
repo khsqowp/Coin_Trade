@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""L1R3 funding-settlement window fade. Spec: L1R3_PREREG_funding_window.md (sha256 in .sha256 file).
-Order: oracle gate on synthetic panels first. Real DEV data is read only after the gate passes.
-Exit codes: 0 ok, 2 oracle gate failed (no real read), 3 ABORT (NaN, empty, missing > 2%), 1 other error."""
+"""L1R3 funding-settlement window fade, v2 (job l1r3_fw2). Spec: L1R3_PREREG_funding_window.md (A1, A2, A3).
+Order: unit tests (alignment, loader cut) -> oracle gate on synthetic panels -> real DEV read only after both pass.
+Exit: 0 ok, 2 oracle gate fail, 3 ABORT (hash, NaN, empty, missing>2%, DEV cut, alignment), 1 other error."""
 import os, sys, json, csv, argparse, datetime as dt
 import numpy as np
 
@@ -14,17 +14,17 @@ M = (S1 - S0) // MIN                 # 48960 minutes
 STEP = 480                            # 8h in minutes (00/08/16 UTC)
 SYMS = ["BNB", "BTC", "DOGE", "ETH", "SOL", "XRP"]
 HS = [15]
-CELLS = [("C1", 15, None)]   # A2: single cell, all settlements with f != 0
-RHO = 0.78          # DEV cross-symbol corr of 15m delayed returns (L1R3_neff_check)
+CELLS = [("C1", 15, None)]            # A2: all settlements with f != 0
 C12, C24 = 0.0012, 0.0024
 B, SEED = 2000, 20261223
 MAX_MISS = 0.02
-SIG1M = 30.5e-4 / np.sqrt(15)         # oracle per-minute sigma from DEV 15m delayed-return sigma 30.5 bp
+RHO = 0.78
+SIG1M = 30.5e-4 / np.sqrt(15)
 FSD = 1e-4
-DELTA = 0.0040                        # oracle planted gross drift, 40 bp
+DELTA = 0.0040
 
 def settle_idx(m):
-    return np.arange(0, m - 61, STEP)  # t0 with t0+1+60 < m
+    return np.arange(0, m - 61, STEP)
 
 def build_events(opens, fund, H, m):
     T = settle_idx(m)
@@ -62,7 +62,7 @@ def cell_stats(opens, fund, H, q, m, c12, c24):
     rng = np.random.default_rng(SEED)
     idx = rng.integers(0, K, size=(B, K))
     bm = S[idx].sum(axis=1) / cnt[idx].sum(axis=1)
-    h1 = cl < (HALF - S0) // MIN   # cl is a minute index, not ms
+    h1 = cl < (HALF - S0) // MIN   # cl is a minute index
     out.update(K=K, mean12=float(g12.mean()), mean24=float(g24.mean()), p_boot=float(np.mean(bm <= 0)),
                half1=float(g12[h1].mean()) if h1.any() else float("nan"),
                half2=float(g12[~h1].mean()) if (~h1).any() else float("nan"))
@@ -84,7 +84,7 @@ def evaluate(panels, m, c12, c24):
 def synth_panel(rng, planted, H):
     T = settle_idx(M)
     opens, fund = {}, {}
-    common = rng.normal(0.0, SIG1M * np.sqrt(RHO), size=M)   # shared factor -> cross-symbol corr RHO
+    common = rng.normal(0.0, SIG1M * np.sqrt(RHO), size=M)
     for s in SYMS:
         inc = common + rng.normal(0.0, SIG1M * np.sqrt(1 - RHO), size=M)
         fa = np.full(M, np.nan); f = rng.normal(0.0, FSD, size=len(T)); fa[T] = f
@@ -105,50 +105,90 @@ def oracle(reps):
             for H in HS:
                 rng = np.random.default_rng([SEED, r, int(planted), H])
                 panels[H] = synth_panel(rng, planted, H)
-            if planted:
-                res = evaluate(panels, M, C12, C24)
-                for n in res:
-                    nan_hits += int(not np.isfinite(res[n]["mean12"]))
+            res = evaluate(panels, M, C12, C24) if planted else evaluate(panels, M, 0.0, 0.0)
+            for n in res:
+                nan_hits += int(not np.isfinite(res[n]["mean12"]))
+                if planted:
                     rec[n] += int(res[n]["pass"])
-            else:
-                res = evaluate(panels, M, 0.0, 0.0)
-                for n in res:
-                    nan_hits += int(not np.isfinite(res[n]["mean12"]))
+                else:
                     fp[n] += int(res[n]["pass"])
     rec_rate = {n: rec[n] / reps for n in rec}; fp_rate = {n: fp[n] / reps for n in fp}
     gate = all(rec_rate[n] >= 0.80 for n in rec_rate) and all(fp_rate[n] <= 0.10 for n in fp_rate) and nan_hits == 0
     return dict(reps=reps, recovery=rec_rate, null_false_pass=fp_rate, nan_hits=nan_hits, gate_pass=bool(gate))
 
-def load_real(data, slice_days=None):
+# ---- A3 item 4: funding alignment -------------------------------------------------
+def grid_to_arrays(g, sym, m):
+    """g: pandas frame of the funding minute grid. Row keyed by minute_open m_o holds the rate known at its close
+    (= minute m_o + 1). Settlement t0 uses the row for minute t0-1, so fa[t0] = row(t0-1).last_funding_rate and
+    nf[t0] = row(t0-1).last_next_funding_ts_ms (the settlement that rate applies to)."""
+    d = g[g.symbol == sym].drop_duplicates("minute_open_ms", keep="first")
+    ix = ((d.minute_open_ms.values - S0) // MIN).astype(np.int64) + 1
+    ok = (ix >= 0) & (ix < m)
+    fa = np.full(m, np.nan); nf = np.full(m, np.nan)
+    fa[ix[ok]] = d.last_funding_rate.values[ok]
+    nf[ix[ok]] = (d.last_next_funding_ts_ms.values[ok] - S0) / MIN   # minute index of the settlement it applies to
+    return fa, nf
+
+def unit_tests():
     import pandas as pd
-    m = M if slice_days is None else slice_days * 1440
+    A, B_, C = 0.00020, 0.00037, 0.00051          # previous rate, planted rate for settlement t0=480, decoy at t0 row
+    t0 = 480; m = 1000
+    minutes = np.arange(m)
+    rate = np.where(minutes <= t0 - 2, A, B_)     # row t0-1 is the first row carrying B_
+    rate = np.where(minutes == t0, C, rate)       # decoy: the settlement minute row carries another value
+    nxt = np.where(minutes <= t0 - 2, t0 - 480, t0)
+    nxt = np.where(minutes == t0, t0 + 480, nxt)  # decoy row shows the following settlement
+    g = pd.DataFrame(dict(symbol="TST", minute_open_ms=S0 + minutes * MIN, last_funding_rate=rate,
+                          last_next_funding_ts_ms=S0 + nxt * MIN))
+    fa, nf = grid_to_arrays(g, "TST", m)
+    assert fa[t0] == B_, ("settlement t0 must use row t0-1", fa[t0])
+    assert fa[t0] != A and fa[t0] != C, "previous or decoy rate used"
+    assert nf[t0] == t0, ("next-settlement pointer must equal t0", nf[t0])
+    return "unit_tests OK"
+
+def check_cut_metadata(pf, col, t_end):
+    """raw max from row-group statistics only (no row decode)."""
+    md = pf.metadata
+    ci = [i for i in range(md.num_columns) if md.schema.column(i).name == col][0]
+    mx = []
+    for r in range(md.num_row_groups):
+        st = md.row_group(r).column(ci).statistics
+        if st is None or not st.has_min_max:
+            raise RuntimeError("no statistics for " + col)
+        mx.append(int(st.max))
+    return max(mx)
+
+def load_real(tar_path, m):
+    import pyarrow.parquet as pq, tarfile, pandas as pd
     t_end = S0 + m * MIN
-    opens, fund = {}, {}
-    bars = pd.read_parquet(os.path.join(data, "bars/1m/crypto_perp.parquet"), columns=["symbol", "bar_open_ms", "open"])
-    gr = pd.read_parquet(os.path.join(data, "funding/funding_minute_grid.parquet"),
-                         columns=["symbol", "minute_open_ms", "last_funding_rate"])
-    check = dict(raw_bars_max_ms=int(bars.bar_open_ms.max()), raw_grid_max_ms=int(gr.minute_open_ms.max()),
-                 dev_end_excl_ms=S1, slice_end_excl_ms=int(t_end))
-    bars = bars[(bars.bar_open_ms >= S0) & (bars.bar_open_ms < t_end)]
-    gr = gr[(gr.minute_open_ms >= S0) & (gr.minute_open_ms < t_end)]
-    check.update(filt_bars_max_ms=int(bars.bar_open_ms.max()), filt_grid_max_ms=int(gr.minute_open_ms.max()))
-    assert check["filt_bars_max_ms"] < S1 and check["filt_grid_max_ms"] < S1, "DEV cut failed"
-    assert check["filt_bars_max_ms"] < t_end and check["filt_grid_max_ms"] < t_end, "slice cut failed"
-    json.dump(check, open(os.path.join(os.environ.get("OUTDIR", "."), "input_check.json"), "w"), indent=1)
+    check = dict(dev_start_ms=S0, dev_end_excl_ms=S1, slice_end_excl_ms=int(t_end))
+    with tarfile.open(tar_path) as tf:
+        fb = tf.extractfile("bars/1m/crypto_perp.parquet"); fg = tf.extractfile("funding/funding_minute_grid.parquet")
+        check["raw_bars_max_ms"] = check_cut_metadata(pq.ParquetFile(fb), "bar_open_ms", t_end)   # metadata only
+        check["raw_grid_max_ms"] = check_cut_metadata(pq.ParquetFile(fg), "minute_open_ms", t_end)
+        # DEV cut pushed into the read: row predicate on the file, columns limited to what is used.
+        bars = pq.read_table(fb, columns=["symbol", "bar_open_ms", "open"],
+                             filters=[("bar_open_ms", ">=", S0), ("bar_open_ms", "<", t_end)]).to_pandas()
+        gr = pq.read_table(fg, columns=["symbol", "minute_open_ms", "last_funding_rate", "last_next_funding_ts_ms"],
+                           filters=[("minute_open_ms", ">=", S0), ("minute_open_ms", "<", t_end)]).to_pandas()
+    check["filt_bars_max_ms"] = int(bars.bar_open_ms.max()); check["filt_grid_max_ms"] = int(gr.minute_open_ms.max())
+    assert check["filt_bars_max_ms"] < t_end and check["filt_grid_max_ms"] < t_end, "DEV cut failed"
+    opens, fund, nxt = {}, {}, {}
     for s in SYMS:
         a = np.full(m, np.nan)
         b = bars[bars.symbol == s].drop_duplicates("bar_open_ms", keep="first")
         a[((b.bar_open_ms.values - S0) // MIN).astype(int)] = b.open.values
         opens[s] = a
-        fa = np.full(m, np.nan)
-        g = gr[gr.symbol == s].drop_duplicates("minute_open_ms", keep="first")
-        ix = ((g.minute_open_ms.values - S0) // MIN).astype(int) + 1   # rate known at t0 = row of minute t0-1
-        ok = (ix >= 0) & (ix < m)
-        fa[ix[ok]] = g.last_funding_rate.values[ok]
-        fund[s] = fa
-    return opens, fund, m
+        fund[s], nxt[s] = grid_to_arrays(gr, s, m)
+    T = settle_idx(m)
+    mis = 0; checked = 0
+    for s in SYMS:
+        ok = np.isfinite(fund[s][T])
+        checked += int(ok.sum()); mis += int((nxt[s][T][ok] != T[ok]).sum())
+    check.update(align_checked=checked, align_mismatch=mis)
+    return opens, fund, check
 
-def bh_benchmark(opens, m):
+def bh_benchmark(opens):
     r = []
     for s in SYMS:
         fin = np.flatnonzero(np.isfinite(opens[s]))
@@ -158,39 +198,37 @@ def bh_benchmark(opens, m):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", default="./work")
-    ap.add_argument("--tar", default=None)
+    ap.add_argument("--tar", required=True)
     ap.add_argument("--out", default="./out")
-    ap.add_argument("--mode", default="full", choices=["full", "smoke"])
+    ap.add_argument("--mode", default="full", choices=["full", "smoke", "selftest"])
     ap.add_argument("--slice-days", type=int, default=None)
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
+    print(unit_tests())
     reps = int(os.environ.get("ORACLE_REPS", "200"))
     orc = oracle(reps)
     json.dump(orc, open(os.path.join(a.out, "oracle.json"), "w"), indent=1)
     print("ORACLE", json.dumps(orc))
     if not orc["gate_pass"]:
         print("ABORT oracle gate failed; no real data read"); return 2
-    if a.tar:  # extracted only after the oracle gate passed
-        import tarfile
-        os.makedirs(os.path.join(a.data, "bars/1m"), exist_ok=True); os.makedirs(os.path.join(a.data, "funding"), exist_ok=True)
-        with tarfile.open(a.tar) as tf:
-            for mem in ["bars/1m/crypto_perp.parquet", "funding/funding_minute_grid.parquet"]:
-                src = tf.extractfile(mem); open(os.path.join(a.data, mem), "wb").write(src.read())
-    opens, fund, m = load_real(a.data, a.slice_days if a.mode == "smoke" else None)
-    panels = {H: (opens, fund) for H in HS}
-    res = evaluate(panels, m, C12, C24)
-    bench = bh_benchmark(opens, m)
+    if a.mode == "selftest":
+        print("SELFTEST done; no real read"); return 0
+    m = M if (a.mode == "full" or a.slice_days is None) else a.slice_days * 1440
+    opens, fund, check = load_real(a.tar, m)
+    json.dump(check, open(os.path.join(a.out, "input_check.json"), "w"), indent=1)
+    if check["align_mismatch"] != 0 or check["align_checked"] == 0:
+        print("ABORT alignment", check); return 3
+    res = evaluate({H: (opens, fund) for H in HS}, m, C12, C24)
+    bench = bh_benchmark(opens)
     rows = []
     for n, H, q in CELLS:
         r = res[n]
         vals = [r[k] for k in ("mean12", "mean24", "p_boot", "half1", "half2", "holm")]
         if r["n"] == 0 or not all(np.isfinite(v) for v in vals) or (r["n_elig"] and r["miss"] / r["n_elig"] > MAX_MISS):
             print("ABORT cell", n, r); return 3
-        rows.append(dict(cell=n, H=H, q=q, **r))
-    summary = dict(mode=a.mode, slice_days=a.slice_days, bh_benchmark_log=bench, cells=rows,
-                   oracle_gate=orc["gate_pass"])
-    json.dump(summary, open(os.path.join(a.out, "results.json"), "w"), indent=1)
+        rows.append(dict(cell=n, H=H, q=q if q is not None else "none(f!=0)", **r))
+    json.dump(dict(mode=a.mode, slice_days=a.slice_days, bh_benchmark_log=bench, cells=rows,
+                   oracle_gate=orc["gate_pass"]), open(os.path.join(a.out, "results.json"), "w"), indent=1)
     with open(os.path.join(a.out, "cells.csv"), "w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=list(rows[0].keys())); w.writeheader(); w.writerows(rows)
     for r in rows:
