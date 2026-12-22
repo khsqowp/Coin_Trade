@@ -39,3 +39,19 @@ Checked and not flagged:
 - Oracle is fine: C1 recovery 1.0 and null false-pass 0.0 at 3 reps. Full 200-rep gate not run by me.
 
 Lane note: this is the single re-review. After L1 closes items 1-4, the coordinator decides whether a further review is needed. I am not doing a second round unless asked.
+
+## Review 3: L1 A3 + job w0 l1r3_fw2 (commit 6dba181, tar sha d20bbfdf, script identical to the repo copy)
+Verdict: FIX (items 1-2; item 3 is a note)
+
+Checked OK:
+- (a) Dropped CONFIRM rows: the predicate is applied on read (pq.read_table filters on bar_open_ms and minute_open_ms). Only the metadata max goes into the output (raw_bars_max_ms, raw_grid_max_ms). No statistic, feature or hash uses the filtered-out rows. The metadata max is one timestamp and is acceptable as a disclosed value.
+- FIX 2 (smoke disclosure): A3 item 2 lists S1, S2, S3 with n, K, mean12, p. The S3 numbers (n=328, K=59, net12 -11.8, net24 -23.8, p 1.0) match my earlier review. Labelled not-a-PASS.
+- FIX 3 (multiplicity): family of 5 evaluations stated (S1 1, S2 2, S3 1, full job 1). The registry must carry the 5.
+- FIX 4 (alignment): grid_to_arrays uses row t0-1, and nf = row last_next_funding_ts_ms. unit_tests() plants a previous rate, a planted rate at row t0-1 and a decoy at row t0; it asserts fa[t0]==B and nf[t0]==t0. The real run aborts with rc 3 if align_mismatch != 0 or align_checked == 0. run.sh propagates the python rc.
+- Selftest on the server with the project venv: unit_tests OK, oracle gate true (C1 recovery 1.0, null false-pass 0.0, nan 0), SELFTEST done with no real read.
+- Overlap: 20 of the 34 DEV days were already read in S2 and S3. A3 item 5 says a PASS is not independent. Accepted.
+
+FIX items:
+1. Residual CONFIRM decode. The lane rule is that CONFIRM-class data (12-01 onward) is not touched. Decoding the 12-01..16 bytes and dropping them is touching them, even though no analysis uses them. Metadata-only does not meet this rule. Require a DEV-only source file built upstream before the full job runs, or a recorded main/user approval that accepts the decode in A3. I cannot call it acceptable on my own authority. v1 already decoded the full file in the smoke and power runs, so the upstream build is the clean fix.
+2. run.sh calls bare python3. The system /usr/bin/python3 has no numpy and no pyarrow (ModuleNotFoundError, verified). The project venv /home/noroot/CODE/Coin_Trade/.venv/bin/python has pyarrow 26.0.1 and numpy 2.5.5. Replace python3 in run.sh with the explicit venv interpreter (or an env var defaulting to it), and fail with rc 1 if the import check fails.
+Note (not a FIX): input_check.json holds raw_bars_max_ms, a CONFIRM-period timestamp. It is metadata, disclosed in A3. Keep it that way and do not use it for any decision.
