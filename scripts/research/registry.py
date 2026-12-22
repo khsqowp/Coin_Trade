@@ -82,7 +82,7 @@ def log_experiment(*, track, phase, title, method, scope, headline_metric, verdi
         raise ValueError(f"verdict must be one of {VERDICTS}, got {verdict!r}")
     rows = _load()
     row = {
-        "id": (rows[-1]["id"] + 1) if rows else 1,
+        "id": (int(rows[-1]["id"]) + 1) if rows else 1,
         "ts": ts or datetime.now(timezone.utc).date().isoformat(),
         "track": track,
         "phase": phase,
