@@ -52,3 +52,25 @@ Scope: review requests in trading_data/cache/goal_20261223/review/, and job resu
 - Regime concentration: bull days sum about 0.25 of the C1 daily-return sum versus bear 0.018 and sideways 0.017. The return is concentrated in bull-funding periods. Report this with the result.
 - Survivorship: none. The universe is BTC and ETH only.
 - Note for the report: keep the screen-level label. No cell is G. G4 is the binding gate.
+
+## 6. A4 job a4_009 on w1 (result review, 2026-12-23) and final reviews
+
+Reviews in this block (verdicts in review/): L1_A4 FIX (margin rule verified; YES/NO criterion undefined; sleeve-level test missing), L1_A4_preflight PASS, L1_A4_r2 FIX (oracle ran before the closed-form/causality gate, consuming the one attempt), L1_A4_r3 OK (gate in place, main exits 2 on failure, tar members clean).
+
+- STATUS exit 0. run.log: workers 32. selftest all_ok true (entry and hold closed form 1.1e-16 and 0.0, forced top-up and release identity 0.0, margin 2.2e-16, liquidation boundary both sides, causality, oracle C1 pass rate 1.0, null any-pass 0.0). round_pass False.
+- Reproduction (repro_L3_a4/drv.py, same A4_job.py sha b8a7c8b5..., same data): ann, stress_ann, mdd, breaches, topups, releases, rebal_notional, hg_ann, rolls, cost, funding and sub-years match the instance output for C1 and C3 exactly. The oracle was NOT re-run.
+- Cells: C1 ann 7.42% (stress 6.88%), HG 2.00%, breaches 0, G1 fails (threshold 8.34%), HG fails. C3 ann 8.09% (stress 7.68%), HG 1.38%, breaches 0, G1 fails (8.09% < 8.34%), HG fails. Round NULL. No cell passes G1 and HG.
+- Too-good check: zero liquidation breaches and mdd about -0.2% are the design intent (top-up and release keep margin at 1.0). Breach-free is not an artifact of the test: ident_err and margin_err are 0.0 at every event, and the forced top-up and release run through sleeve(). Nothing looks too good. The HG hurdle is the binding gate (2022-23 about 1-2%/yr).
+- One-episode dependence: 2021 contributes most (C1 2021 16.8%). Same pattern as A3.
+- Process flag: the A3 engine selftest ran the oracle before the closed-form and causality gate (same flaw as A4 round 2). a3_007 passed anyway, so no harm, but do not reuse that ordering.
+
+## 7. Reproducibility summary (all jobs reviewed)
+- xs_006: full 16-cell JSON reproduced, 0 differences.
+- a3_007: deterministic metrics of 4 cells reproduced exactly (no oracle re-run).
+- a4_009: deterministic metrics of 2 cells reproduced exactly (no oracle re-run).
+- xs_004 (all ABORT, exit 0) and xs_002 (void, NaN) not reproduced; bug records only.
+
+## 8. Open items
+1. Runner: an all-ABORT run should give a non-zero STATUS.
+2. Registry row 370: "best cell" label is off (L90_K3_m1.0_notbear is best by ann).
+3. Lane must write the A4 report with the YES/NO line (criterion: YES iff some cell passes HG, here NO) and the best HG value (2.00%).
