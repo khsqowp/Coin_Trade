@@ -14,7 +14,7 @@ M = (S1 - S0) // MIN                 # 48960 minutes
 STEP = 480                            # 8h in minutes (00/08/16 UTC)
 SYMS = ["BNB", "BTC", "DOGE", "ETH", "SOL", "XRP"]
 HS = [15]
-CELLS = [("C1", 15, 0.75), ("C2", 15, 0.90)]
+CELLS = [("C1", 15, None)]   # A2: single cell, all settlements with f != 0
 RHO = 0.78          # DEV cross-symbol corr of 15m delayed returns (L1R3_neff_check)
 C12, C24 = 0.0012, 0.0024
 B, SEED = 2000, 20261223
@@ -43,7 +43,7 @@ def holm(ps):
 def cell_stats(opens, fund, H, q, m, c12, c24):
     _, t0, f, e, x = build_events(opens, fund, H, m)
     fin = np.isfinite(f)
-    cut = float(np.quantile(np.abs(f[fin]), q))
+    cut = 0.0 if q is None else float(np.quantile(np.abs(f[fin]), q))
     elig = fin & (f != 0) & (np.abs(f) >= cut)
     good = np.isfinite(e) & np.isfinite(x) & (e > 0) & (x > 0)
     n_elig = int(elig.sum()); miss = int((elig & ~good).sum())
@@ -62,7 +62,7 @@ def cell_stats(opens, fund, H, q, m, c12, c24):
     rng = np.random.default_rng(SEED)
     idx = rng.integers(0, K, size=(B, K))
     bm = S[idx].sum(axis=1) / cnt[idx].sum(axis=1)
-    h1 = cl < HALF
+    h1 = cl < (HALF - S0) // MIN   # cl is a minute index, not ms
     out.update(K=K, mean12=float(g12.mean()), mean24=float(g24.mean()), p_boot=float(np.mean(bm <= 0)),
                half1=float(g12[h1].mean()) if h1.any() else float("nan"),
                half2=float(g12[~h1].mean()) if (~h1).any() else float("nan"))
@@ -159,6 +159,7 @@ def bh_benchmark(opens, m):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", default="./work")
+    ap.add_argument("--tar", default=None)
     ap.add_argument("--out", default="./out")
     ap.add_argument("--mode", default="full", choices=["full", "smoke"])
     ap.add_argument("--slice-days", type=int, default=None)
@@ -170,6 +171,12 @@ def main():
     print("ORACLE", json.dumps(orc))
     if not orc["gate_pass"]:
         print("ABORT oracle gate failed; no real data read"); return 2
+    if a.tar:  # extracted only after the oracle gate passed
+        import tarfile
+        os.makedirs(os.path.join(a.data, "bars/1m"), exist_ok=True); os.makedirs(os.path.join(a.data, "funding"), exist_ok=True)
+        with tarfile.open(a.tar) as tf:
+            for mem in ["bars/1m/crypto_perp.parquet", "funding/funding_minute_grid.parquet"]:
+                src = tf.extractfile(mem); open(os.path.join(a.data, mem), "wb").write(src.read())
     opens, fund, m = load_real(a.data, a.slice_days if a.mode == "smoke" else None)
     panels = {H: (opens, fund) for H in HS}
     res = evaluate(panels, m, C12, C24)

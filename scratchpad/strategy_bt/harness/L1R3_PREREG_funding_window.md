@@ -70,3 +70,12 @@ Reason: the L3 review (L3R3 / FIX items) and a cluster-aware power recheck. Both
 6. DEV-only enforcement: the loader filters bars and grid to [2026-10-28, 2026-12-01) and asserts max timestamp < 2026-12-01 UTC after filtering. The raw maxima (before the cut) are written to input_check.json as proof that CONFIRM-class rows exist in the source and were removed.
 7. Input hash: run.sh checks sha256 of the input tar against the value recorded in tick_bars_20261216/READY.txt (22e80cdb170f8145478873559782f72b16f63ea43a872a9dd13f593abc3dae34) and aborts on mismatch.
 8. Multiplicity: cells entered in this job = 2 (not 4). Registry rows for C3/C4 are not created; they are recorded here as dropped before any run.
+
+## 11. Amendment A2 (2026-12-23, after a DEV settlement-distribution check, before any outcome read or oracle run of the final spec)
+Reason: the smoke run showed the quantile cuts in sections 4 and 10 are degenerate. Funding rates sit on a 1 bp floor (116 of 612 DEV settlements are exactly +/-1 bp; 57 are exactly 0). Only 19 of 612 settlements have |f| > 1 bp, and none reach 3 bp. q=0.75 and q=0.90 select the identical set, and the extreme-conditioned cells cannot reach n >= 50.
+1. Cells: only C1 = all DEV settlements with f != 0, horizon H = 15 min, side = -sign(f). No funding-magnitude filter. Other cells are dropped.
+2. Power (DEV, same delayed-entry definition, clustered): f != 0 gives about 555 events; N_eff about 113 (design effect 4.9); clustered MDE about 8.0 bp gross < 12 bp cost, so it clears power.
+3. Dropped with reason: |f| >= 1 bp (about 135 events, N_eff about 28, clustered MDE about 16 bp > 12 bp, fails power); |f| > 1 bp (19 events, fails n >= 50 by design); all H = 60 cells (MDE 14.0 bp > 12 bp).
+4. Multiplicity: 1 cell in this job. Registry gets 1 row.
+5. Oracle: unchanged except cells: recovery >= 0.80 and null false-pass <= 0.10 for C1. Synthetic funding is drawn with a 1e-4 scale and includes nonzero values, so C1 is always eligible in the oracle.
+6. Pass criteria 1-5 (section 6) unchanged. Holm over one cell equals the bootstrap p.
