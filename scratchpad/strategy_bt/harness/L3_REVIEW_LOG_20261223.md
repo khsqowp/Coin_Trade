@@ -41,3 +41,14 @@ Scope: review requests in trading_data/cache/goal_20261223/review/, and job resu
 1. A3: add addendum 2 (roll-day settlement rule), add the causality garble of st_t, st_r, st_m, and check instance RAM before a 32-worker run (or cap the pool). Re-verdict needed before the real run.
 2. XS: no open review item after v4b. The registry label fix (best cell) is cosmetic.
 3. Runner: all-ABORT should give a non-zero STATUS.
+
+## 5. A3 job a3_007 on w1 (result review, 2026-12-23)
+
+- STATUS exit 0, sha.log OK (job.tar 6d31072b...). run.log: workers 32. selftest all_ok true (fill closed form 0.0, delay closed form 1.1e-16, liquidation boundary both sides, causality all, oracle C1 pass rate 0.94 (>= 0.80), null any-pass 0.0). round_pass False.
+- Reproduction (driver repro_L3_a3/drv.py in trading_data/cache/goal_20261223/): the deterministic metrics (ann, stress_ann, mdd, breaches, switches, sub-years) of all 4 cells match the instance output exactly. The oracle was NOT re-run (one attempt only). The bootstrap p-values were not compared (B differs in the reproduction).
+- Cells: C1 ann 9.06% (stress 8.91%), C2 7.92%, C3 10.97% (stress 10.88%), C4 10.18%. Threshold 9.54%. Breaches: C1 16, C2 16, C3 75, C4 75. No cell passes G1 to G6. C3 passes G1, G2, G3, G5, G6 and fails only G4 (75 breaches). Round NULL under the prereg.
+- Too-good check: mdd about -0.2%, Holm p about 0.001 to 0.004, which looks strong. It is not a leak by the checks above (causality test, closed form, delayed-fill test). The G4 breach count is the binding gate, and the prereg is clear on it.
+- One-episode dependence: 2021 contributes most of the return (C1 2021 20.0%, leave-one-year-out 2021 drop gives 4.7%). 2023 is 0.0 exactly for C2 and C4 (gate off all year, plausible from the funding series).
+- Regime concentration: bull days sum about 0.25 of the C1 daily-return sum versus bear 0.018 and sideways 0.017. The return is concentrated in bull-funding periods. Report this with the result.
+- Survivorship: none. The universe is BTC and ETH only.
+- Note for the report: keep the screen-level label. No cell is G. G4 is the binding gate.
