@@ -1,0 +1,25 @@
+T2 DEV analysis: interpretations recorded BEFORE any statistic on the 399,200-cell table is computed (2026-12-22).
+Source of rules: t2_prereg.md v3 (sha256 ac9e6a2b0d38fe57f56c7bc226afb946065663ba37ecfcf88d4711c83876a2ae).
+No CONFIRM data read. No t2_freeze.json created. Status of all outputs: PROVISIONAL, G pass count = 0.
+
+I1 Integrity gate (step 1): proceed only if 399,200 rows, 399,200 unique cell_id, 4,880 groups, zero NaN/inf in any
+   numeric column, and cell_count() == 399,200. Any failure stops the analysis and is reported.
+I2 Holm: applied to p_norm of all 399,200 rows (two-sided normal p from HAC t, Bartlett, lag 2), t2_core.holm.
+I3 Cell-stage pass = conjunction of prereg s.6 filters: Holm p <= 0.05 AND capture_up >= 1.0 AND trades >= 30
+   AND max_dd <= 0.40 AND excess_mean > 0. A NaN in a filter value counts as FAIL. Individual filter counts are also reported.
+I4 Finalists = cell-stage passers sorted by HAC t descending, ties broken by cell_id ascending, first 10.
+   If zero cell-stage passers: DEV FAILED, CONFIRM stays closed, finalist checks are not run.
+I5 Finalist checks use the code path t2_grid.finalist_checks (block bootstrap B=2000 seed 0 on centred daily
+   excess, two-sided; whole-day exposure-shift timing, k in [2, n-2], one-sided, check_sensitive guard).
+   A finalist passes DEV only if boot_p <= 0.05 AND timing_p <= 0.05 AND Holm <= 0.05 (already in I3).
+   If check_sensitive raises, the finalist is recorded as GUARD FAIL (not passed, not silently skipped).
+   The observed timing statistic uses the prereg convention (first bar of each day has zero prior exposure), so it can
+   differ slightly from the cell excess_mean in the table; both are reported.
+I6 "Beats benchmark after costs" (prereg s.1 goal, s.4 benchmark): strat_total > bench_total over the same complete
+   days, costs included in strat. Reported for every finalist and for every cell-stage passer. excess_mean > 0 is
+   the cell filter itself.
+I7 Trade count = number of bars where exposure changes (np.diff != 0) summed over segments, as the worker recorded it.
+I8 Liquidation sanity: liq_events are reported as a distribution over all cells and for finalists.
+I9 Disclosure: a smoke test earlier produced one real DEV group-0 p-value (pipeline check only). It is not used for
+   selection; no threshold depends on it.
+I10 Nothing in I1-I9 may be changed after results are seen. Any ambiguity found later is reported, not patched.
