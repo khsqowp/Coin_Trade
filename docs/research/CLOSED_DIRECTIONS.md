@@ -38,6 +38,7 @@ Hand-written index of closed research families. Auto-generated view: docs/resear
 | Valid nulls for Z67 family | Z68 (352) | 144 | REJECT. 0/144 survive all stages; Holm min 0.65; no regime detector passes timing null (min p 0.064) |
 | 49-industry partition of Z68 survivors | Z69 (353) | 13 | VALIDATION_REQUIRED. 11/13 replicate, family p 0.003; same stock data, not independent. The REPORT_Z69 header label CONFIRMED is superseded |
 | Tradable SPDR sector ETFs of Z69 cells | Z70 (354) | 11 | REJECT (CONTRADICTING). 0/11 beat benchmark in both eras; family p 0.694; low power |
+| US ETF timing L2: dual momentum, MA hysteresis with IEF parking, RS rotation (SPY/QQQ, DEV 2002-07-30..2018-10-26) | registry 360 (US-L2, PREREG_US_L2_20261222) | 64 | REJECT. 0/64 Holm; min Holm 1.00; best raw p 0.039. 19 cells beat SPY CAGR with lower MDD, but all fail 2011-18 and ex-2008 |
 | KR price-only cross-sectional, delisting bounds | Z71 (355) | 8 | BLOCKED at pre-registered DQ gates; 0/8 evaluated |
 | Vol-managed market and factors | Z73 (356) | 38 | REJECT. 0/38; see open item 2 |
 | Vol-scaled industry momentum, 11 Z69 cells x V1-V4 | Z74 (no registry row; REPORT_Z74_20261215.md) | 44 | CONTRADICTED. S1 0/44; S3 Holm 0; family p 0.186. No vol-scaled variant repairs the 2009-2018 sector-ETF failure |
