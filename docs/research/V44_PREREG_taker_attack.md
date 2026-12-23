@@ -1,0 +1,42 @@
+# V44_PREREG_taker_attack: adversarial checks of V42 config C_W28_K10_s+
+
+Status: frozen before any computation. Written 2026-12-24 on the server (noroot@100.67.12.32, /home/noroot/CODE/Coin_Trade). Attacks the single V42 result, which is the config C_W28_K10_s+ (long top 10 / short bottom 10 by 28-day mean taker-buy quote share, weekly rebalance, anchor 2020-03-01). No parameter is tuned. No holdout is read. No registry write, no AWS, no paid data, no commit.
+Runner (to be written before the first run): scratchpad/strategy_bt/harness/V44_taker_attack.py. Output: trading_data/cache/v44_train/results.json. Result note: docs/research/V44_RESULT.md.
+
+## 0. Data guard
+- USDT-M klines: trading_data/external/crypto/binance_um_klines_1d_all/zip/<SYM>-1d-YYYY-MM.zip and funding: trading_data/external/crypto/binance_um_funding_all/zip/<SYM>-fundingRate-YYYY-MM.zip. A file is opened only if YYYY-MM <= 2023-10, decided by file name before any read. END = 2023-10-31. Decisions at t with t+2 <= END.
+- The v25 panel pickle (cache/v25_train/panel.pkl) is NOT loaded in V44, because it holds rows past END. Funding is rebuilt from the raw funding zips. The only shared code is forward_score_rot.excluded(sym, 'f12') (exclusion rule, disclosed as a shared dependency). Nothing else from the V42 runner is imported.
+- Spot (T8 only): trading_data/external/crypto/binance_spot_1d_all/zip/<SYM>-1d-YYYY-MM.zip with YYYY-MM in 2018-01..2019-12 only, by file name. Not opened: 2017 files, 2020+ files, binance_spot_1d_all_ext, binance_delisted, any MANIFEST.
+- Universe UM: symbols with a kline file <= 2023-10 that are USDT-M perps and pass excluded(sym,'f12'). The set difference from the V42 keep set is reported.
+
+## 1. Frozen rules (V42 section 2, restated)
+- s_{i,d} = taker buy quote volume / quote volume (index 10 / index 7). X_{i,t} = mean of s over the last 28 calendar days ending at close t, all 28 required.
+- M_t = PIT top 45 by 30-day median quote volume (causal, 30 bars needed). Long top K=10 by X (+0.5 total, equal weight), short bottom K=10 (-0.5 total). If fewer than 2K valid names, hold zero.
+- Decision at close t (t - 2020-03-01 divisible by 7). Fill at open t+1 (L=1). Weights constant between rebalances. Daily return r_d = sum_i w_i (O_{i,d+1}/O_{i,d} - 1). A missing or non-positive open contributes 0 and is counted.
+- Funding_d = - sum_i w_i F_{i,d}, F = daily sum of fundingRate prints by UTC date from the raw funding zips; missing = 0.
+- Cost = c x sum |w_new - w_prev| at each effective rebalance, c in {10bp, 20bp}. Net = gross + funding - cost.
+- Halves: H1 = 2020-03-01..2021-12-31, H2 = 2022-01-01..2023-10-30. Compounded return per half. Block test: 7-day blocks from ANCHOR over 2020-03-01..2023-10-30, one-sided t-test on block sums.
+
+## 2. Tests and what counts as BROKEN
+Each test prints its own verdict line. The config survives the attack only if none of T1..T8 is BROKEN.
+
+T1 Independent re-implementation. Write new reader and PIT code (no import of V12_mom.read_zip, V42_taker, or the panel). Compare to trading_data/cache/v42_train/results.json for C_W28_K10_s+: the 8 cells (H1, H2 x 10/20bp x L1/L2), block_t, block_p, gross_full, funding_full_sum, avg_turnover_per_reb, missing_opens. BROKEN if any value differs by more than 1e-6 relative (funding sum: 1e-9 absolute) or any count differs. Also report the universe set difference.
+
+T2 Look-ahead and fill timing. (a) Leak test: for 50 decision dates drawn with numpy default_rng(44) from the decision grid, recompute X and M using only bars <= t and compare with the full-data values at t. BROKEN on any difference in M membership or in X above 1e-12. (b) Fill timing: report L=0 (fill at close t, not tradeable, optimism reference only). BROKEN if at 20bp either L=1 or L=2 has a half with net return <= 0.
+
+T3 Rebalance offsets. Run all seven offsets k in 0..6 (decision days where (t - ANCHOR).days mod 7 == k) at 10bp and 20bp, L=1. BROKEN if any offset has H1 or H2 <= 0 at 20bp, or if the average of the seven offset portfolios (equal parts) has a half <= 0 at 20bp, or the average of offsets {0, 2, 4} has a half <= 0 at 20bp.
+
+T4 Delisting and exit losses. (a) Stress: a held name whose open becomes missing or non-positive is charged a one-time terminal loss of 50% of its absolute weight on the first such day, then carried at zero (V42 carried it at zero return without any loss). BROKEN if 20bp L=1 has a half <= 0 under this stress. (b) Soon-delisted names: a name whose last bar falls within 90 calendar days after decision t is removed from M_t at t (this uses its known end date, a conservative look-ahead stress). BROKEN if 20bp L=1 has a half <= 0. Report the count of missing-open name-days and the share of gross PnL from names that end within 90 days of a trade.
+
+T5 Concentration. (a) Drop the 3 names with the largest full-period gross price PnL in the baseline run, removed from the universe for the whole period. BROKEN if 20bp L=1 has a half <= 0. (b) Drop the 10 best days (ranked ex-post by baseline net daily return) and compound the rest. BROKEN if the full-period result is <= 0 at 20bp L=1. (c) Legs separately: long leg and short leg each as a standalone return (fee allocated by its own turnover), market-adjusted by subtracting the equal-weight mean return of M_t on the same day. BROKEN if either market-adjusted leg is <= 0 over the full period at 20bp L=1. (d) Price versus funding: gross price-only return (no funding, no fee) and funding total reported. BROKEN if gross price-only full-period return is <= 0.
+
+T6 Liquidity and capacity. (a) Floor on 30-day median quote volume: 1M USD and separately 10M USD, applied before the top-45 rank. (b) Top 30 instead of top 45. BROKEN if any of these three variants has a half <= 0 at 20bp L=1. (c) Capacity with a square-root impact model: for each rebalance and name, impact_i = sigma28_i x sqrt(A x |dw_i| / ADV30_i), charged as a fraction of capital at |dw_i| x impact_i, where A is account size in USD, sigma28 = std of daily log close returns over the last 28 days, ADV30 = 30-day median quote volume, both at decision t, coefficient 1.0. A names with ADV30 missing or zero are not eligible. Test A in {10k, 100k, 1m} USD. BROKEN if A = 100k has a half <= 0 at 20bp L=1 including impact. 10k and 1m are reported, not used as break criteria.
+
+T7 Cheap explanations. (a) Rank correlation: per rebalance, Spearman correlation of X with momentum (close_t/close_{t-28} - 1), size (log ADV30), and low volatility (-sigma28); report the averages. (b) Residual signal: per rebalance, OLS of X on [momentum, log ADV30, -sigma28] across M_t; rank the residual, same K=10, W=28, sign +, L=1, 20bp. BROKEN if the residual version has a half <= 0. (c) Factor regression: daily 20bp L=1 net return of the baseline regressed on the cost-free long-short daily returns of the three factor sorts (same K, same schedule). BROKEN if the intercept (alpha, daily) is <= 0.
+
+T8 Out-of-sample backward test on Binance SPOT daily, 2018-02-01..2019-12-31, run once, fixed config. Universe: symbols with a 2018-01..2019-12 file, quote asset USDT only, excluding base USDT, stablecoins and fiat-pegged (USDC, TUSD, PAX, BUSD, USDS, DAI, USDP, EUR, GBP, AUD, TRY, BRL, RUB, UAH, NGN, BIDR, IDRT, ZAR, BVND), and leveraged tokens (base ending UP, DOWN, BULL or BEAR). Point-in-time: a name is eligible from its first bar, PIT top 45 by 30-day median quote volume (causal). Positions are held only when at least 2K = 20 valid names exist; before that the portfolio is flat, and the first active date is reported. Same signal, rebalance schedule, fill (L=1) and cost as the UM rules. Shorts pay a borrow charge of r/365 per day on the short notional (0.5 gross), with r = 10% and r = 30% per year. No funding. Halves: 2018-02-01..2018-12-31 and 2019-01-01..2019-12-31. Block test: 7-day blocks on the ANCHOR grid, one-sided. BROKEN if, at 10bp with 30% borrow, the full period is <= 0, or either half is <= 0, or the block test has p >= 0.05. Report 10% borrow and 20bp as diagnostics.
+
+## 3. Reporting
+- For each test: the numbers, the verdict (SURVIVES or BROKEN), and the reason.
+- Symbol counts, missing opens, max data date (must be <= 2023-10-31), first active date for T8, and the list of files opened (count and max YYYY-MM for each source).
+- Any deviation from this document (for example a reconciliation failure in T1) is written in V44_RESULT.md and is not fixed by re-running with other settings. A failure is reported as BROKEN.
