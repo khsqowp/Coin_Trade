@@ -57,3 +57,13 @@ Exclusion: V11 list, BZ and every Binance TRADIFI_PERPETUAL base (today's contra
 - Parts, 10bp: base 30.0, trend switch only 18.9, crash reversal only 53.9, both 38.1. The trend switch hurts in this window.
 - With drifting weights 33.1 (offsets 18.7 / 47.6). Without the best 10 days: 3.1 / 11.9.
 - Picked from a 1,302-configuration grid plus walk-forward designs.
+
+## Rotation convention reconciliation, SEEN (2023-11..2026-11, F12 wording: three offsets a third each, drifting weights, next-open fill, flat start)
+| | 10bp | 20bp |
+|---|---|---|
+| CAGR | 49.8% | 35.2% |
+| MDD | 44.8% | 45.9% |
+| BTC plus half the sleeve | 41.7% | 34.7% |
+| BTC hold CAGR | 19.2% | |
+
+Earlier figures differ because of convention: constant daily weights with close fill 16.7% (V14-A), mean of per-offset CAGRs 39.8% (old scorer headline, now secondary), 52.1% in the order-level simulator (it kept the gold tokens PAXG and XAUT). Over 2020-03..2026-11 the order-level run gave 38.4% (20bp 25.1%) with MDD about 47%, BTC 33.4% with MDD 76.7%; 2022..2023-10 was -5% (20bp -14%). The window overlaps rule selection, so none of this is evidence of future return. F13_seen.json still holds mean-of-offsets figures.

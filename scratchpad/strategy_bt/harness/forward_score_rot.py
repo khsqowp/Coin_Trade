@@ -213,7 +213,10 @@ def run_all(O, C, F, S, M, anchor, exec_, guard, fee):
         net, aux = run(O, C, F, S, M, anchor, off, fee, exec_, guard)
         rows.append(dict(V.metrics(net, C.index), offset=off, **aux))
         nets.append(net)
-    return rows, np.mean(nets, axis=0)
+    # F12 prereg: three offsets, a third of capital each, sleeves drift; the portfolio is the sum of the sleeve NAVs
+    navs = sum(np.cumprod(1 + n) / len(OFFS) for n in nets)
+    agg = navs / np.r_[1.0, navs[:-1]] - 1
+    return rows, agg, np.mean(nets, axis=0)
 
 
 def prep(panel, level):
@@ -238,13 +241,16 @@ def stats(P, a, b, exec_, guard, keep_daily=False):
     out = {'window': [str(a.date()), str(b.date())], 'exec': exec_, 'guard_close_multiple': guard,
            'btc_hold': V.metrics(btc, dates)}
     for name, fee in FEE.items():
-        rows, avg = run_all(sl['O'], sl['C'], sl['F'], sl['sig'], sl['M'], a, exec_, guard, fee)
-        block = {'cagr_mean_offsets': float(np.mean([r['cagr'] for r in rows])),
-                 'mdd_mean_offsets': float(np.mean([r['mdd'] for r in rows])),
-                 'avg_net': V.metrics(avg, dates), 'per_offset': rows,
-                 'btc_plus_half_sleeve': V.metrics(0.5 * btc + 0.5 * avg, dates)}
+        rows, agg, avg = run_all(sl['O'], sl['C'], sl['F'], sl['sig'], sl['M'], a, exec_, guard, fee)
+        head = V.metrics(agg, dates)
+        block = {'headline': 'summed drifting sleeves (offsets a third each)',
+                 'cagr': head['cagr'], 'mdd': head['mdd'], 'sleeves_summed': head, 'per_offset': rows,
+                 'btc_plus_half_sleeve': V.metrics(0.5 * btc + 0.5 * agg, dates),
+                 'secondary_cagr_mean_offsets': float(np.mean([r['cagr'] for r in rows])),
+                 'secondary_mdd_mean_offsets': float(np.mean([r['mdd'] for r in rows])),
+                 'secondary_avg_net_constant_mix': V.metrics(avg, dates)}
         if keep_daily:
-            block['daily_net_avg'] = {str(d.date()): float(x) for d, x in zip(dates, avg)}
+            block['daily_net_avg'] = {str(d.date()): float(x) for d, x in zip(dates, agg)}
         out[name] = block
     return out
 
@@ -464,7 +470,7 @@ def seen():
     for name in ('F12', 'F13'):
         for fee in FEE:
             s = res[name][fee]
-            print(name, fee, 'cagr_mean_offsets %.4f' % s['cagr_mean_offsets'], 'mdd_mean_offsets %.4f' % s['mdd_mean_offsets'],
+            print(name, fee, 'cagr_sleeves_summed %.4f' % s['cagr'], 'mdd %.4f' % s['mdd'],
                   'btc_cagr %.4f' % res[name]['btc_hold']['cagr'], flush=True)
     print('written', path, flush=True)
 
@@ -531,8 +537,8 @@ def selfcheck():
                                        'cagr20': float(np.mean([r['cagr'] for r in f20_rows])),
                                        'cagr10_offsets': [round(r['cagr'], 4) for r in f10_rows]}
         for exec_ in ('close', 'open'):
-            r10, _ = run_all(O.loc[a:b], C.loc[a:b], F.loc[a:b], sg, m, a, exec_, None, FEE['10bp'])
-            r20, _ = run_all(O.loc[a:b], C.loc[a:b], F.loc[a:b], sg, m, a, exec_, None, FEE['20bp'])
+            r10, _, _ = run_all(O.loc[a:b], C.loc[a:b], F.loc[a:b], sg, m, a, exec_, None, FEE['10bp'])
+            r20, _, _ = run_all(O.loc[a:b], C.loc[a:b], F.loc[a:b], sg, m, a, exec_, None, FEE['20bp'])
             rep[f'{level}_drift_{exec_}'] = {'cagr10': float(np.mean([r['cagr'] for r in r10])),
                                              'cagr20': float(np.mean([r['cagr'] for r in r20])),
                                              'cagr10_offsets': [round(r['cagr'], 4) for r in r10]}
