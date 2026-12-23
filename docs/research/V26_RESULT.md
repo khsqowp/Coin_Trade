@@ -12,3 +12,12 @@ Verdict: no survivor in any family (24 + 24 + 21 = 69 configurations). Prereg `V
 - A: `A_L14_LS_V30` and `A_L14_LS_V90` have uncorrected bootstrap p about 0.02; Bonferroni p = 1.0 over 89 trials.
 - Deviations: the fourth catalog leader is not run (its module loads later data); Donchian uses equal sizing; Dual Thrust long leg only; funding 1x at both costs; no Bonferroni statistic for B and C; 215 missing funding days in some volume-surge cells were treated as zero.
 - The V25 trial count used by A lists family C of V25 as 0 trials, which may understate the multiplicity correction.
+
+## Addendum after the audit (`V26_AUDIT.md`)
+
+- A and B reproduce from scratch; no error found that changes their verdict.
+- C depends on the benchmark, and the prereg wording does not settle it. The runner compares with BTC hold before fees and funding. Against a BTC perpetual hold that pays funding, four Donchian configurations (`don_lb60`, `don_lb80`, `don_h30`, `don_y05`) pass every cell and the neighbour rule. Against it gross, none does.
+- Verdict kept at no survivor: the real alternative to these rules is holding spot BTC, which pays no funding (the convention of the F15/F16 amendment A1), and that is the gross figure less one entry fee. The choice was made after seeing the results, so it is stated here.
+- The four configurations also lose money in the check half (they only lose less than BTC), and Donchian70 on a point-in-time universe already failed on later data (V11). Nothing is frozen for forward observation.
+- C's funding was added after the fact and did not reduce position size; in cash, `don_h30` select CAGR is 1.78, not 2.14.
+- Trial count: V25 family C ran 24 configurations, not 0, so V26-A's total is 113, not 89. No conclusion changes.
