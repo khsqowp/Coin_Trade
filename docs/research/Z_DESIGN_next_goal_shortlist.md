@@ -60,3 +60,7 @@ Short-volume ratio, BVOL variance premium, SEC accruals, House PTR drift, trade-
 ## Update 2026-12-23 13:55 KST (main thread)
 
 Hypothesis 2 (spot-perp basis dislocation) is no longer blocked: the DEV spot rebuild and the cluster N_eff were computed after this note was written, see L1R3B_NEFF.md (commit 0d5744c). Result NOT_POWERED: 563 events in K = 16 burst clusters (BNB 518, concentrated on 11-02 and 11-03), clustered MDE 73 bp against a 12 bp cost hurdle, 595 clusters would be needed. Rank 2 should be read as closed on the current DEV window, reopened only by a longer spot history or forward collection.
+
+## Corrections 2026-12-23 (from Z_DESIGN_FACTCHECK_A.md, main thread)
+
+1. The leverage figure L about 0.56 is carried over from E3 and is overstated; E8 gives 0.36 for the A3-style structure and A4 spot notional is about 0.497 of equity (D2). Equity returns derived from it are about 0.55 to 0.64 times the E3 figures. 2. ETH binary trend: -18.1 in the E3 text, -18.0 in the E3 table (rounding). 3. Maker lever sizes here are for both legs; fee_levers covers the perp leg only. 4. The statement that buying data needs approval comes from E3 only; the ranking is a judgement, not a result.
