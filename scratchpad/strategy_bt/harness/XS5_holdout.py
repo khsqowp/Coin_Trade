@@ -3,6 +3,7 @@ import json, os, sys, time; sys.dont_write_bytecode = True
 from multiprocessing import Pool
 HH = os.path.dirname(os.path.abspath(__file__)); W, OLD, MODE = sys.argv[1], sys.argv[2], sys.argv[3]
 sys.path.insert(0, HH + "/m2_job"); import numpy as np, engine as E
+NN = int(os.environ.get("NN", 300))
 START, END, PAR = np.datetime64("2023-11-01"), np.datetime64("2026-11-30"), np.datetime64("2023-09-30")
 def save(n, d): json.dump(d, open(f"{W}/{n}.json", "w"), indent=1); print(n, json.dumps(d), flush=True)
 def mdd(x): v = np.r_[0, np.cumsum(x)]; return float(np.exp((v - np.maximum.accumulate(v)).min()) - 1)
@@ -73,6 +74,6 @@ if __name__ == "__main__":
     save("m5_m3", dict(total=float(np.exp(y.sum())), btc=float(np.exp(bt.sum())), mdd=mdd(y), excess_log=float((y - bt).sum()), year=years(Dh, y)))
     np.savez_compressed(W + "/m5_oos.npz", days=Dh.astype(int), strategy=x, btc=bt, frozen=fx, m3=y)
     workers = max(1, min(os.cpu_count(), int(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 6e9)))
-    with Pool(workers) as p: V = list(p.imap_unordered(null, range(300)))
-    pn = float((1 + sum(v >= x.sum() for v in V)) / 301); cr["H7_selection_null"] = pn <= .05; save("m5_nulls", dict(n=300, p_selection=pn, strategy_log=float(x.sum()), q=np.quantile(V, [.05, .5, .95]).tolist()))
+    with Pool(workers) as p: V = list(p.imap_unordered(null, range(NN)))
+    pn = float((1 + sum(v >= x.sum() for v in V)) / (NN + 1)); cr["H7_selection_null"] = pn <= .05; save("m5_nulls", dict(n=NN, p_selection=pn, strategy_log=float(x.sum()), q=np.quantile(V, [.05, .5, .95]).tolist()))
     res["criteria"] = {k: bool(v) for k, v in cr.items()}; res["verdict"] = "CONFIRMED_CANDIDATE" if all(cr.values()) else "NOT_CONFIRMED"; res["secs"] = time.time() - t0; save("m5_results", res)
