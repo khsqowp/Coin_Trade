@@ -22,3 +22,16 @@
 | Sharpe | 1.46 | -0.11 |
 
 Verdict REJECT. The D1 result depends on a coin list chosen after the fact. The gap mixes survivorship with a different mix of coins; the split is being audited. Round 1-16 long-only studies use the same fixed list, so their figures are suspect; only donchian70 has been tested here (V13 tests the champion).
+
+## V11 audit (independent) and correction
+- The REJECT reproduces (CAGR -12.1%, 131 trades). No bug found: archive and API closes agree, no look-ahead, excluded list holds no crypto.
+- Correction: the fixed-list figure is overstated. One of the 45 coins has no funding file in the archive, so 518 settlements were charged as zero. On the 44 coins with complete data the fixed list gives CAGR +59.7%, not +68.3%.
+- Gap split on 2023-11..2026-11: fixed 44 +59.7%; point-in-time among coins still trading at the end -5.1%; full point-in-time -12.1%. So about 90% of the gap comes from which coins were on the list and about 10% (7 points) from delisted coins. The first part mixes the hindsight list with monthly turnover of the universe; separating them would need another run.
+
+## V13: volume-surge champion on a point-in-time universe (V13_PREREG)
+| 2023-11..2026-11 | fixed 45 | point-in-time | BTC hold |
+|---|---|---|---|
+| CAGR | +38.0% | -8.5% (-10.5% at twice the cost) | +18.4% |
+| MDD | 54.8% | 88.2% | |
+
+Verdict REJECT. Parity passed on the fixed list (CAGR 62.6 against 62.4). Not independently audited.
