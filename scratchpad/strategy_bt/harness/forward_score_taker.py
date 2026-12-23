@@ -284,6 +284,8 @@ def selfcheck():
                       'prereg_rule_exit_days': int(sum(r['exits'].sum() for r in res_r.values()) // len(res_r)),
                       'prereg_rule_gap_days': int(res_r['next_open']['gaps'].sum()),
                       'checks': rows}, indent=1, default=float), flush=True)
+    if d1 >= 1e-9:  # the V42 rule must reproduce its stored results; the prereg rule differs by design
+        sys.exit(1)
 
 
 def classes_map():

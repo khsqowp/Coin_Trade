@@ -131,6 +131,8 @@ def selfcheck():
                                                 'match': bool(abs(dc) < 1e-9 and abs(dm) < 1e-9)}
     print(json.dumps({'span': [str(V25.ANCHOR.date()), str(TRAIN_END.date())], 'all_match': all(v['match'] for v in checks.values()),
                       'checks': checks}, indent=1), flush=True)
+    if not all(v['match'] for v in checks.values()):
+        sys.exit(1)
 
 
 def write_record(name, rec, stamp):
@@ -210,6 +212,8 @@ def mechanics():
     checks['sim_finite_both_rules'] = all(
         np.isfinite(rule_returns(c, O, C, F, M, C.index[0], BP['20bp'])).all() for c in (CORE, SLEEVE))
     print(json.dumps({'checks': checks, 'all_pass': all(checks.values())}, indent=1), flush=True)
+    if not all(checks.values()):
+        sys.exit(1)
 
 
 def main():

@@ -290,6 +290,8 @@ def _get(url, params):
                 data = json.loads(r.read())
             break
         except Exception as e:
+            if getattr(e, "code", None) in (403, 429):  # refusal or rate limit: stop, no retry
+                raise RuntimeError(f"HTTP {e.code} from Binance, stopping: {full}")
             err = e
             time.sleep(2 ** attempt)
     else:
@@ -614,7 +616,7 @@ def main():
     sc = selfcheck()
     LOG.write_text(json.dumps(sc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     if args.selfcheck:
-        return
+        sys.exit(0 if all(sc[r]["status"] == "PASS" for r in RULES) else 1)
     try:
         doc = forward(args.as_of, sc)
         guard_write(doc)

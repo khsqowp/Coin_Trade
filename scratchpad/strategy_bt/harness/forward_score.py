@@ -71,6 +71,8 @@ def get(url, params):
                 data = json.loads(r.read())
             break
         except urllib.error.HTTPError as e:  # Binance -1121 "Invalid symbol": the symbol has no bars (not a fetch error)
+            if e.code in (403, 429):  # refusal or rate limit: stop the run, no retry
+                raise RuntimeError(f"HTTP {e.code} from Binance, stopping: {full}")
             body = json.loads(e.read() or b"{}") if e.code == 400 else {}
             if body.get("code") == -1121:
                 data = body

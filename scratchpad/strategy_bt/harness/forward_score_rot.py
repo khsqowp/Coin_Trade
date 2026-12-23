@@ -310,6 +310,8 @@ def selfcheck_f14():
         checks[f'{bp}bp'] = {'engine': round(got, 4), 'v14_b_fix2': ref, 'diff_pp': round((got - ref) * 100, 2),
                              'within_2pp': bool(abs(got - ref) <= 0.02)}
     print(json.dumps({'window': [a, b], 'exclusion_names': len(excl), 'checks': checks}, indent=1, default=float), flush=True)
+    if not all(v['within_2pp'] for v in checks.values()):
+        sys.exit(1)
 
 
 def write(path, obj):
@@ -320,6 +322,10 @@ def last_complete_day():
     return pd.Timestamp(dt.datetime.now(dt.timezone.utc).date()) - pd.Timedelta(days=1)
 
 
+class StopFetch(Exception):
+    pass
+
+
 def _get(path, params):
     url = FAPI + path + ('?' + urllib.parse.urlencode(params) if params else '')
     err = None
@@ -328,6 +334,8 @@ def _get(path, params):
             with urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': UA}), timeout=30) as r:
                 return json.loads(r.read())
         except Exception as e:  # backoff, then the caller records the failure
+            if getattr(e, 'code', None) in (403, 429):  # refusal or rate limit: stop the fetch, no retry
+                raise StopFetch(f'HTTP {e.code} on {path}')
             err = e
             time.sleep(2 * (k + 1))
     raise err
@@ -344,11 +352,14 @@ def _fetch_all(end):
                   and s.get('quoteAsset') == 'USDT' and s.get('status') == 'TRADING')
     start_ms = int(pd.Timestamp('2026-12-01').value // 10 ** 6)
     end_ms = int((end + pd.Timedelta(days=1)).value // 10 ** 6) - 1
-    errors = []
+    errors, stopped = [], None
     for s in syms:
         try:
             kl = _get('/fapi/v1/klines', {'symbol': s, 'interval': '1d', 'startTime': start_ms, 'endTime': end_ms, 'limit': 1000})
             fr = _get('/fapi/v1/fundingRate', {'symbol': s, 'startTime': start_ms, 'endTime': end_ms, 'limit': 1000})
+        except StopFetch as e:
+            stopped = str(e)
+            break
         except Exception as e:
             errors.append({'symbol': s, 'error': str(e)[:200]})
             continue
@@ -358,8 +369,11 @@ def _fetch_all(end):
             pd.DataFrame([(int(x['fundingTime']), x['fundingRate']) for x in fr], columns=['ts', 'rate']).to_csv(FWD / 'funding' / f'{s}.csv', index=False)
         time.sleep(0.05)
     write(FWD / 'MANIFEST.json', {'fetched_utc': dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds'),
-                                  'through_day': str(end.date()), 'symbols_requested': len(syms), 'errors': errors})
-    print(f'fetched {len(syms) - len(errors)} of {len(syms)} symbols through {end.date()}, errors {len(errors)}', flush=True)
+                                  'through_day': str(end.date()), 'symbols_requested': len(syms), 'errors': errors,
+                                  'stopped': stopped})
+    print(f'fetched {len(syms) - len(errors)} of {len(syms)} symbols through {end.date()}, errors {len(errors)}, stopped {stopped}', flush=True)
+    if stopped:
+        sys.exit(2)
 
 
 def fetch(end):
@@ -413,6 +427,8 @@ def refusal(end):
     if not man_p.exists():
         return 'no fetch manifest'
     man = json.loads(man_p.read_text(encoding='utf-8'))
+    if man.get('stopped'):
+        return f"last fetch stopped: {man['stopped']}"
     if man.get('errors'):
         return f"last fetch had {len(man['errors'])} error entries"
     if man.get('through_day') != str(end.date()):
@@ -565,6 +581,8 @@ def selfcheck():
         checks[label] = {'diff10': round(d10, 5), 'diff20': round(d20, 5), 'match': bool(abs(d10) <= tol and abs(d20) <= tol)}
     print(json.dumps({'window': [str(a.date()), str(b.date())], 'engine': rep, 'checks': checks,
                       'f10_stored_artefacts': selfcheck_f10()}, indent=1, ensure_ascii=False, default=float), flush=True)
+    if not all(v['match'] for v in checks.values() if isinstance(v, dict)):
+        sys.exit(1)
 
 
 def main():
