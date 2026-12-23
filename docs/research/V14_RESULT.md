@@ -41,3 +41,13 @@ V14-A with BTC plus half the sleeve: 27.1% / 21.2%. Both remain not rejected und
 
 ## F13 descriptive run, SEEN
 Next-open fill, 2023-11..2026-11: F12 CAGR 43.2% MDD 44.7%; F13 (short guard) 39.3% MDD 49.4%. The guard did not reduce drawdown here. The rule stays as frozen. These figures use the drifting-weight convention with a list that still included BZUSDT.
+
+## Final correction: every TRADIFI contract excluded (these figures replace all earlier V14 figures)
+
+| 2023-11..2026-11 CAGR | 10bp | 20bp |
+|---|---|---|
+| V14-A baseline | +16.7% | +6.1% |
+| V14-B design C | +38.1% | +23.3% |
+| BTC hold | +19.2% | |
+
+Exclusion: V11 list, BZ and every Binance TRADIFI_PERPETUAL base (today's contract types applied to history), 268 names. V14-A alone is below BTC; with BTC plus half the sleeve 25.3% / 19.4%, so the prereg rule still does not reject it. V14-B moved 27.1 to 31.4 to 38.1% as the list was corrected, so it is sensitive to universe membership. V11 and V13 were not rerun with this list.
