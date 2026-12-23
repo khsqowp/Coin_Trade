@@ -83,3 +83,17 @@ Commands and outputs (server):
 - `sha256sum` manifest over 116 files.
 
 Not checked: OKX and Bybit inverse paths beyond the probes above; BitMEX REST; Deribit full history; the .part file mentioned in D5 (not inspected).
+
+## 6. Addendum: BitMEX REST funding fetch (coordinator request, 2026-12-23)
+
+- Request: `GET https://www.bitmex.com/api/v1/funding?symbol=XBTUSD&count=500&start=N&reverse=false` with startTime 2016-05-01 and endTime 2020-01-01 (exclusive), then the same for ETHUSD. Script `scripts/research/E6_fetch_bitmex_funding.sh`, log `E6_dl/bitmex_funding/fetch.log`.
+- Result: HTTP 403 on the first request for XBTUSD and for ETHUSD. Body is a CloudFront HTML page, "ERROR: The request could not be satisfied. Request blocked." Per the stop rule (401/403/429), the fetch stopped. No funding rows were obtained.
+- A plain request with `count=1&reverse=true` also returned 403, so the block is not caused by the window parameters. I did not change user-agent, IP path, or retry patterns to get past it, because that would be evading a block.
+- Therefore: no BitMEX funding rows, no manifest, no quality checks, no overlap check with the account log. Nothing past 2019-12-31 was read.
+
+Descriptive power update (no data, so no coverage numbers):
+- Funding-regime coverage added by 2016-05..2019-12 (2016-17 bull, 2018 bear, 2019 low funding): unknown. It cannot be measured without the series.
+- Share of days above break-even: not computable. For reference only, a flat 0.0001 per 8h baseline (3 settlements per day) gives 0.0003 per day, or 10.95% per year gross per unit notional. This is an assumption, not an observed level. The D2 break-even of 0.00004 per day was derived for Binance, not BitMEX.
+- Transfer risk: XBTUSD is an inverse, BTC-margined contract with a different margin profile. Its funding is not Binance funding. A BitMEX carry test would be a new venue with its own collateral, liquidation, and cost model.
+
+Verdict update: NOT worth building a pre-registered BitMEX-style carry test on 2016-05..2019-12 yet. The only reachable funding source is blocked, and the regime question cannot be answered without the data. No E6_PREREG_DRAFT.md was written. Revisit only if a funding source is obtained by an approved route (a different access path would need the user's or coordinator's OK).
