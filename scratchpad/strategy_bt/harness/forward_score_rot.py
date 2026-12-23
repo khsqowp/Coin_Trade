@@ -27,6 +27,7 @@ import pandas as pd
 HARNESS = Path(__file__).resolve().parent
 sys.path.insert(0, str(HARNESS))
 import V12_mom as V  # noqa: E402  frozen helpers: read_zip, perp, target, metrics, run_all, EXCL
+import V14_B as B  # noqa: E402  frozen V14-B design C engine (sim, run, phase_avg, stats)
 
 TD = Path(os.environ['TRADING_DATA_DIR'])
 CR = TD / 'external/crypto'
@@ -45,7 +46,8 @@ ARCH_END = pd.Timestamp('2026-11-30')
 SEEN_WIN = (pd.Timestamp('2023-11-01'), pd.Timestamp('2026-11-30'))
 PREREG = {'F10': 'docs/research/F10_PREREG_forward_five_rules.md',
           'F12': 'docs/research/F12_PREREG_forward_rotation.md',
-          'F13': 'docs/research/F13_PREREG_forward_rotation_short_guard.md'}
+          'F13': 'docs/research/F13_PREREG_forward_rotation_short_guard.md',
+          'F14': 'docs/research/F14_PREREG_forward_design_c.md'}
 
 
 def _v11_sets():
@@ -216,6 +218,48 @@ def stats(P, a, b, exec_, guard, keep_daily=False):
     return out
 
 
+def f14_run(C, Q, F, drop):
+    """V14-B design C on the V12 PIT universe. drop(sym) removes a name from the universe only (its volume set to NaN)."""
+    C = C.loc[:, C.notna().any()]
+    Q, F = Q[C.columns].copy(), F[C.columns]
+    Rt = C.pct_change(fill_method=None).fillna(0.0)
+    mom = {L: C / C.shift(L) - 1 for L in (B.L_BASE, B.L_TREND, B.L_CRASH)}
+    btc = C['BTCUSDT']
+    up = (btc / btc.rolling(B.SMA_N, min_periods=B.SMA_N).mean() - 1 > 0).to_numpy()
+    crash = (btc.pct_change(14, fill_method=None) < B.CRASH_THR).to_numpy()
+    Q[[c for c in Q.columns if drop(c)]] = np.nan
+    pit = V.pit_mask(C, Q)
+    return B.run(C, F, Rt, mom, up, crash, pit), Rt['BTCUSDT']
+
+
+def f14_stats(panel, end):
+    _O, C, Q, F, _FO = panel
+    contracts = json.loads((FWD / 'contract_types.json').read_text(encoding='utf-8'))
+    runs, btc_r = f14_run(C, Q, F, lambda c: contracts.get(c) != 'PERPETUAL')
+    a = FIRST_EVIDENCE
+    btc_w = btc_r.loc[a:end]
+    out = {'window': [str(a.date()), str(end.date())], 'btc_hold': B.stats(btc_w)}
+    for bp in (10, 20):
+        cagr, avg, rows = B.phase_avg(runs, f'net{bp}', (a, end))
+        mix_cagr = B.stats(0.5 * btc_w + 0.5 * avg.reindex(btc_w.index))['CAGR']
+        out[f'{bp}bp'] = {'sleeve_phase_avg_cagr': cagr, 'btc_plus_half_sleeve_cagr': mix_cagr,
+                          'pass': bool(cagr > 0 and mix_cagr >= out['btc_hold']['CAGR']), 'per_phase': rows}
+    return out
+
+
+def selfcheck_f14():
+    C, Q, F, _FO = V.load_panels()
+    excl = set(json.loads((TD / 'cache/v14_20261223/B_fix2/exclusion_list.json').read_text(encoding='utf-8'))['union'])
+    runs, _btc = f14_run(C, Q, F, lambda c: c.endswith('USDT') and c[:-4] in excl)
+    a, b = B.REPORT_WIN
+    checks = {}
+    for bp, ref in ((10, 0.381), (20, 0.233)):
+        got = B.phase_avg(runs, f'net{bp}', (a, b))[0]
+        checks[f'{bp}bp'] = {'engine': round(got, 4), 'v14_b_fix2': ref, 'diff_pp': round((got - ref) * 100, 2),
+                             'within_2pp': bool(abs(got - ref) <= 0.02)}
+    print(json.dumps({'window': [a, b], 'exclusion_names': len(excl), 'checks': checks}, indent=1, default=float), flush=True)
+
+
 def write(path, obj):
     path.write_text(json.dumps(obj, indent=1, ensure_ascii=False, default=float), encoding='utf-8')
 
@@ -244,6 +288,7 @@ def fetch(end):
         print('no day after the archive end is complete yet; nothing to fetch', flush=True)
         return
     ex = _get('/fapi/v1/exchangeInfo', {})
+    write(FWD / 'contract_types.json', {x['symbol']: x.get('contractType') for x in ex['symbols']})
     syms = sorted(s['symbol'] for s in ex['symbols'] if s.get('contractType') == 'PERPETUAL'
                   and s.get('quoteAsset') == 'USDT' and s.get('status') == 'TRADING')
     start_ms = int(pd.Timestamp('2026-12-01').value // 10 ** 6)
@@ -268,7 +313,8 @@ def fetch(end):
 
 def score(end):
     OUT.mkdir(parents=True, exist_ok=True)
-    P = prep(load(end), 'f12')
+    panel = load(end)
+    P = prep(panel, 'f12')
     print('panel through', P['C'].index[-1].date(), 'columns', P['C'].shape[1], flush=True)
     base = {'label': 'FORWARD', 'as_of_utc': dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds'),
             'last_complete_day': str(end.date()), 'data_through': str(P['C'].index[-1].date()),
@@ -283,6 +329,15 @@ def score(end):
                        **stats(P, FIRST_EVIDENCE, end, 'open', guard, keep_daily=True))
         write(OUT / f'{rule}.json', rec)
         print(rule, rec['status'], 'days', rec['days_recorded'], flush=True)
+    rec = dict(base, rule='F14', prereg=PREREG['F14'], exclusions='contract_type != PERPETUAL',
+               convention='V14-B design C: close-to-close, offsets 0 and 1 averaged, K=12, R=2')
+    if end < FIRST_EVIDENCE:
+        rec.update(status='EMPTY_RECORD', days_recorded=0,
+                   note='no complete forward day yet; evidence starts 2026-12-24, nothing before it counts')
+    else:
+        rec.update(status='OK', days_recorded=len(P['C'].loc[FIRST_EVIDENCE:end]), **f14_stats(panel, end))
+    write(OUT / 'F14.json', rec)
+    print('F14', rec['status'], 'days', rec['days_recorded'], flush=True)
     write(OUT / 'F10.json', dict(base, rule='F10', prereg=PREREG['F10'], status='NOT_IMPLEMENTED', days_recorded=0,
                                  note='five V9 rules not wired: each frozen runner has its own engine, end hardcoded to 2026-11-30, no saved daily NAV. No forward record is produced; see --selfcheck for stored artefacts.'))
     print('F10 NOT_IMPLEMENTED', flush=True)
@@ -360,6 +415,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for flag in ('fetch', 'score', 'selfcheck', 'seen'):
         ap.add_argument('--' + flag, action='store_true')
+    ap.add_argument('--selfcheck-f14', dest='selfcheck_f14', action='store_true')
     a = ap.parse_args()
     if not any(vars(a).values()):
         ap.print_help()
@@ -370,6 +426,8 @@ def main():
         fetch(end)
     if a.selfcheck:
         selfcheck()
+    if a.selfcheck_f14:
+        selfcheck_f14()
     if a.seen:
         seen()
     if a.score:
