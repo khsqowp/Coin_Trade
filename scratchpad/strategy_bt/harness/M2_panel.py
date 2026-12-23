@@ -5,7 +5,10 @@ R = os.environ["TRADING_DATA_DIR"] + "/external/crypto/binance_spot_1h_all" + os
 z = np.load(f"{W}/m1_panel.npz"); c1, q1 = z["c"], z["q"]; A = [str(a) for a in z["assets"]]; d0 = int(z["day0"]); T, N = c1.shape
 man = list(csv.reader(open(f"{R}/MANIFEST.csv")))[1:]; assert all(m[1] == "OK" for m in man)
 files = {}
-for m in man: f = m[0].split("/")[-1]; files.setdefault(f.split("USDT-1h-")[0], []).append(f)
+last_month = str(np.datetime64("1970-01-01", "D") + np.timedelta64(d0 + T - 1, "D"))[:7]
+for m in man:
+    f = m[0].split("/")[-1]
+    if f[-11:-4] <= last_month: files.setdefault(f.split("USDT-1h-")[0], []).append(f)
 c = np.full((T * 6, N), np.nan); px = np.full((3, T * 6, N), np.nan); worst = 0.
 for b in sorted({a.split("#")[0] for a in A}):
     o, cl = np.full(T * 24, np.nan), np.full(T * 24, np.nan)

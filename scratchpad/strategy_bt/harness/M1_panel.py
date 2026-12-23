@@ -14,7 +14,7 @@ def bad(b):
 fr = []
 for m in man:
     f = m[0].split("/")[-1]; b = f.split("USDT-1d-")[0]
-    if bad(b): continue
+    if f[-11:-4] > END[:7] or bad(b): continue          # sealed months are never opened
     with zipfile.ZipFile(f"{R}/zip/{f}") as z: raw = z.read(z.namelist()[0]).decode().splitlines()
     for ln in raw:
         p = ln.split(",")
@@ -23,7 +23,9 @@ d = pd.DataFrame(fr, columns=["s", "day", "o", "c", "qv"]).sort_values(["s", "da
 assert not d.duplicated(["s", "day"]).any() and d.day.max() == (pd.Timestamp(END) - pd.Timestamp(0)).days
 d = d[(d.o > 0) & (d.c > 0)]
 g = d.groupby("s"); gap = g.day.diff(); jump = d.o / g.c.shift()
-d["seg"] = ((gap > 3) | (jump > 3) | (jump < 1 / 3)).groupby(d.s).cumsum()
+odd = (jump > 3) | (jump < 1 / 3)
+print("jumps with no missing day (kept as real returns):", [(a, str(pd.Timestamp(0) + pd.Timedelta(days=int(t)))[:10], float("%.3g" % v)) for a, t, v in zip(d.s[odd & (gap == 1)], d.day[odd & (gap == 1)], jump[odd & (gap == 1)])])
+d["seg"] = ((gap > 3) | (odd & (gap > 1))).groupby(d.s).cumsum()
 d["a"] = d.s + "#" + d.seg.astype(str)
 splits = d[d.seg > 0].groupby("a").day.min()
 d0 = d.day.min(); T = d.day.max() - d0 + 1; A = sorted(d.a.unique()); ix = {a: i for i, a in enumerate(A)}
@@ -38,7 +40,8 @@ for k, a in enumerate(A):                     # resumed lower after a halt: char
     s, n = a.split("#")
     if n != "0":
         p = ix[f"{s}#{int(n) - 1}"]; e = np.flatnonzero(~np.isnan(c[:, p]))[-1]; r = o[np.flatnonzero(~np.isnan(c[:, k]))[0], k] / c[e, p]
-        if 1 / 3 <= r < 1: c[e, p] *= r; print("halt loss charged", a, round(r, 3))
+        cut = (pd.Timestamp("2023-10-31") - pd.Timestamp(0)).days; b = np.flatnonzero(~np.isnan(c[:, k]))[0]
+        if 1 / 3 <= r < 1 and not (d0 + e <= cut < d0 + b): c[e, p] *= r; print("halt loss charged", a, round(r, 3))
 np.savez_compressed(f"{OUT}/m1_panel.npz", o=o, c=c, q=q, assets=np.array(A), day0=d0)
 endd = {a: str(pd.Timestamp(0) + pd.Timedelta(days=int(d0 + np.flatnonzero(~np.isnan(c[:, ix[a]]))[-1])))[:10] for a in A}
 dead = [a for a in A if endd[a] < END]

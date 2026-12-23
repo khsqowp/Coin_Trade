@@ -16,7 +16,9 @@ if MODE == "m1":
     F = E.features(o, c, q, B, days); s, b, ex, *_ = E.walk(F, detail=True); D, x, bt = seg(days[F["q"] >= F["q0"]], s, b, ex)
     save("m5_m1", dict(total=float(np.exp(x.sum())), btc=float(np.exp(bt.sum())), mdd=mdd(x), excess_log=float((x - bt).sum()), year=years(D, x))); sys.exit(0)
 import engine2 as X
-z = np.load(W + "/m2_panel.npz"); c, px, q = z["c"], z["px"], z["q"]; A = [str(a) for a in z["assets"]]; B = A.index("BTC#0")
+z = np.load(W + "/m2_panel.npz"); o2 = np.load(OLD + "/m2_panel.npz"); A = [str(a) for a in z["assets"]]; A0 = [str(a) for a in o2["assets"]]
+order = [A.index(a) for a in A0] + [i for i, a in enumerate(A) if a not in set(A0)]      # old column order first, so ties break as before
+c, px, q = z["c"][:, order], z["px"][:, :, order], z["q"][:, order]; A = [A[i] for i in order]; B = A.index("BTC#0"); assert int(z["day0"]) == int(o2["day0"])
 days = np.datetime64("1970-01-01", "D") + np.arange(len(q)) + np.timedelta64(int(z["day0"]), "D"); assert days[-1] == END and len(X.CFG) == 50688
 def walk(h=1, cost=.002, hair=0., rng=None):
     F = X.features(X.lagpx(px, c, h), c, q, B, days, rng); s, b, ex, picks, qs, tn = E.walk(F, cost=cost, hair=hair, detail=True); return F, F["days"][F["q"] >= F["q0"]], s, b, ex
@@ -30,13 +32,28 @@ def signals(F):
     alt = {n: np.r_[np.zeros(n * 6, bool), rel[n * 6:] > rel[:-n * 6]] for n in (14, 30, 60, 90)}
     up = {m: np.ones(T, bool) if m == 0 else cc[:, B] > np.nan_to_num(X.rmean(cc[:, [B]], m * 6)[:, 0], nan=np.inf) for m in (50, 100, 200, 0)}
     return alt, up
-if __name__ == "__main__":
-    t0 = time.time(); F, D, s, b, ex = walk()
-    old = np.load(OLD + "/results_m2/oos.npz"); od = np.datetime64("1970-01-01", "D") + old["days"].astype("timedelta64[D]")
-    m, mo = D <= PAR, od <= PAR; assert m.sum() == mo.sum() and np.array_equal(D[m], od[mo])
-    diff = float(s[m].sum() - old["strategy"][mo].sum()); par = dict(total_log_new=float(s[m].sum()), total_log_stored=float(old["strategy"][mo].sum()), diff=diff, max_bar_diff=float(np.abs(s[m] - old["strategy"][mo]).max()), bars=int(m.sum()))
+def parity():
+    """Before anything after 2023-10-31 is used: identical panel data, then identical strategy on the truncated panel."""
+    Td = len(o2["q"]); nb = Td * 6; cut = int((PAR - np.datetime64("1970-01-01", "D")).astype(int)) - int(z["day0"]) + 1; n0 = len(A0)
+    eq = lambda a, b: bool(np.array_equal(a, b, equal_nan=True))
+    data = dict(c=eq(c[:cut * 6, :n0], o2["c"][:cut * 6]), px=eq(px[:, :cut * 6 - 1, :n0], o2["px"][:, :cut * 6 - 1]), q=eq(q[:cut, :n0], o2["q"][:cut]), no_new_history=bool(np.isnan(c[:cut * 6, n0:]).all()))
+    diff_assets = [A[i] for i in range(n0) if not eq(c[:cut * 6, i], o2["c"][:cut * 6, i])][:20]
+    old = np.load(OLD + "/results_m2/oos.npz"); F = X.features(X.lagpx(px[:, :nb], c[:nb], 1), c[:nb], q[:Td], B, days[:Td]); s, b, ex, *_ = E.walk(F, detail=True); D = F["days"][F["q"] >= F["q0"]]
+    od = np.datetime64("1970-01-01", "D") + old["days"].astype("timedelta64[D]"); m, mo = D <= PAR, od <= PAR; assert m.sum() == mo.sum() and np.array_equal(D[m], od[mo])
+    par = dict(data=data, differing_assets=diff_assets, diff=float(s[m].sum() - old["strategy"][mo].sum()), max_bar_diff=float(np.abs(s[m] - old["strategy"][mo]).max()), bars=int(m.sum()))
     save("m5_parity", par)
-    if not abs(diff) < .02: print("PARITY FAIL, holdout not computed"); sys.exit(3)
+    if not (all(data.values()) and par["max_bar_diff"] < 1e-6): print("PARITY FAIL, holdout not computed"); sys.exit(3)
+    return old
+def btc_gates(F, D, b):
+    """Secondary: BTC held only while gate g is on, five gates averaged."""
+    ta = np.flatnonzero(F["q"] >= F["q0"]); R = []; L = []
+    for g in range(1, 6):
+        leg = F["gate"][g, ta - 1].astype(float); L.append(leg)
+        R.append(np.where(leg > 0, np.log1p(F["ret"][ta, B].astype(float)), 0.) + np.log(1 - .002 * np.abs(np.diff(np.r_[0., leg]))))
+    nv = np.mean([np.exp(np.cumsum(r)) for r in R], 0); gx = np.diff(np.log(np.r_[1., nv])); _, gh, gb = seg(D, gx, b, np.mean(L, 0))
+    save("m5_btc_gates", dict(total=float(np.exp(gh.sum())), btc=float(np.exp(gb.sum())), mdd=mdd(gh), excess_log=float((gh - gb).sum())))
+if __name__ == "__main__":
+    t0 = time.time(); old = parity(); F, D, s, b, ex = walk(); btc_gates(F, D, b)
     Dh, x, bt = seg(D, s, b, ex); e = x - bt; de = X.daily(e); yx, yb = years(Dh, x), years(Dh, bt); yr = Dh.astype("datetime64[Y]").astype(int) + 1970; ey = {int(k): float(e[yr == k].sum()) for k in np.unique(yr)}
     with Pool(3) as p: st = dict(zip(("cost40", "lag4h", "end_loss10"), p.map(stress, (dict(cost=.004), dict(h=4), dict(hair=.1)))))
     pg = E.boot_p(de, np.random.default_rng(53)); down = [k for k, v in yb.items() if v < 0]
@@ -55,7 +72,7 @@ if __name__ == "__main__":
     V = [combine(alt[n][ta - 1], up[mm][ta - 1]) for n in alt for mm in up]; nv = np.mean([np.exp(np.cumsum(v[0])) for v in V], 0); m3 = np.diff(np.log(np.r_[1., nv])); _, y, _ = seg(D, m3, b, np.mean([v[1] for v in V], 0))
     save("m5_m3", dict(total=float(np.exp(y.sum())), btc=float(np.exp(bt.sum())), mdd=mdd(y), excess_log=float((y - bt).sum()), year=years(Dh, y)))
     np.savez_compressed(W + "/m5_oos.npz", days=Dh.astype(int), strategy=x, btc=bt, frozen=fx, m3=y)
-    workers = max(1, min(os.cpu_count(), int(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 4.5e9)))
+    workers = max(1, min(os.cpu_count(), int(os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 6e9)))
     with Pool(workers) as p: V = list(p.imap_unordered(null, range(300)))
     pn = float((1 + sum(v >= x.sum() for v in V)) / 301); cr["H7_selection_null"] = pn <= .05; save("m5_nulls", dict(n=300, p_selection=pn, strategy_log=float(x.sum()), q=np.quantile(V, [.05, .5, .95]).tolist()))
     res["criteria"] = {k: bool(v) for k, v in cr.items()}; res["verdict"] = "CONFIRMED_CANDIDATE" if all(cr.values()) else "NOT_CONFIRMED"; res["secs"] = time.time() - t0; save("m5_results", res)

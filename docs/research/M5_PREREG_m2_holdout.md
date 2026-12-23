@@ -19,3 +19,12 @@ Power, stated in advance: three years at tracking volatility near 0.8 detects on
 
 Secondary, reported without gates, all computed in the same single opening: the 50 configurations frozen at 2023-09-29 with no further selection; M1 daily walk-forward; M3 switch rule; per-year table; excess without the best 3 months.
 Contamination: rows 65, 79 and 80 studied a related momentum rotation on 45 coins over 2022 to 2026-10, and tick data from 2026-10-28 was used by other work. So this window is unopened for this rule but not unseen by the project. Trials added: 1 primary. PROVISIONAL, G pass 0.
+
+## Amendments before any 2023-11+ price was read (after independent review, 2026-12-23 16:10 KST)
+
+A1. Excluded by name, not part of the M2 universe: new stable, fiat, gold and wrapped tokens (BFUSD EURI KGST RLUSD RWUSD U USD1 USDE XUSD XAUT BNSOL, plus AEUR already listed) and tokenized stocks and funds listed from 2026-06 with a B suffix. Full list: scratchpad/strategy_bt/harness/XS5_newstable.txt.
+A2. Parity is stricter than written above and runs before the full panel is walked: identical panel data up to 2023-09-30 and strategy bar difference under 1e-6 on the panel truncated at 2023-10-31.
+A3. A price jump above 3x or below 1/3 splits an asset only when at least one day is missing; a jump between consecutive days is a real return. Old splits are unaffected.
+A4. The halt loss is not applied retroactively to a bar before 2023-11-01 because of a resumption after it.
+A5. Files dated after 2026-11 are never opened.
+A6. One more secondary: BTC held only while each of the five M2 gates is on, averaged.
