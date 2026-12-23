@@ -8,11 +8,21 @@ F9_PREREG_forward_funding2d.md, F11_PREREG_forward_btc_short_alts.md). Run by ha
                                                  exit 1 if any check misses its tolerance)
 
 Data: public Binance REST only (fapi / api/v3 klines, fapi fundingRate), generic User-Agent.
-Responses are cached under trading_data/external/crypto/binance_forward/rest/ (key = URL + UTC date).
+Store: trading_data/external/crypto/binance_forward/store/. Closed bars and funding settlements are
+appended once and never rewritten; a refetch of the overlap must equal what is stored. Listing
+snapshots are appended per run. Past days therefore do not change on rerun.
+  - F11 universe: a symbol enters on the run that first sees it (first_seen, never moved); eligibility
+    then uses only stored bars. Today's listing is not a filter for past days.
+  - Held position: closed only on a real delisting (no bars from some day on AND a later listing
+    snapshot shows the symbol gone). A gap day (missing bar, bars resume) keeps the position.
+  - Missing funding is counted per day and written into the record.
+  - Any incomplete fetch, or a record whose overlapping days differ from the stored record, refuses the
+    write; the old file is kept.
 --selfcheck reads the study archives already on disk and the study panels; it fetches nothing.
 Days before 2026-12-24 are warm-up only and never appear in a record.
 """
-import argparse, ast, glob, hashlib, json, os, sys, time, urllib.parse, urllib.request, zipfile
+import argparse, ast, glob, json, os, sys, time, urllib.parse, urllib.request, zipfile
+from datetime import datetime, timezone
 from pathlib import Path
 import numpy as np, pandas as pd
 
@@ -22,7 +32,7 @@ import V8_funding as V8  # frozen F9 signal and engine (read only)
 
 TD = Path(os.environ["TRADING_DATA_DIR"])
 CR = TD / "external/crypto"
-CACHE = CR / "binance_forward"
+STORE = CR / "binance_forward" / "store"
 OUT = TD / "cache/forward"
 FWD_START = pd.Timestamp("2026-12-24")
 LIVE_WARM = pd.Timestamp("2026-06-01")  # warm-up only: F4 needs about 200 closes, F9 about 30 days, F11 90 bars
@@ -34,82 +44,50 @@ PREREG = {"f4": "docs/research/F4_PREREG_forward_btc_gate4.md",
 DAY_MS, HOUR_MS = 86_400_000, 3_600_000
 FEE, MMR, TOP, MIN_BARS, W_LONG, W_SHORT = 0.001, 0.05, 30, 90, 1.0, 0.5
 # forward path only: non-crypto contracts the V11 static list misses (BZUSDT = Brent, TRADIFI_PERPETUAL).
-# The live universe already keeps contractType PERPETUAL only; selfcheck keeps the study list unchanged.
 FWD_EXTRA_EXCL = frozenset({"BZ"})
 F11_START, F11_END, F11_PRE, F11_END_EXCL = pd.Timestamp("2020-04-01"), pd.Timestamp("2026-11-30"), pd.Timestamp("2019-09-01"), pd.Timestamp("2026-12-01")
 SYMS = [str(s) for s in np.load(TD / "ir1_panel_full_20261206.npz")["symbols"]]
+KCOLS = ["t", "open", "high", "low", "close", "qv", "close_time"]
+FCOLS = ["t", "r"]
+RET_COLS = {"ret", "ret_12bp", "btc_ret"}
 RESULTS = []  # (name, ok) for --selfcheck
 
 
-# ---------- data access (public REST, cached) ----------
+def now_ms():
+    return int(time.time() * 1000)
+
+
+def today_str():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+# ---------- REST (public, no key) ----------
 def get(url, params):
     full = url + "?" + urllib.parse.urlencode(params)
-    today = pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%d")
-    path = CACHE / "rest" / (hashlib.sha1((full + today).encode()).hexdigest() + ".json")
-    if path.exists():
-        return json.loads(path.read_text())
     err = None
-    for attempt in range(5):
+    for attempt in range(5):  # transient error or rate limit: back off and retry, then fail the run
         try:
             with urllib.request.urlopen(urllib.request.Request(full, headers={"User-Agent": UA}), timeout=30) as r:
                 data = json.loads(r.read())
             break
-        except Exception as e:  # transient network error or rate limit: back off and retry
+        except urllib.error.HTTPError as e:  # Binance -1121 "Invalid symbol": the symbol has no bars (not a fetch error)
+            body = json.loads(e.read() or b"{}") if e.code == 400 else {}
+            if body.get("code") == -1121:
+                data = body
+                break
+            err = e
+            time.sleep(2 ** attempt)
+        except Exception as e:
             err = e
             time.sleep(2 ** attempt)
     else:
         raise RuntimeError(f"fetch failed after retries: {full}: {err}")
     if isinstance(data, dict) and "code" in data and "msg" in data:  # Binance error body
+        if data.get("code") == -1121:
+            return []  # invalid symbol: no bars
         raise RuntimeError(f"Binance error for {full}: {data}")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data))
     time.sleep(0.05)
     return data
-
-
-def klines(base, path, symbol, interval, start):
-    """Complete bars only (close time already passed). Index: naive UTC open time (normalized for 1d)."""
-    step = DAY_MS if interval == "1d" else HOUR_MS
-    t, rows, now = int(start.value // 10**6), [], int(time.time() * 1000)
-    while True:
-        page = get(base + path, {"symbol": symbol, "interval": interval, "startTime": t, "limit": 1000})
-        rows += page
-        if len(page) < 1000:
-            break
-        t = page[-1][0] + step
-    raw = pd.DataFrame(rows, columns=range(12))
-    raw = raw.iloc[:, [0, 1, 2, 3, 4, 6, 7]]
-    raw.columns = ["t", "open", "high", "low", "close", "close_time", "qv"]
-    raw = raw.astype({"t": "int64", "open": float, "high": float, "low": float, "close": float, "close_time": "int64", "qv": float})
-    raw = raw[raw.close_time < now]
-    raw.index = pd.DatetimeIndex(pd.to_datetime(raw["t"].to_numpy(), unit="ms"))
-    if interval == "1d":
-        raw.index = raw.index.normalize()
-    return raw
-
-
-def funding(symbol, start):
-    t, rows = int(start.value // 10**6), []
-    while True:
-        page = get(FAPI + "/fapi/v1/fundingRate", {"symbol": symbol, "startTime": t, "limit": 1000})
-        rows += page
-        if len(page) < 1000:
-            break
-        t = int(page[-1]["fundingTime"]) + 1
-    return pd.DataFrame({"t": [int(r["fundingTime"]) for r in rows], "r": [float(r["fundingRate"]) for r in rows]})
-
-
-def fund_daily(symbol):
-    f = funding(symbol, LIVE_WARM)
-    if f.empty:
-        return None
-    day = pd.to_datetime(f["t"].to_numpy() // DAY_MS, unit="D")
-    return f.groupby(day)["r"].agg(["sum", "count"])
-
-
-def fapi_symbols():
-    info = get(FAPI + "/fapi/v1/exchangeInfo", {})
-    return {s["symbol"] for s in info["symbols"]}
 
 
 def listed_usdt_perps():
@@ -120,6 +98,129 @@ def listed_usdt_perps():
 
 def last_complete_day():
     return pd.Timestamp.now(tz="UTC").tz_localize(None).normalize() - pd.Timedelta("1D")
+
+
+# ---------- local store (accumulating, staged until the whole run has passed its checks) ----------
+class Store:
+    def __init__(self):
+        self.staged, self.stale = {}, {}
+        fs = STORE / "first_seen.json"
+        self.first_seen = json.loads(fs.read_text()) if fs.exists() else {}
+        sn = STORE / "listing_snapshots.jsonl"
+        self.snapshots = [json.loads(x) for x in sn.read_text().splitlines() if x.strip()] if sn.exists() else []
+        self.snapshot = None
+
+    def frame(self, path, cols):
+        if path in self.staged:
+            return self.staged[path]
+        if path.exists():
+            return pd.read_csv(path)
+        return pd.DataFrame(columns=cols)
+
+    def stage(self, path, df):
+        self.staged[path] = df
+
+    def delisted_by(self, sym, day):
+        """Real delisting evidence: a listing snapshot taken after `day` no longer lists `sym`."""
+        ds = day.strftime("%Y-%m-%d")
+        return any(s["date"] > ds and sym not in s["listed"] for s in self.snapshots)
+
+    def commit(self):
+        for path, df in self.staged.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp")
+            df.to_csv(tmp, index=False)
+            os.replace(tmp, path)
+        STORE.mkdir(parents=True, exist_ok=True)
+        tmp = STORE / "first_seen.json.tmp"
+        tmp.write_text(json.dumps(self.first_seen, indent=1, sort_keys=True))
+        os.replace(tmp, STORE / "first_seen.json")
+        with open(STORE / "listing_snapshots.jsonl", "a") as fh:
+            fh.write(json.dumps(self.snapshot, sort_keys=True) + "\n")
+
+
+def sync_klines(st, market, sym, interval, listed, target):
+    """Closed bars only. Refetch from 3 bars before the stored tail; overlap must match; contiguous fetch;
+    a listed symbol must reach `target` (open ms of the last bar that must exist)."""
+    base, route = (SPOT, "/api/v3/klines") if market == "spot" else (FAPI, "/fapi/v1/klines")
+    step = DAY_MS if interval == "1d" else HOUR_MS
+    old = st.frame(STORE / f"{market}_{interval}" / f"{sym}.csv", KCOLS)
+    t0 = int(LIVE_WARM.value // 10**6) if old.empty else int(old["t"].max()) - 3 * step
+    rows, t, now = [], t0, now_ms()
+    while True:
+        page = get(base + route, {"symbol": sym, "interval": interval, "startTime": t, "limit": 1000})
+        rows += page
+        if len(page) < 1000:
+            break
+        t = int(page[-1][0]) + step
+    fresh = pd.DataFrame([[int(r[0]), float(r[1]), float(r[2]), float(r[3]), float(r[4]), float(r[7]), int(r[6])]
+                          for r in rows if int(r[6]) < now], columns=KCOLS)
+    fresh = fresh.drop_duplicates("t").sort_values("t").reset_index(drop=True)
+    tag = f"{market} {sym} {interval}"
+    if len(fresh) > 1 and (np.diff(fresh["t"].to_numpy()) != step).any():
+        raise RuntimeError(f"{tag}: non-contiguous fetch, refusing")
+    if not old.empty and len(fresh):
+        if fresh["t"].min() > int(old["t"].max()) + step:
+            raise RuntimeError(f"{tag}: fetch does not connect to stored tail, refusing")
+        ov = old.merge(fresh, on="t", suffixes=("_o", "_n"))
+        for c in ("open", "high", "low", "close", "qv"):
+            if (ov[c + "_o"].astype(float) != ov[c + "_n"].astype(float)).any():
+                raise RuntimeError(f"{tag}: stored closed bar revised ({c}), refusing")
+    merged = pd.concat([old, fresh]).drop_duplicates("t", keep="first").sort_values("t").reset_index(drop=True)
+    merged = merged.astype({"t": "int64", "close_time": "int64", "open": float, "high": float, "low": float, "close": float, "qv": float})
+    last_t = int(merged["t"].max()) if len(merged) else None
+    if sym in listed and (last_t is None or last_t < target):
+        raise RuntimeError(f"{tag}: incomplete fetch, last bar {last_t} < {target}, refusing")
+    st.stage(STORE / f"{market}_{interval}" / f"{sym}.csv", merged)
+    return merged
+
+
+def sync_funding(st, sym, listed, last_ms):
+    old = st.frame(STORE / "fund" / f"{sym}.csv", FCOLS)
+    t = int(LIVE_WARM.value // 10**6) if old.empty else int(old["t"].max()) - 2 * 8 * HOUR_MS
+    rows = []
+    while True:
+        page = get(FAPI + "/fapi/v1/fundingRate", {"symbol": sym, "startTime": t, "limit": 1000})
+        rows += [(int(r["fundingTime"]), float(r["fundingRate"])) for r in page]
+        if len(page) < 1000:
+            break
+        t = int(page[-1]["fundingTime"]) + 1
+    fresh = pd.DataFrame(rows, columns=FCOLS).drop_duplicates("t").sort_values("t").reset_index(drop=True)
+    if not old.empty and len(fresh):
+        ov = old.merge(fresh, on="t", suffixes=("_o", "_n"))
+        if (ov["r_o"].astype(float) != ov["r_n"].astype(float)).any():
+            raise RuntimeError(f"funding {sym}: stored settlement revised, refusing")
+    merged = pd.concat([old, fresh]).drop_duplicates("t", keep="first").sort_values("t").reset_index(drop=True)
+    merged = merged.astype({"t": "int64", "r": float})
+    last_t = int(merged["t"].max()) if len(merged) else None
+    if sym in listed and (last_t is None or last_t < last_ms + DAY_MS - 9 * HOUR_MS):
+        raise RuntimeError(f"funding {sym}: incomplete, last settlement {last_t}, refusing")
+    st.stage(STORE / "fund" / f"{sym}.csv", merged)
+    return merged
+
+
+def fund_daily_from(f):
+    if f is None or f.empty:
+        return None
+    day = pd.to_datetime(f["t"].to_numpy() // DAY_MS, unit="D")
+    return f.groupby(day)["r"].agg(["sum", "count"])
+
+
+def settle_expect(f):
+    if len(f) < 3:
+        return 3
+    h = np.median(np.diff(np.sort(f["t"].to_numpy()))) / HOUR_MS
+    return int(round(24 / h)) if h > 0 else 3
+
+
+def missing_settlements(f, active_days, win):
+    """Settlements absent on days where the symbol has bars (counted, written into the record)."""
+    if f is None or f.empty:
+        return 3 * sum(1 for d in win if d in set(active_days))
+    exp = settle_expect(f)
+    cnt = pd.Series(1, index=pd.to_datetime(f["t"].to_numpy() // DAY_MS, unit="D")).groupby(level=0).sum()
+    act = set(active_days)
+    return int(sum(max(0, exp - int(cnt.get(d, 0))) for d in win if d in act))
 
 
 # ---------- F4: BTC/cash by four daily signals (XS6_gate4 formulas, 20 bp in the record) ----------
@@ -211,8 +312,11 @@ def f11_exclusions():
     return ns["EXCL_INDEX"] | ns["EXCL_STABLE_FX"] | ns["EXCL_NONCRYPTO"]
 
 
-def f11_sim(bars, fund_of, start, end, pre, extra_excl=frozenset()):
-    """bars: base -> DataFrame(Open, High, Low, Close, QV) daily. Returns None when the window is empty."""
+def f11_sim(bars, fund_of, start, end, pre, extra_excl=frozenset(), mode="study", allowed=None, evidence=None):
+    """bars: base -> DataFrame(Open, High, Low, Close, QV) daily. Returns None when the window is empty.
+    mode "study": archive replication (a missing bar closes the position, as F11_history.py did).
+    mode "forward": a missing bar keeps the position; only a real delisting closes it (evidence(base, day)).
+    allowed: base -> first day the symbol may enter the universe (forward only)."""
     if start > end:
         return None
     seg = {}
@@ -244,6 +348,8 @@ def f11_sim(bars, fund_of, start, end, pre, extra_excl=frozenset()):
     wide = lambda col: pd.DataFrame({k: seg[k][col].reindex(dall) for k in keys}, index=dall)
     OP, HI, LO, CL, QV = (wide(c) for c in ("Open", "High", "Low", "Close", "QV"))
     HAS = CL.notna()
+    CLF = CL.ffill()  # valuation price across a gap day (forward only)
+    LASTBAR = {k: CL[k].last_valid_index() for k in keys}
     CNT = HAS.cumsum()
     base_of = lambda k: k.split("#")[0]
     rebal = set(pd.date_range(start, end, freq="MS")) | {start}  # window start is an entry day
@@ -253,7 +359,8 @@ def f11_sim(bars, fund_of, start, end, pre, extra_excl=frozenset()):
         prev = d - pd.Timedelta("1D")
         med = QV.loc[d - pd.Timedelta("30D"): prev].median()
         ok = HAS.loc[d] & (CNT.loc[prev] >= MIN_BARS) & med.notna()
-        cand = [k for k in med.index[ok.to_numpy()] if k != "BTC" and base_of(k) not in EXCL and base_of(k) not in extra_excl and k not in stable]
+        cand = [k for k in med.index[ok.to_numpy()] if k != "BTC" and base_of(k) not in EXCL and base_of(k) not in extra_excl and k not in stable
+                and (allowed is None or allowed.get(base_of(k), pd.Timestamp.max) <= d)]
         return list(med[cand].sort_values(ascending=False).index[:TOP])
 
     FUND = {}
@@ -264,25 +371,43 @@ def f11_sim(bars, fund_of, start, end, pre, extra_excl=frozenset()):
             FUND[b] = None if g is None else g.reindex(dall)
         return FUND[b]
 
+    def px_open(d, k):
+        v = OP.at[d, k]
+        return v if v == v else CLF.at[d, k]
+
+    def px_close(d, k):
+        v = CL.at[d, k]
+        return v if v == v else CLF.at[d, k]
+
     sim_days = [d for d in dall if start <= d <= end]
     held, cash = {}, 1.0
     fees = fund_paid = 0.0
     trades = fund_missing = 0
+    fm_day, gap_day = {}, {}
     liq_lo, liq_hi, min_ratio = [], [], (np.inf, None)
     eq_rows, gross_rows = [], []
     for d in sim_days:
-        for k in list(held):  # instrument with no bar today: closed at its last close
+        for k in list(held):
             if not HAS.at[d, k]:
+                if mode == "forward":
+                    if LASTBAR[k] is not None and LASTBAR[k] > d:  # bars resume later: gap, not a delisting
+                        gap_day[d] = gap_day.get(d, 0) + 1
+                        continue
+                    if not (evidence and evidence(base_of(k), d)):
+                        raise RuntimeError(f"{k}: held, no bar on {d.date()} and no delisting evidence; refusing")
                 p = float(CL.loc[: d - pd.Timedelta("1D"), k].dropna().iloc[-1])
                 q = held.pop(k)
                 cash += q * p - FEE * abs(q) * p
                 fees += FEE * abs(q) * p
         if d in rebal:
-            Eo = cash + sum(q * OP.at[d, k] for k, q in held.items())
+            Eo = cash + sum(q * px_open(d, k) for k, q in held.items())
             picks = universe(d)
             tgt = {"BTC": W_LONG * Eo / OP.at[d, "BTC"]}
             for k in picks:
                 tgt[k] = -W_SHORT * Eo / len(picks) / OP.at[d, k]
+            for k in held:
+                if not HAS.at[d, k]:
+                    tgt[k] = held[k]  # gap day: no price to trade at, keep the quantity
             for k in set(held) | set(tgt):
                 dq = tgt.get(k, 0.0) - held.get(k, 0.0)
                 if dq:
@@ -298,17 +423,21 @@ def f11_sim(bars, fund_of, start, end, pre, extra_excl=frozenset()):
             n = g.at[d, "count"] if g is not None else np.nan
             if not (n > 0):
                 fund_missing += 1
+                fm_day[d] = fm_day.get(d, 0) + 1
                 continue
-            pay = q * OP.at[d, k] * g.at[d, "sum"]
+            pay = q * px_open(d, k) * g.at[d, "sum"]
             cash -= pay
             fund_paid += pay
         adv_lo, mm_lo, adv_hi, mm_hi = cash, 0.0, cash, 0.0
         for k, q in held.items():
+            lo = LO.at[d, k] if LO.at[d, k] == LO.at[d, k] else CLF.at[d, k]
+            hi = HI.at[d, k] if HI.at[d, k] == HI.at[d, k] else CLF.at[d, k]
+            pc = px_close(d, k)
             if q > 0:
-                pl, pc = q * LO.at[d, k], q * CL.at[d, k]
-                adv_lo += pl; mm_lo += MMR * abs(pl); adv_hi += pc; mm_hi += MMR * abs(pc)
+                pl = q * lo
+                adv_lo += pl; mm_lo += MMR * abs(pl); adv_hi += q * pc; mm_hi += MMR * abs(q * pc)
             else:
-                ph = q * HI.at[d, k]
+                ph = q * hi
                 adv_lo += ph; mm_lo += MMR * abs(ph); adv_hi += ph; mm_hi += MMR * abs(ph)
         if mm_lo > 0 and adv_lo / mm_lo < min_ratio[0]:
             min_ratio = (adv_lo / mm_lo, d)
@@ -316,13 +445,16 @@ def f11_sim(bars, fund_of, start, end, pre, extra_excl=frozenset()):
             liq_lo.append(d)
         if mm_hi > 0 and adv_hi <= mm_hi:
             liq_hi.append(d)
-        eq = cash + sum(q * CL.at[d, k] for k, q in held.items())
+        eq = cash + sum(q * px_close(d, k) for k, q in held.items())
         eq_rows.append(float(eq))
-        gross_rows.append(float(sum(abs(q * CL.at[d, k]) for k, q in held.items()) / eq))
+        gross_rows.append(float(sum(abs(q * px_close(d, k)) for k, q in held.items()) / eq))
     idx = pd.DatetimeIndex(sim_days)
+    btc_c = CLF["BTC"] if mode == "forward" else CL["BTC"]
     return {"start": start, "eq": pd.Series(eq_rows, index=idx), "gross": pd.Series(gross_rows, index=idx),
-            "btc_close": CL["BTC"].reindex(idx), "btc_open": OP.at[start, "BTC"], "trades": trades, "fees": fees,
-            "fund_paid": fund_paid, "fund_missing": fund_missing, "liq_lo": liq_lo, "liq_hi": liq_hi, "min_ratio": min_ratio}
+            "btc_close": btc_c.reindex(idx), "btc_open": OP.at[start, "BTC"], "trades": trades, "fees": fees,
+            "fund_paid": fund_paid, "fund_missing": fund_missing, "liq_lo": liq_lo, "liq_hi": liq_hi, "min_ratio": min_ratio,
+            "fund_missing_day": pd.Series([fm_day.get(d, 0) for d in idx], index=idx),
+            "gap_held_day": pd.Series([gap_day.get(d, 0) for d in idx], index=idx)}
 
 
 def f11_frame(res):
@@ -331,7 +463,11 @@ def f11_frame(res):
     vals = np.r_[1.0, res["eq"].to_numpy()]
     bc = res["btc_close"].to_numpy()
     prev = np.r_[res["btc_open"], bc[:-1]]
-    return pd.DataFrame({"ret": vals[1:] / vals[:-1] - 1, "btc_ret": bc / prev - 1, "gross": res["gross"].to_numpy()}, index=res["eq"].index)
+    df = pd.DataFrame({"ret": vals[1:] / vals[:-1] - 1, "btc_ret": bc / prev - 1, "gross": res["gross"].to_numpy()}, index=res["eq"].index)
+    if "fund_missing_day" in res:
+        df["fund_missing"] = res["fund_missing_day"].to_numpy()
+        df["gap_held"] = res["gap_held_day"].to_numpy()
+    return df
 
 
 def f11_study_stats(res):
@@ -407,20 +543,37 @@ def f11_archive():
 
 
 # ---------- output ----------
-def write_record(rule, df, last, extra):
+def build_record(rule, df, last, extra):
     n = len(df)
     if n:
         status = f"OK: {n} complete forward day(s), {df.index[0].date()} .. {df.index[-1].date()}"
     else:
         status = f"EMPTY: no complete forward day yet; window starts {FWD_START.date()}, last complete day {last.date()}"
-    rec = {"rule": rule.upper(), "prereg": PREREG[rule], "window_start": str(FWD_START.date()),
-           "last_complete_day": str(last.date()), "days": n, "status": status,
-           "cumulative": {c: float(np.prod(1 + df[c].to_numpy()) - 1) for c in df.columns} if n else {},
-           "daily": [{"date": str(d.date()), **{c: float(v) for c, v in zip(df.columns, row)}}
-                     for d, row in zip(df.index, df.to_numpy())], **extra}
+    return {"rule": rule.upper(), "prereg": PREREG[rule], "window_start": str(FWD_START.date()),
+            "last_complete_day": str(last.date()), "days": n, "status": status,
+            "cumulative": {c: float(np.prod(1 + df[c].to_numpy()) - 1) for c in df.columns if c in RET_COLS} if n else {},
+            "daily": [{"date": str(d.date()), **{c: float(v) for c, v in zip(df.columns, row)}}
+                      for d, row in zip(df.index, df.to_numpy())], **extra}
+
+
+def write_record_guarded(rule, rec):
+    """Refuse (keep the old file) if any recorded day is dropped or differs from the new computation."""
+    path = OUT / f"{rule}.json"
+    if path.exists():
+        old = json.loads(path.read_text())
+        od = {r["date"]: r for r in old.get("daily", [])}
+        nd = {r["date"]: r for r in rec["daily"]}
+        gone = sorted(set(od) - set(nd))
+        if gone:
+            raise RuntimeError(f"{rule}: new record drops recorded day {gone[0]} ({len(gone)}); old file kept")
+        changed = [d for d in sorted(od) if any(od[d][c] != nd[d].get(c) for c in od[d] if c != "date")]
+        if changed:
+            raise RuntimeError(f"{rule}: recorded day {changed[0]} differs from the previous record ({len(changed)} day(s)); old file kept")
     OUT.mkdir(parents=True, exist_ok=True)
-    (OUT / f"{rule}.json").write_text(json.dumps(rec, indent=1))
-    print(f"{rule.upper()}: {status} -> {OUT / (rule + '.json')}", flush=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(rec, indent=1))
+    os.replace(tmp, path)
+    print(f"{rule.upper()}: {rec['status']} -> {path}", flush=True)
 
 
 def check(name, got, want, tol):
@@ -433,46 +586,98 @@ def check(name, got, want, tol):
 # ---------- modes ----------
 def run_live(rules):
     last = last_complete_day()
-    bchk = klines(SPOT, "/api/v3/klines", "BTCUSDT", "1d", LIVE_WARM)
-    if len(bchk) == 0 or bchk.index[-1] != last:
-        raise RuntimeError(f"BTC spot last complete bar is {bchk.index[-1] if len(bchk) else None}, expected {last.date()}")
-    print(f"verified: BTCUSDT spot last complete bar {last.date()} (close time passed); last complete day = {last.date()}", flush=True)
-    if "f4" in rules:
-        k = klines(SPOT, "/api/v3/klines", "BTCUSDT", "1d", LIVE_WARM)
-        df = f4_frame(k.close, last, 0.002)
-        write_record("f4", df[["ret", "btc_ret"]], last, {"cost_bp_per_unit_traded": 20, "source": "spot daily closes"})
+    last_ms = int(last.value // 10**6)
+    run_day = today_str()
+    st = Store()
+    listed = set(listed_usdt_perps())
+    st.snapshot = {"date": run_day, "listed": sorted(listed)}
+    st.snapshots.append(st.snapshot)
+    # 1. fetch and validate everything first; any failure here writes nothing
+    btc = sync_klines(st, "spot", "BTCUSDT", "1d", {"BTCUSDT"}, last_ms)
+    if int(btc["t"].iloc[-1]) != last_ms:
+        raise RuntimeError(f"BTC spot last bar {btc['t'].iloc[-1]} != last complete day {last_ms}")
+    print(f"verified: BTCUSDT spot last complete bar {last.date()}; listed perps {len(listed)}", flush=True)
     if "f9" in rules:
-        days = pd.date_range(LIVE_WARM, last)
-        kl, fu, hr = {}, {}, {}
-        live = fapi_symbols()
-        gone = [s for s in SYMS if s not in live]  # V8 names no longer on fapi: no bars, never eligible (no volume)
-        print(f"F9: {len(SYMS) - len(gone)} of {len(SYMS)} symbols listed on fapi; absent: {gone}", flush=True)
         for s in SYMS:
-            if s in gone:
-                kl[s] = pd.DataFrame({"open": [], "close": [], "volume": []}, dtype=float, index=pd.DatetimeIndex([]))
-                fu[s] = pd.DataFrame({"t": [], "r": []})
-                hr[s] = pd.Series([], dtype=float)
-                continue
-            d1 = klines(FAPI, "/fapi/v1/klines", s, "1d", LIVE_WARM)
-            kl[s] = pd.DataFrame({"open": d1.open, "close": d1.close, "volume": d1.qv})
-            fu[s] = funding(s, LIVE_WARM)
-            h = klines(FAPI, "/fapi/v1/klines", s, "1h", LIVE_WARM)
-            hr[s] = pd.Series(h.open.to_numpy(), index=h["t"].to_numpy() // HOUR_MS)
-        p = assemble_v8(days, SYMS, kl, fu, hr)
-        first = days.get_loc(FWD_START) if FWD_START in days else len(days)
-        df = f9_core(p, SYMS, days, first)
-        write_record("f9", df[["ret", "ret_12bp"]], last, {"cost_bp": [6, 12], "schedules": "two every-second-day schedules, half capital each", "symbols": len(SYMS)})
+            sync_klines(st, "fapi", s, "1d", listed, last_ms)
+            sync_klines(st, "fapi", s, "1h", listed, last_ms + 23 * HOUR_MS)
+            sync_funding(st, s, listed, last_ms)
     if "f11" in rules:
-        bars = {}
-        for sym in listed_usdt_perps():
-            k = klines(FAPI, "/fapi/v1/klines", sym, "1d", LIVE_WARM)
-            if len(k):
-                bars[sym[:-4]] = pd.DataFrame({"Open": k.open, "High": k.high, "Low": k.low, "Close": k.close, "QV": k.qv})
-        res = f11_sim(bars, lambda b: fund_daily(b + "USDT"), FWD_START, last, LIVE_WARM, extra_excl=FWD_EXTRA_EXCL)
-        df = f11_frame(res)
-        ex = {"rebalance": "entry at window start open, then first day of each month", "universe": "top 30 by 30-day median quote volume",
-              "liquidation_monitor": {"cross_5pct_mm_days": len(res["liq_lo"]) if res else 0}}
-        write_record("f11", df, last, ex)
+        for s in sorted(listed):
+            st.first_seen.setdefault(s, run_day)  # discovery: the first run that sees a symbol fixes its entry day
+        for s in sorted(st.first_seen):
+            sync_klines(st, "fapi", s, "1d", listed, last_ms)
+            sync_funding(st, s, listed, last_ms)
+    st.commit()
+    print(f"store committed: {len(st.staged)} file(s) updated", flush=True)
+    # 2. compute records from the store, then guard each write
+    recs, errors = {}, []
+    try:
+        if "f4" in rules:
+            close = pd.Series(btc["close"].to_numpy(float), index=pd.to_datetime(btc["t"].to_numpy() // DAY_MS * DAY_MS, unit="ms"))
+            df = f4_frame(close, last, 0.002)
+            recs["f4"] = build_record("f4", df[["ret", "btc_ret"]], last, {"cost_bp_per_unit_traded": 20, "source": "spot daily closes"})
+        if "f9" in rules:
+            days = pd.date_range(LIVE_WARM, last)
+            kl, fu, hr, active, miss = {}, {}, {}, {}, 0
+            for s in SYMS:
+                d1 = st.frame(STORE / "fapi_1d" / f"{s}.csv", KCOLS)
+                d1 = d1[d1["t"] >= int(LIVE_WARM.value // 10**6)] if len(d1) else d1
+                h1 = st.frame(STORE / "fapi_1h" / f"{s}.csv", KCOLS)
+                f = st.frame(STORE / "fund" / f"{s}.csv", FCOLS)
+                if len(d1) == 0:
+                    kl[s] = pd.DataFrame({"open": [], "close": [], "volume": []}, dtype=float, index=pd.DatetimeIndex([]))
+                    fu[s] = pd.DataFrame({"t": [], "r": []})
+                    hr[s] = pd.Series([], dtype=float)
+                    continue
+                idx = pd.to_datetime(d1["t"].to_numpy() // DAY_MS * DAY_MS, unit="ms")
+                kl[s] = pd.DataFrame({"open": d1["open"].to_numpy(float), "close": d1["close"].to_numpy(float),
+                                      "volume": d1["qv"].to_numpy(float)}, index=idx)
+                kl[s] = kl[s][~kl[s].index.duplicated()]
+                active[s] = [d for d in kl[s].index[kl[s]["volume"] > 0]]
+                fu[s] = f[["t", "r"]] if len(f) else pd.DataFrame({"t": [], "r": []})
+                hr[s] = pd.Series(h1["open"].to_numpy(float), index=h1["t"].to_numpy() // HOUR_MS) if len(h1) else pd.Series([], dtype=float)
+                miss += missing_settlements(f if len(f) else None, active[s], [d for d in days if d >= FWD_START])
+            gone = [s for s in SYMS if len(kl[s]) == 0]
+            print(f"F9: {len(SYMS) - len(gone)} of {len(SYMS)} symbols have stored bars; no bars: {gone}", flush=True)
+            p = assemble_v8(days, SYMS, kl, fu, hr)
+            first = days.get_loc(FWD_START) if FWD_START in days else len(days)
+            df = f9_core(p, SYMS, days, first)
+            recs["f9"] = build_record("f9", df[["ret", "ret_12bp"]], last,
+                                      {"cost_bp": [6, 12], "schedules": "two every-second-day schedules, half capital each",
+                                       "symbols": len(SYMS), "no_bar_symbols": gone, "funding_settlements_missing": miss})
+        if "f11" in rules:
+            bars = {}
+            for s in sorted(st.first_seen):
+                k = st.frame(STORE / "fapi_1d" / f"{s}.csv", KCOLS)
+                if len(k) == 0:
+                    continue
+                idx = pd.to_datetime(k["t"].to_numpy() // DAY_MS * DAY_MS, unit="ms")
+                bars[s[:-4]] = pd.DataFrame({"Open": k["open"].to_numpy(float), "High": k["high"].to_numpy(float),
+                                             "Low": k["low"].to_numpy(float), "Close": k["close"].to_numpy(float),
+                                             "QV": k["qv"].to_numpy(float)}, index=idx).loc[lambda x: ~x.index.duplicated()]
+            allowed = {s[:-4]: pd.Timestamp(v) for s, v in st.first_seen.items()}
+            fund_of = lambda b: fund_daily_from(st.frame(STORE / "fund" / f"{b}USDT.csv", FCOLS))
+            res = f11_sim(bars, fund_of, FWD_START, last, LIVE_WARM, extra_excl=FWD_EXTRA_EXCL, mode="forward",
+                          allowed=allowed, evidence=lambda base, d: st.delisted_by(base + "USDT", d))
+            df = f11_frame(res)
+            ex = {"rebalance": "entry at window start open, then first day of each month", "universe": "top 30 by 30-day median quote volume",
+                  "universe_entry": "first_seen (first run that saw the symbol); eligibility from stored bars only",
+                  "symbols_with_bars": len(bars), "liquidation_monitor": {"cross_5pct_mm_days": len(res["liq_lo"]) if res else 0},
+                  "funding_missing_position_days": int(res["fund_missing"]) if res else 0,
+                  "gap_held_position_days": int(res["gap_held_day"].sum()) if res else 0}
+            recs["f11"] = build_record("f11", df, last, ex)
+    except RuntimeError as e:
+        errors.append(str(e))
+        print(f"REFUSED: {e}", flush=True)
+    for rule, rec in recs.items():
+        try:
+            write_record_guarded(rule, rec)
+        except RuntimeError as e:
+            errors.append(str(e))
+            print(f"REFUSED: {e}", flush=True)
+    if errors:
+        sys.exit(1)
 
 
 def selfcheck(rules):
