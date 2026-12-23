@@ -7,3 +7,7 @@ Costs: M2 stream net of its own 20 bp per side; every switch between legs pays a
 
 Criteria, all required: (1) growth above BTC, stationary bootstrap, 30-day mean block, 20,000 draws, one-sided p <= 0.01; (2) 2022 loss at least 15 points smaller than BTC; (3) smaller maximum drawdown on 4-hour marks; (4) above BTC at 40 bp, at four-hour lag and with 10 percent extra end-of-life loss; (5) above BTC without the best calendar year; (6) at least 12 of the 16 variants above BTC on their own.
 If all pass, the rule is frozen and data after 2023-10-31 opens once. If any fails, REJECT and that data stays closed. Trials added: 16. PROVISIONAL, G pass 0.
+
+## Defect and rerun (2026-12-23 15:46 KST)
+
+The first run is void. BTC has no price in the very first bar, so the relative-strength series was NaN and the switch never turned on: rotation share 0.0 and identical results for every n. That run measured gated BTC only (11.9x, p 0.33). The rule and criteria above are unchanged; the series now starts at the first BTC price, and the check fails unless each switch is on between 5 and 95 percent of the time. The void output is kept as m3_results_VOID_switch_never_on.json.

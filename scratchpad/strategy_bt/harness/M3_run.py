@@ -6,7 +6,7 @@ def signals(F, c):
     md = E.roll(R.q, 30, np.median); med = np.full(c.shape, np.nan); med[6:] = np.repeat(md, 6, 0)[:-6]; med[:, B] = np.nan; live = ~np.isnan(c); live[1:] &= live[:-1]
     idx = np.zeros(T)
     for k in range(1, T): v = np.where(live[k], np.nan_to_num(med[k - 1]), 0); u = np.argsort(-v)[:20]; u = u[v[u] > 0]; idx[k] = np.log1p(lr[k, u].mean()) if len(u) else 0
-    rel = np.cumsum(idx) - np.log(c[:, B] / c[0, B]); alt = {n: np.r_[np.zeros(n * 6, bool), rel[n * 6:] > rel[:-n * 6]] for n in NS}
+    b0 = np.flatnonzero(live[:, B])[0]; lb = np.log(c[:, B] / c[b0, B]); lb[:b0] = 0; assert np.isfinite(lb).all(); rel = np.cumsum(idx) - lb; alt = {n: np.r_[np.zeros(n * 6, bool), rel[n * 6:] > rel[:-n * 6]] for n in NS}
     up = {m: np.ones(T, bool) if m == 0 else c[:, B] > np.nan_to_num(X.rmean(c[:, [B]], m * 6)[:, 0], nan=np.inf) for m in MS}
     return alt, up
 def combine(s, ex, btc, alt, up, cost):
@@ -20,6 +20,7 @@ def run(h=1, cost=.002, hair=0.):
 if __name__ == "__main__":
     # synthetic check: prefix invariance of the switch signal
     c2 = R.c.copy(); c2[9000:] *= np.random.default_rng(0).uniform(.5, 2, c2[9000:].shape).astype(np.float32); a, b = signals(None, R.c), signals(None, c2); assert all(np.array_equal(a[i][k][:9000], b[i][k][:9000]) for i in (0, 1) for k in a[i]); print("no-lookahead OK")
+    print("share of bars with alts ahead", {n: round(float(v[3000:].mean()), 3) for n, v in a[0].items()}); assert all(.05 < v[3000:].mean() < .95 for v in a[0].values())
     if os.environ.get("CHECK"): sys.exit()
     x0, b, V, D, s = run(); yr = D.astype("datetime64[Y]").astype(int) + 1970; e = x0 - b; yl = lambda v: {int(y): round(float(np.expm1(v[yr == y].sum())), 3) for y in np.unique(yr)}; ey = {int(y): float(e[yr == y].sum()) for y in np.unique(yr)}
     st = {k: float((lambda r: (r[0] - r[1]).sum())(run(**kw))) for k, kw in dict(cost40=dict(cost=.004), lag4h=dict(h=4), end_loss10=dict(hair=.1)).items()}; p = E.boot_p(X.daily(e), np.random.default_rng(33)); var = {f"n{n}_m{m}": round(float((v[0] - b).sum()), 2) for (n, m), v in V.items()}
