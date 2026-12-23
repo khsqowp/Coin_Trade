@@ -1,0 +1,23 @@
+SELFCHECK PASS: lag, stats, iid 5%-test power 0.803, guard
+sample 2020-08-01..2023-11-05 days=1192  paths=1000 block=30 NMAX=1830
+BTC daily-return ann. vol in sample 0.649
+  btc    gross ann.vol 0.649  zero-edge geometric drag/yr -0.210  turnover/day 0.000
+  f4     gross ann.vol 0.433  zero-edge geometric drag/yr -0.094  turnover/day 0.043
+  s8     gross ann.vol 0.379  zero-edge geometric drag/yr -0.072  turnover/day 0.263
+  g8     gross ann.vol 0.379  zero-edge geometric drag/yr -0.072  turnover/day 0.263
+  s12    gross ann.vol 0.300  zero-edge geometric drag/yr -0.045  turnover/day 0.277
+  l8     gross ann.vol 0.486  zero-edge geometric drag/yr -0.118  turnover/day 0.215
+  a11    gross ann.vol 0.467  zero-edge geometric drag/yr -0.109  turnover/day 0.006
+  f9     gross ann.vol 0.224  zero-edge geometric drag/yr -0.025  turnover/day 0.407
+  c15b   gross ann.vol 0.216  zero-edge geometric drag/yr -0.023  turnover/day 0.022
+---
+P(BTC window MDD < -40%) at window 373d, zero edge: 0.870
+F4 | E00: >60mo | E10: >60mo | E20: >60mo | E40: N80= 15.5mo | false@window=0.414 | pow@window E20=0.606 E40=0.737 | ideal5%mean-test mo: 1279.4 319.8 80.0
+F9 | E00: >60mo | E10: >60mo | E20: >60mo | E40: N80= 23.6mo | false@window=0.241 | pow@window E20=0.463 E40=0.736 | ideal5%mean-test mo: 372.0 93.0 23.2
+F10 | E00: >60mo | E10: >60mo | E20: >60mo | E40: N80= 60.1mo | false@window=0.158 | pow@window E20=0.333 E40=0.549 | ideal5%mean-test mo: 266.5 66.6 16.7
+F11 | E00: N80= 48.3mo | E10: N80= 18.5mo | E20: N80= 11.5mo | E40: N80=  5.2mo | false@window=0.676 | pow@window E20=0.811 E40=0.901 | ideal5%mean-test mo: 1616.4 404.1 101.0
+F12 | E00: >60mo | E10: >60mo | E20: >60mo | E40: N80= 58.2mo | false@window=0.195 | pow@window E20=0.393 E40=0.631 | ideal5%mean-test mo: 4476.4 1119.1 279.8
+F13 | E00: >60mo | E10: >60mo | E20: >60mo | E40: >60mo | false@window=0.024 | pow@window E20=0.057 E40=0.103 | ideal5%mean-test mo: 4476.8 1119.2 279.8
+F14 | E00: >60mo | E10: >60mo | E20: >60mo | E40: N80= 34.6mo | false@window=0.179 | pow@window E20=0.398 E40=0.685 | ideal5%mean-test mo: 4008.3 1002.1 250.5
+F15 | E00: >60mo | E10: >60mo | E20: >60mo | E40: N80= 22.3mo | false@window=0.570 | pow@window E20=0.637 E40=0.714 | ideal5%mean-test mo: 2242.3 560.6 140.1
+F16 | E00: >60mo | E10: N80= 54.0mo | E20: N80= 35.5mo | E40: N80= 15.8mo | false@window=0.601 | pow@window E20=0.672 E40=0.763 | ideal5%mean-test mo: 1774.9 443.7 110.9
