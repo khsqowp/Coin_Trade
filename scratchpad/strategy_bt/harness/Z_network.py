@@ -9,14 +9,14 @@ def ids(spec):
 
 # key: (name, level, rows, features, evidence). level 3 passed on untouched data, 2 dev plus extra checks, 1 dev only or biased data, 0 tested and failed, None not judgeable
 F = {
- "defense": ("추세 방어(현금 전환)", 2, "26 332 336-339 345 346 365 366 377 383", "coin us trend cash btc_lag luck", "낙폭은 꾸준히 줄임. 수익 우위는 운과 구분 안 됨(p 0.2). F4로 고정"),
+ "defense": ("추세 방어(현금 전환)", 2, "26 332 336-339 345 346 365 366 377 383 408", "coin us trend cash btc_lag luck", "낙폭은 꾸준히 줄임(미국 90년 -84%에서 -43%). 수익은 못 늘림(9.8%→7.7%). F4로 고정"),
  "carry": ("펀딩비 캐리(중립)", 2, "67 361 362 364 367-375", "coin carry btc_lag", "연 7~9%의 실제 수익원. 사전 기준 미달, 강세장에서 BTC에 크게 뒤짐"),
  "us_industry": ("미국 업종 모멘텀(장기 자료)", 3, "349-354 356", "us momentum old_data tradability", "1927~1992 별도 구간 8/15, 변동성 관리 모멘텀은 3개 시대 통과(이미 알려진 현상). 거래 가능한 ETF에서는 0/11"),
  "us_etf": ("미국 ETF 타이밍·회전", 1, "39 178 186 221 327 360", "us trend cash power", "SPY보다 낫고 낙폭 작은 칸 19개, 2011~18과 2008 제외에서 탈락"),
  "sleeves": ("미국 슬리브 조합", 1, "294 295 300 306 311 312", "us cash insample", "표본 안 조합, 독립 확인 없음"),
  "stock_mom": ("주식 모멘텀(국장·미장)", 1, "22 25 48-50 53 57 59 72-75 99-103 208", "us kr momentum survivor", "좋아 보이나 살아남은 종목만 사용"),
  "stock_rev": ("주식 단기 반전·갭", 1, "187 210-212 214 217 218 231 247 255", "us kr reversal survivor", "생존 종목 표본에서만 통과(검증 대기)"),
- "perp_mom": ("코인 선물 모멘텀(페이퍼 운용)", 1, "65 78-80 357 401 402 403 404 405", "coin momentum insample", "표본 안 연 +29%(비용 현실 약 18%). 2020~21 생존, 2023-11~ 단독은 BTC에 뒤짐(+17% vs +19%). 국면 덧씌우기 +38%(표본 안). F12·F14 관찰"),
+ "perp_mom": ("코인 선물 모멘텀(페이퍼 운용)", 1, "65 78-80 357 401 402 403 404 405 406 407", "coin momentum insample", "표본 안 연 +29%(비용 현실 약 18%). 2020~21 생존, 2023-11~ 단독은 BTC에 뒤짐(+17% vs +19%). 국면 덧씌우기 +38%(표본 안). F12·F14 관찰"),
  "breakout": ("코인 돌파·추세", 1, "76 77 191 265 266 271 274 277 281 285 286 288 296 299 301 308-310 313 315-317 390 391 394 395 396 398 399 400", "coin momentum y2021 indep_fail", "개발에서 넓은 고원, 표본외 통과 0개. donchian70·챔피언 수익은 나중에 고른 45종목 목록 덕(당시 시점 목록이면 -12%, -8%)"),
  "funding2d": ("코인 funding-2d 횡단면", 2, "321-324 389 397", "coin carry y2021 btc_lag luck", "2023-11 이후 +23.5%(p 0.044)이나 시작일 하루 차이에 갈림. F9로 관찰"),
  "listing": ("신규 상장 공매도 vs BTC", 1, "342 384", "coin btc_over_alt indep_fail", "개발 11.3배 vs 4.8배, 확인 구간 탈락. 알트가 BTC에 뒤진 것은 두 구간 모두"),

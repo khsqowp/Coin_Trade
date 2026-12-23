@@ -51,3 +51,9 @@ Next-open fill, 2023-11..2026-11: F12 CAGR 43.2% MDD 44.7%; F13 (short guard) 39
 | BTC hold | +19.2% | |
 
 Exclusion: V11 list, BZ and every Binance TRADIFI_PERPETUAL base (today's contract types applied to history), 268 names. V14-A alone is below BTC; with BTC plus half the sleeve 25.3% / 19.4%, so the prereg rule still does not reject it. V14-B moved 27.1 to 31.4 to 38.1% as the list was corrected, so it is sensitive to universe membership. V11 and V13 were not rerun with this list.
+
+## Independent audit of V14-B (design C)
+- Reproduces (per offset 31.4 / 44.8 at 10bp); truncation test shows no look-ahead; next-open 39.8, one day late 33.9.
+- Parts, 10bp: base 30.0, trend switch only 18.9, crash reversal only 53.9, both 38.1. The trend switch hurts in this window.
+- With drifting weights 33.1 (offsets 18.7 / 47.6). Without the best 10 days: 3.1 / 11.9.
+- Picked from a 1,302-configuration grid plus walk-forward designs.
