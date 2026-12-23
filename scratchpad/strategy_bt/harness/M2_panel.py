@@ -17,7 +17,7 @@ for b in sorted({a.split("#")[0] for a in A}):
             for ln in y.read(y.namelist()[0]).decode().splitlines():
                 p = ln.split(",")
                 if p[0].isdigit():
-                    h = int(p[0]) // 3600000 - d0 * 24
+                    h = (int(p[0]) // 1000 if len(p[0]) > 14 else int(p[0])) // 3600000 - d0 * 24
                     if 0 <= h < T * 24: o[h], cl[h] = float(p[1]), float(p[4])
     for k in [i for i, a in enumerate(A) if a.split("#")[0] == b]:
         d = np.flatnonzero(~np.isnan(c1[:, k])); s, e = d[0] * 24, (d[-1] + 1) * 24

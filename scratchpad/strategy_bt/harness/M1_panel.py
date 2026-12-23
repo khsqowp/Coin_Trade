@@ -18,7 +18,7 @@ for m in man:
     with zipfile.ZipFile(f"{R}/zip/{f}") as z: raw = z.read(z.namelist()[0]).decode().splitlines()
     for ln in raw:
         p = ln.split(",")
-        if p[0].isdigit(): fr.append((b, int(p[0]) // 86400000, float(p[1]), float(p[4]), float(p[7])))
+        if p[0].isdigit(): fr.append((b, (int(p[0]) // 1000 if len(p[0]) > 14 else int(p[0])) // 86400000, float(p[1]), float(p[4]), float(p[7])))
 d = pd.DataFrame(fr, columns=["s", "day", "o", "c", "qv"]).sort_values(["s", "day"])
 assert not d.duplicated(["s", "day"]).any() and d.day.max() == (pd.Timestamp(END) - pd.Timestamp(0)).days
 d = d[(d.o > 0) & (d.c > 0)]
