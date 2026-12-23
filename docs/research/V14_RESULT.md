@@ -28,3 +28,16 @@ Neither is rejected by the prereg. Neither can pass: both rules were selected on
 | F4 BTC + 0.25 F9 + 0.25 rotation | +41.5% | 33.2% |
 
 Daily correlation of either sleeve with BTC is about zero. The mixes use 1.5x gross and components picked after seeing them.
+
+## Correction: V14 with the prereg exclusion applied (non-crypto removed before ranking)
+
+| 2023-11..2026-11 CAGR | 10bp | 20bp |
+|---|---|---|
+| V14-A baseline | +21.1% (was 28.3) | +10.1% (was 16.6) |
+| V14-B design C | +31.4% (was 27.1) | +17.2% (was 13.5) |
+| BTC hold | +19.2% | |
+
+V14-A with BTC plus half the sleeve: 27.1% / 21.2%. Both remain not rejected under the prereg rule; V14-A alone is below BTC at 20bp. The audit figures 30.4 / 18.6 came from an incomplete exclusion list (27 of 190 names). F12 uses the V11 list plus BZUSDT. The list is static: newly listed non-crypto contracts must be added at review.
+
+## F13 descriptive run, SEEN
+Next-open fill, 2023-11..2026-11: F12 CAGR 43.2% MDD 44.7%; F13 (short guard) 39.3% MDD 49.4%. The guard did not reduce drawdown here. The rule stays as frozen. These figures use the drifting-weight convention with a list that still included BZUSDT.

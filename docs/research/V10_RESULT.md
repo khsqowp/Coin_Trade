@@ -35,3 +35,6 @@ Verdict REJECT. The D1 result depends on a coin list chosen after the fact. The 
 | MDD | 54.8% | 88.2% | |
 
 Verdict REJECT. Parity passed on the fixed list (CAGR 62.6 against 62.4). Not independently audited.
+
+## V13 audit
+No bug found; -8.5% reproduces with independent data and universe loading (same portfolio engine). Fixed-45 members alone on the point-in-time run +24.6%, other coins alone -5.9%.
