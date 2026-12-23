@@ -1,0 +1,45 @@
+{
+ "panel_symbols": [
+  "BTC",
+  "ETH",
+  "BNB",
+  "SOL",
+  "XRP",
+  "DOGE"
+ ],
+ "window": "2026-11-01..2026-11-11 UTC",
+ "minutes": 15840,
+ "perp_open": {
+  "both": 92668,
+  "mine_only": 2,
+  "panel_only": 0,
+  "mismatch": 0,
+  "max_abs_diff": 0.0
+ },
+ "perp_close": {
+  "both": 92668,
+  "mine_only": 2,
+  "panel_only": 0,
+  "mismatch": 0,
+  "max_abs_diff": 0.0
+ },
+ "spot_close_1101_1102": {
+  "both": 17280,
+  "mismatch": 0,
+  "max_abs_diff": 0.0
+ },
+ "funding_offset_check": {
+  "-1": {
+   "both": 95040,
+   "mismatch": 90745
+  },
+  "0": {
+   "both": 95040,
+   "mismatch": 90830
+  },
+  "1": {
+   "both": 95040,
+   "mismatch": 90861
+  }
+ }
+}

@@ -1,0 +1,18 @@
+{
+ "window": "2026-11-01..2026-11-11 UTC",
+ "settlement_minutes": 33,
+ "settlement_offset_-1": {
+  "both": 198,
+  "mismatch": 0
+ },
+ "settlement_offset_0": {
+  "both": 198,
+  "mismatch": 84
+ },
+ "all_minute_offset_-1": {
+  "both": 95034,
+  "mismatch": 90824,
+  "panel_nonzero_frac": 0.0020098070164362228,
+  "panel_nonzero_at_settlement": 191
+ }
+}

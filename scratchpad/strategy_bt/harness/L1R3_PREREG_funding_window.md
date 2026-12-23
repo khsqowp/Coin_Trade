@@ -104,3 +104,9 @@ Reason: L3R3 final FIX (16e916d) item (c). The v1/v2 input read the tick_bars_20
 6. Multiplicity (unchanged from A3): real-DEV cell evaluations before l1r3_fw3 total 4, on earlier sources. The l1r3_fw3 run adds 1. The disclosed family is 5. Holm is over the single cell.
 7. Overlap (unchanged from A3): 20 of the 34 days (2026-10-28..11-16) were already evaluated in the earlier smoke runs, so a PASS is PROVISIONAL, screen-level, DEV-only, not independent.
 8. Oracle and gates: unchanged. Local selftest with the server venv: unit tests OK, recovery 1.00, null false-pass 0.055, gate pass.
+
+## 14. A4 notes (2026-12-23; evidence only, no criteria or job change; job tar fw3 unchanged)
+1. Funding parity, settlement minutes only (L1R3_parity_settlement.py, output L1R3_parity_funding_settlement.json): on the 198 settlement-symbol pairs in 2026-11-01..11-11, the panel rate equals grid row t0-1 with 0 mismatches (offset -1). Offset 0 gives 84 mismatches.
+2. All-minute mismatch explained: the T2 panel's funding array is zero except at settlement minutes (about 0.2% nonzero), while the grid carries the rate as a step value on every minute. The roughly 90k all-minute mismatches are non-settlement minutes where the step is nonzero and the panel is zero. They are not a convention error; the settlement-only check is the relevant one.
+3. Spot: the spot close match (17,280 of 17,280 minutes, 2026-11-01..11-02) comes from spot_parity.parquet, which is not inside dev_source.tar. It is committed as L1R3_parity_fw3_spot_perp.json (output of L1R3_parity_check.py). The job signal does not use spot.
+4. Environment (fix 3): userdata.tpl builds /work/venv with numpy, pandas, scipy and pyarrow (goal_requirements.txt) and runs an import check at boot; run.sh calls /work/venv/bin/python.
