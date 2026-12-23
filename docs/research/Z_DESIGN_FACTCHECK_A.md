@@ -33,7 +33,7 @@ Z-SL
 
 ## CANNOT VERIFY from the assigned sources
 
-- Z-SL:62 commit hash 0d5744c (git log not checked in this pass).
+- (resolved) Z-SL:62 commit 0d5744c exists: "docs: L1R3B class (b) N_eff groundwork, NOT_POWERED (K=16 clusters, MDE 73bp vs 12bp)" (git log).
 - Z-SL:21 "D5 uses ... and 'only 2026-11-01..02 for parity'" only in L1R3_Z_next:3, which Z-SL itself lists as an input; and Z-SL:20 "full-DEV spot bars never built" is superseded by L1R3B_NEFF:5 (now built), as the update paragraph says. The pre-update text in Z-SL:19-25 is stale but flagged by the update.
 - Z-SL:24 "L1R3 NULL (C1 gross +0.5 bp) ... not favourable" quoted from L1R3_Z_next:3 (outside the five assigned docs; only text-checked).
 - Z-SL:16 "buying it needs approval": E3:108 states it; D5 silent.
