@@ -1,7 +1,7 @@
 # GOAL 2026-12-23 최종 보고 R3 (FINAL_R2 이후, PROVISIONAL, G pass 0)
 
 작성: 2026-12-23 11:05 KST (서버 시계 02:05 UTC). 범위: 커밋 3c5f4f9 이후 09d4401까지, L1R3 fw4 실행 포함.
-요약: 통과 전략 0. 전 레인 NULL, NONE, NOT_EVALUABLE 또는 설명(descriptive) 판정. CONFIRM 미개봉. 마감 정리는 PENDING.
+요약: 통과 전략 0. 전 레인 NULL, NONE, NOT_EVALUABLE 또는 설명(descriptive) 판정. CONFIRM 미개봉. 마감 정리 완료(13:26 KST, 비용은 추정치).
 
 ## 1. 계열별 수익 없음의 원인 (수치와 출처)
 - 추세·타이밍 (A_trend, A2_dual, C_donch_vt): gross 자체가 음수. 중앙값 gross A_trend -1.20%, A2_dual -1.38% (D1_ROOT_CAUSE.md). 원인은 방향·타이밍 손실이며 비용 조정만으로 부호가 바뀌지 않음.
@@ -69,6 +69,7 @@
 
 ## 마감 정리 (13:30 이후)
 - [DONE 2026-12-23 11:06 KST] results/w0/l1r3_fw4 pull 및 SHA256SUMS_PULLED 대조 (7개 파일 OK)
-- [PENDING] 인스턴스 i-0e5899c3e57bb5356 종료 (02:05 UTC 시점 running)
-- [PENDING] 17개 리전 인스턴스·스팟 요청 0 확인
-- [PENDING] 최종 비용 (청구서 미확인, 가정 단가 기준)
+- [DONE 2026-12-23 13:25 KST] S3 results/·boot/ 40개 객체를 서버 사본과 md5(단일 PUT ETag) 대조: 37 일치, 1 불일치(boot/w0.log는 이전 인스턴스 로그, 새 로그는 boot/w0_i0e5899.log로 저장되어 해시 49ba7f12... 일치), 2 미수집(boot/w0.READY, boot/w1.READY 29바이트 표지 파일). 실행 결과 파일은 전부 일치.
+- [DONE 2026-12-23 13:25 KST] 인스턴스 i-0e5899c3e57bb5356 TerminateInstances 호출, 확인 시점 terminated (사용자 시작 종료 04:25:40 GMT). 자동 종료 13:58 KST보다 먼저 종료.
+- [DONE 2026-12-23 13:26 KST] 17개 리전 DescribeInstances·DescribeSpotInstanceRequests: 실행 중·대기 중 인스턴스 0, 열림·활성 스팟 요청 0 (ap-northeast-2에 terminated 기록 1건만 남음).
+- [DONE, 추정치] 이번 인스턴스 가동 00:33:08Z~04:25:40Z = 3.88시간, 가정 단가 1.5달러/시간 기준 약 5.8달러(EBS 제외, 청구서 미확인). 12-22 라운드의 인스턴스 비용은 포함하지 않음.
