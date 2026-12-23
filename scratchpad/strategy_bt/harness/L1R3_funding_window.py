@@ -146,45 +146,32 @@ def unit_tests():
     assert nf[t0] == t0, ("next-settlement pointer must equal t0", nf[t0])
     return "unit_tests OK"
 
-def check_cut_metadata(pf, col, t_end):
-    """raw max from row-group statistics only (no row decode)."""
-    md = pf.metadata
-    ci = [i for i in range(md.num_columns) if md.schema.column(i).name == col][0]
-    mx = []
-    for r in range(md.num_row_groups):
-        st = md.row_group(r).column(ci).statistics
-        if st is None or not st.has_min_max:
-            raise RuntimeError("no statistics for " + col)
-        mx.append(int(st.max))
-    return max(mx)
-
 def load_real(tar_path, m):
-    import pyarrow.parquet as pq, tarfile, pandas as pd
+    """Reads only the DEV-only source tar (A4). The input contains no CONFIRM-period file or row."""
+    import pyarrow.parquet as pq, tarfile
     t_end = S0 + m * MIN
-    check = dict(dev_start_ms=S0, dev_end_excl_ms=S1, slice_end_excl_ms=int(t_end))
+    check = dict(dev_start_ms=S0, dev_end_excl_ms=S1, slice_end_excl_ms=int(t_end),
+                 source="DEV-only rebuild from archive hour files 2026-10-28..2026-11-30 (A4)")
     with tarfile.open(tar_path) as tf:
         fb = tf.extractfile("bars/1m/crypto_perp.parquet"); fg = tf.extractfile("funding/funding_minute_grid.parquet")
-        check["raw_bars_max_ms"] = check_cut_metadata(pq.ParquetFile(fb), "bar_open_ms", t_end)   # metadata only
-        check["raw_grid_max_ms"] = check_cut_metadata(pq.ParquetFile(fg), "minute_open_ms", t_end)
-        # DEV cut pushed into the read: row predicate on the file, columns limited to what is used.
-        bars = pq.read_table(fb, columns=["symbol", "bar_open_ms", "open"],
-                             filters=[("bar_open_ms", ">=", S0), ("bar_open_ms", "<", t_end)]).to_pandas()
-        gr = pq.read_table(fg, columns=["symbol", "minute_open_ms", "last_funding_rate", "last_next_funding_ts_ms"],
-                           filters=[("minute_open_ms", ">=", S0), ("minute_open_ms", "<", t_end)]).to_pandas()
-    check["filt_bars_max_ms"] = int(bars.bar_open_ms.max()); check["filt_grid_max_ms"] = int(gr.minute_open_ms.max())
-    assert check["filt_bars_max_ms"] < t_end and check["filt_grid_max_ms"] < t_end, "DEV cut failed"
+        bars = pq.read_table(fb, columns=["symbol", "bar_open_ms", "open"]).to_pandas()
+        gr = pq.read_table(fg, columns=["symbol", "minute_open_ms", "last_funding_rate", "last_next_funding_ts_ms"]).to_pandas()
+    bars = bars[(bars.bar_open_ms >= S0) & (bars.bar_open_ms < t_end)]
+    gr = gr[(gr.minute_open_ms >= S0) & (gr.minute_open_ms < t_end)]
+    check.update(filt_bars_max_ms=int(bars.bar_open_ms.max()), filt_grid_max_ms=int(gr.minute_open_ms.max()))
+    assert check["filt_bars_max_ms"] < min(t_end, S1) and check["filt_grid_max_ms"] < min(t_end, S1), "DEV cut failed"
     opens, fund, nxt = {}, {}, {}
-    for s in SYMS:
+    for s_ in SYMS:
         a = np.full(m, np.nan)
-        b = bars[bars.symbol == s].drop_duplicates("bar_open_ms", keep="first")
+        b = bars[bars.symbol == s_].drop_duplicates("bar_open_ms", keep="first")
         a[((b.bar_open_ms.values - S0) // MIN).astype(int)] = b.open.values
-        opens[s] = a
-        fund[s], nxt[s] = grid_to_arrays(gr, s, m)
+        opens[s_] = a
+        fund[s_], nxt[s_] = grid_to_arrays(gr, s_, m)
     T = settle_idx(m)
     mis = 0; checked = 0
-    for s in SYMS:
-        ok = np.isfinite(fund[s][T])
-        checked += int(ok.sum()); mis += int((nxt[s][T][ok] != T[ok]).sum())
+    for s_ in SYMS:
+        ok = np.isfinite(fund[s_][T])
+        checked += int(ok.sum()); mis += int((nxt[s_][T][ok] != T[ok]).sum())
     check.update(align_checked=checked, align_mismatch=mis)
     return opens, fund, check
 
