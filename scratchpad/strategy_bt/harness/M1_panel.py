@@ -20,6 +20,7 @@ for m in man:
         p = ln.split(",")
         if p[0].isdigit(): fr.append((b, (int(p[0]) // 1000 if len(p[0]) > 14 else int(p[0])) // 86400000, float(p[1]), float(p[4]), float(p[7])))
 d = pd.DataFrame(fr, columns=["s", "day", "o", "c", "qv"]).sort_values(["s", "day"])
+d = d.drop_duplicates()                        # the archive repeats a few identical lines; conflicting repeats still fail below
 assert not d.duplicated(["s", "day"]).any() and d.day.max() == (pd.Timestamp(END) - pd.Timestamp(0)).days
 d = d[(d.o > 0) & (d.c > 0)]
 g = d.groupby("s"); gap = g.day.diff(); jump = d.o / g.c.shift()
