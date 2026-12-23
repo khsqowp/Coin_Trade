@@ -89,7 +89,8 @@ def main():
     s2, beta2, el2 = signal(q, b2); vol = pd.DataFrame(q["volume"]).rolling(30, min_periods=30).mean()
     el2 = el2 & (vol.rank(axis=1, ascending=False).values <= 50)
     raw, controls, beta3, _ = M.features(q, b2, "funding"); s2 = M.residualize(raw, controls, beta3, el2)
-    nv = run(q, s2, beta3, el2, a, funding="open")   # report only: daily-open funding price; res["pit_top50"] = {"net": net(nv), "mdd": mdd(nv), "universe_symbols": len(names2)}
+    nv = run(q, s2, beta3, el2, a, funding="open")   # report only: daily-open funding price
+    res["pit_top50"] = {"net": net(nv), "mdd": mdd(nv), "universe_symbols": len(names2)}
     json.dump(res, open(W + "/v8_results.json", "w"), indent=1); np.save(W + "/v8_nav.npy", base); print(json.dumps(res))
 
 if __name__ == "__main__":
