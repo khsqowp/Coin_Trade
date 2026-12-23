@@ -74,3 +74,11 @@ FIX items:
 3. Precondition before launch. run.sh defaults to PY=/work/venv/bin/python. I did not verify that path on the runner. The server has the working venv at /home/noroot/CODE/Coin_Trade/.venv (pyarrow 26.0.1, numpy 2.5.5). Confirm /work/venv/bin/python exists with numpy, pandas and pyarrow on the launch host, or set L1R3_PY explicitly. A missing interpreter exits with code 1 on import, which is a non-zero exit, but the run would not start.
 
 Note (not a FIX): the miss count for C1 should print 0. If it prints more than 0, the event-exclusion claim in A4 item 2 is wrong and the 2% rule must be re-checked.
+
+## Review 5: L1 closure of review 4 (commit 76b5784), w0 l1r3_fw3 launch confirm
+Verdict: OK (non-blocking note)
+
+- Both JSONs exist. L1R3_parity_funding_settlement.json: 33 settlement minutes, 198 pairs, offset -1 gives 0 mismatches, offset 0 gives 84. This matches my settlement-only check.
+- L1R3_parity_fw3_spot_perp.json: perp open and close 92,668 both with 0 mismatch; spot close 17,280 of 17,280 with 0 mismatch on 11-01..11-02. Matches the A4 claims.
+- Job tar sha256 is still 8dcaa0b1c57c0461 (matches the value in job.tar.sha256). Prereg sha is 0a471a7f, as stated. dev_source.tar is still 9688b0fe.
+- Note (not blocking): the spot JSON still carries the old all-minute funding_offset_check block (about 90k mismatches). A4 note 2 explains it, and A4 note 1 says the settlement JSON is the one to cite. Do not quote that block.
