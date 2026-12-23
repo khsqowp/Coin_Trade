@@ -102,3 +102,7 @@ Each check is an assert-style function run before any return is computed:
 5. Margin, settlement fee and liquidation rules are assumptions to verify before phase 2.
 6. Intra-week path is proxied from spot hourly data, not from Deribit.
 7. Settlement prices come from the www host, not the history host.
+
+## Amendment 2026-12-23, before any result
+A1 C4 is removed. Permuting payoffs across weeks keeps the total premium and the total payoff, so it cannot test whether premium exceeds payoff; it would reject a real premium about half the time. C3 (block bootstrap of the mean) remains the significance test.
+A2 "Listed weekly strike" is read from the strikes that printed in the window (either leg); the nearest one to the median index is used and a week without both legs at it is not traded.
