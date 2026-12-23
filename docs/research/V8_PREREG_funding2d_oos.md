@@ -14,3 +14,6 @@ If either fails, stop.
 New window 2023-11-01..2026-11-30, features warmed up from 2023-08, trading from 2023-11-01.
 Criteria: G1 net above zero at 6 bp; G2 net above zero at 12 bp and with one extra day of delay; G3 circular-shift p below 0.05 on net return (1,000 shifts); G4 net positive in at least two of 2023-11..2024-10, 2024-11..2025-10, 2025-11..2026-11. All pass: FORWARD_CANDIDATE. Else REJECT.
 Report only: maximum drawdown; BTC hold; BTC hold plus half a sleeve; the same rule on a point-in-time top 50 by 30-day quote volume.
+
+## Amendment 2026-12-23, after the first P2 failed and before the new window was computed
+The first runner gave P2 net 2.489 and correlation 0.962 (below 0.97) with 49 symbols and funding priced at the day open. The gate is unchanged. The data are made closer to the training study: all 50 symbols, and funding charged at the price of the settlement hour (hourly bars).
