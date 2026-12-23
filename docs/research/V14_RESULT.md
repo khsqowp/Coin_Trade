@@ -1,0 +1,30 @@
+# V14 result: momentum rotation on a point-in-time universe, 2023-11..2026-11 (kill test, in-sample)
+
+| | 10bp | 20bp |
+|---|---|---|
+| V14-A 14/3/8 baseline, CAGR | +28.3% | +16.6% |
+| V14-B design C overlay, CAGR | +27.1% | +13.5% |
+| BTC hold | +19.2% | |
+
+Neither is rejected by the prereg. Neither can pass: both rules were selected on data that includes the window. The result file of V14-B says OUT_OF_SAMPLE; that label is wrong. The overlay adds nothing over the baseline here.
+
+## Audit of V14-A (independent implementation; V14-B not audited)
+- Numbers reproduce. No look-ahead.
+- Prereg violation: non-crypto contracts were not excluded (XAU, XAG, CL, NVDA, TSLA and others, up to 297 days). Excluding them: 30.4% / 18.6%. V14-B uses the same loader and is presumably affected.
+- Offsets differ widely: 38.4 / 0.06 / 46.5 at 10bp; offset 1 is -9.1% at 20bp.
+- Without the best 3 coins (EVAA, MYX, LAB): 4.9%. Without the best 10 days: -4.4%.
+- One-day-late fill: 14.1%. Weights drifting between rebalances (as the live code does) give 55.1% / 40.0% with MDD up to 49%.
+- Single shorts rose 2.8 to 3.5 times and cost 22-27% of equity.
+- Live code (read only) differs from the test: 4bp fee assumption, fixed 45-coin list, ranking on the unfinished daily bar, BTC crash filter on. With the drifting convention the 35% drawdown kill switch would have fired in 2024-08/09 on two offsets.
+
+## Combined view, SEEN (decides nothing), 2023-11..2026-11, 10bp
+| | CAGR | MDD |
+|---|---|---|
+| BTC hold | +19.2% | 53.0% |
+| F4 BTC/cash | +29.2% | 29.5% |
+| F9 funding-2d | +2.6% | 29.1% |
+| V14-A rotation | +28.6% | 39.1% |
+| BTC + 0.25 F9 + 0.25 rotation | +31.1% | 48.1% |
+| F4 BTC + 0.25 F9 + 0.25 rotation | +41.5% | 33.2% |
+
+Daily correlation of either sleeve with BTC is about zero. The mixes use 1.5x gross and components picked after seeing them.
