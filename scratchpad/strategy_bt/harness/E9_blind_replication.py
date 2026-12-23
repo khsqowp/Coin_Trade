@@ -106,7 +106,7 @@ def sleeve(x, gate, E0, bp, delay):
                     u, C, Pref = u_new, C_new, P_c
                     ev["notional"] += abs(delta) * (S_c + P_c)
                     ev["topups" if delta > 0 else "releases"] += 1
-            eq[d] = u * S_c + C
+            eq[d] = u * S_c + C + u * (Pref - P_c)  # v2: include perp unrealized PnL
         else:
             eq[d] = cash
         if delay == 1 and d in QD:
@@ -152,6 +152,11 @@ def selftests():
     assert abs(eq[182] - (1 + 2 * 1e-4 * 0.5)) < 1e-9, eq[182]  # entry day: 08:00, 16:00 only
     assert abs(eq[183] - (eq[182] + 3 * 1e-4 * 0.5)) < 1e-9, eq[183]  # held day: all 3
     assert ev["topups"] == 0 and ev["releases"] == 0
+    mv = dict(flat)
+    mv["Sc"] = np.full(n, 100.0)
+    mv["Sc"][183] = 110.0
+    eq2, _ = sleeve(mv, np.ones(n, dtype=bool), 1.0, 0, 0)
+    assert abs(eq2[183] - (0.005 * 110 + 0.5 + 2.5e-4)) < 1e-9, eq2[183]  # spot move flows into equity
     u, Pref, H = 0.01, 100.0, 120.0
     Cb = MAINT * u * H - u * (Pref - H)
     assert is_breach(Cb, u, Pref, H) and not is_breach(Cb * 1.0001, u, Pref, H)
@@ -162,7 +167,7 @@ def main():
     st = selftests()
     B, Et = load("BTC"), load("ETH")
     gB, gE = gate_of(B), gate_of(Et)
-    res = {"selftests": st, "gate_days_on_BTC": int(gB[START:END + 1].sum()),
+    res = {"version": "v2: eq marks include perp unrealized PnL on non-action days (v1 at acd3ff5 omitted it)", "selftests": st, "gate_days_on_BTC": int(gB[START:END + 1].sum()),
            "gate_days_on_ETH": int(gE[START:END + 1].sum())}
     for label, bp, delay in [("base", 6, 0), ("stress", 12, 1)]:
         eB, evB = sleeve(B, gB, 1.0, bp, delay)
