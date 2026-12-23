@@ -5,3 +5,6 @@ Claim: BTC plus sleeve beats BTC alone at 12 bp with no larger maximum drawdown.
 
 ## A1 (2026-12-23 UTC, before any forward day)
 A frozen-universe symbol that Binance no longer lists and whose last bar predates 2023-11-01 (for example 1000BTTCUSDT, April 2022) is not tradable and is treated as absent, as it effectively was in V9. The record lists such symbols. Any other missing data still blocks the record.
+
+## A2 (2026-12-23 UTC, before any forward day), replaces the date in A1
+A frozen-universe symbol delisted before the forward window (absent from exchangeInfo and with no bar from 2026-12-24 on) cannot be traded in that window and is absent, whatever its delisting date (1000BTTCUSDT 2022, BTSUSDT 2025). A delisting inside the window closes the position at its last price. The record lists the absent symbols.
