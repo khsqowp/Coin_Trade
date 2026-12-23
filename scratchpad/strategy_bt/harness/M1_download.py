@@ -2,7 +2,9 @@
 import csv, hashlib, os, re, sys, time, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 IV = sys.argv[1] if len(sys.argv) > 1 else "1d"
-O = os.environ["TRADING_DATA_DIR"] + f"/external/crypto/binance_spot_{IV}_all"
+QT, END = (sys.argv[2:4] + ["USDT", "2023-10"][len(sys.argv[2:4]):])
+assert END <= "2023-10"
+O = os.environ["TRADING_DATA_DIR"] + f"/external/crypto/binance_spot_{IV}_all" + ("" if QT == "USDT" else "_" + QT)
 L = "https://s3-ap-northeast-1.amazonaws.com/data.binance.vision"
 D = "https://data.binance.vision/"
 def get(u):
@@ -25,9 +27,9 @@ def ls(prefix, delim):
         m = re.search(r"<NextMarker>([^<]+)<", x); mk = m.group(1) if m else ks[-1]
 P = "data/spot/monthly/klines/"
 syms = [s.split("/")[-2] for s in ls(P, True)]
-syms = sorted(s for s in syms if s.endswith("USDT") and s != "T" + "RXUSDT")
-print("USDT symbols", len(syms), flush=True)
-def keys(s): return [k for k in ls(f"{P}{s}/{IV}/", False) if k.endswith(".zip") and k[-11:-4] <= "2023-10"]
+syms = sorted(s for s in syms if s.endswith(QT) and s != "T" + "RX" + QT)
+print(QT, "symbols", len(syms), flush=True)
+def keys(s): return [k for k in ls(f"{P}{s}/{IV}/", False) if k.endswith(".zip") and k[-11:-4] <= END]
 with ThreadPoolExecutor(5) as ex: ks = [k for r in ex.map(keys, syms) for k in r]
 print("files", len(ks), "symbols with data", len({k.split("/")[4] for k in ks}), flush=True)
 def one(k):
