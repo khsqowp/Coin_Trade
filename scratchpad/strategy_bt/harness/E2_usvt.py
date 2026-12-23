@@ -10,6 +10,7 @@ import sys
 import numpy as np
 import pandas as pd
 
+START = pd.Timestamp("2002-07-30")
 CUT = pd.Timestamp("2018-10-26")
 BURN = 252
 ANN = 252
@@ -62,11 +63,13 @@ def load_rf(path):
 
 def load_real(inp):
     px = pd.read_parquet(os.path.join(inp, YAHOO), columns=["ticker", "date", "adj_close"],
-                         filters=[("date", "<=", CUT.to_pydatetime()), ("ticker", "==", "SPY")])
+                         filters=[("date", ">=", START.to_pydatetime()), ("date", "<=", CUT.to_pydatetime()), ("ticker", "==", "SPY")])
     guard(px["date"])
     s = px.set_index("date")["adj_close"].sort_index().dropna()
     df = s.to_frame("p").join(load_rf(os.path.join(inp, FF)).rename("rf"), how="inner").dropna()
     guard(df.index)
+    if df.index.min() < START:
+        raise RuntimeError(f"start before DEV window: {df.index.min().date()}")
     return df.index, df["p"].to_numpy(float), df["rf"].to_numpy(float)
 
 

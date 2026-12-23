@@ -1,7 +1,12 @@
 # E2_PREREG_USVT_20261223: volatility-target and drawdown-scaled SPY exposure, property test (lane E2)
 
 Status: frozen before any real read of this lane. Written 2026-12-23 (KST). Server only (noroot@100.67.12.32, /home/noroot/CODE/Coin_Trade). No AWS, no paid data, no paid API, no Codex. PROVISIONAL. G pass stays 0. Any change after the commit of this file is a new lane.
-Module (frozen): scratchpad/strategy_bt/harness/E2_usvt.py, sha256 c319e6a06339ecad1308c5b664d38291935fb2b14fb6a12ca9a4c8ec02c3a886.
+Module (frozen): scratchpad/strategy_bt/harness/E2_usvt.py, sha256 a2e8c91c59a8d1a61ab4f0e96bb7aeb359464932a91f5c2d89095239004a8e91.
+
+## Erratum (2026-12-23, before any real read; no criterion changed)
+- The first module (sha c319e6a0...) loaded SPY from its 1993 start. This lane's window is DEV 2002-07-30..2018-10-26 (section 1). A loader dry run caught the missing lower bound. The module now filters date >= 2002-07-30 and raises if the first row is earlier (sha a2e8c91c...).
+- Effect: the window is now as written in section 1 (4092 sessions, 2002-07-30 to 2018-10-26). Synthetic MDE and X are unchanged (they used no real data).
+- No strategy, gate or oracle was evaluated on real data before this erratum.
 
 ## 0. Why a property and not a return edge
 - Registry 360 (US-L2) and D3_ROOT_CAUSE.md: US timing that beats SPY on drawdown does so by sitting in cash through 2008, and gives up the bull return (rows 48, 278, 360). Return edges are underpowered: MDE 3.1 to 5.0 %/yr against plausible 0 to 3 %/yr (POWER_MDE_20261222).
