@@ -24,7 +24,7 @@ if __name__ == "__main__":
     po = [dict(delta=DELTA[j], n=NO, pass_rate=float(np.mean([a[1] <= .05 for a in R if a[0] == j])), median_excess_log_yr=float(np.median([a[2] for a in R if a[0] == j]))) for j in range(4)]
     ok = po[0]["pass_rate"] <= .10 and po[3]["pass_rate"] >= .80
     save("oracle", dict(gate="PASS" if ok else "FAIL", curve=po, secs=time.time() - t0))
-    if not ok: save("results", dict(verdict="NOT_EVALUABLE")); sys.exit(0)
+    if not ok: save("results", dict(verdict="NOT_EVALUABLE")); sys.exit(4)
     F = E.features(o, c, q, BTC, days); s, b, ex, picks, qs, tn = E.walk(F, detail=True); D = days[F["q"] >= F["q0"]]; yr = D.astype("datetime64[Y]").astype(int) + 1970
     x = s - b; ey = {int(y): float(x[yr == y].sum()) for y in np.unique(yr)}; best = max(ey, key=ey.get)
     st = {k: float((lambda a: a[0].sum() - a[1].sum())(E.walk(F, **kw))) for k, kw in dict(cost40=dict(cost=.004), delay1=dict(delay=1), end_loss10=dict(hair=.1)).items()}

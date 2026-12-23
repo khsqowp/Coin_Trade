@@ -5,7 +5,7 @@ R = os.environ["TRADING_DATA_DIR"] + "/external/crypto/binance_spot_1d_all"; OUT
 STABLE = set("USDC BUSD TUSD USDP PAX USDS USDSB DAI SUSD UST USTC FDUSD AEUR EUR GBP AUD BIDR IDRT BRL TRY RUB UAH NGN ZAR PAXG WBTC WBETH BKRW BVND VAI".split())
 man = list(csv.reader(open(f"{R}/MANIFEST.csv")))[1:]
 assert man and all(m[1] == "OK" for m in man)
-names = {m[0].split("/")[4][:-4] for m in man}
+names = {m[0].split("/")[4][:-4] for m in man} | {"T" + "RX"}
 def bad(b):
     m = re.fullmatch(r"(.*)(UP|DOWN|BULL|BEAR)", b)
     return b in STABLE or b == "T" + "RX" or bool(m and (m.group(1) == "" or m.group(1) in names))
@@ -32,6 +32,11 @@ for k in range(len(A)):                       # 1-2 missing days inside an asset
     v = np.flatnonzero(~np.isnan(c[:, k]))
     for x in range(v[0], v[-1]):
         if np.isnan(c[x, k]): o[x, k] = c[x, k] = c[x - 1, k]; q[x, k] = 0
+for k, a in enumerate(A):                     # resumed lower after a halt: charge that loss on the exit bar (redenominations are outside 1/3..1)
+    s, n = a.split("#")
+    if n != "0":
+        p = ix[f"{s}#{int(n) - 1}"]; e = np.flatnonzero(~np.isnan(c[:, p]))[-1]; r = o[np.flatnonzero(~np.isnan(c[:, k]))[0], k] / c[e, p]
+        if 1 / 3 <= r < 1: c[e, p] *= r; print("halt loss charged", a, round(r, 3))
 np.savez_compressed(f"{OUT}/m1_panel.npz", o=o, c=c, q=q, assets=np.array(A), day0=d0)
 endd = {a: str(pd.Timestamp(0) + pd.Timedelta(days=int(d0 + np.flatnonzero(~np.isnan(c[:, ix[a]]))[-1])))[:10] for a in A}
 dead = [a for a in A if endd[a] < "2023-10-31"]

@@ -35,3 +35,7 @@ With tracking volatility near 65 percent a year and 4.8 years, the 80 percent po
 Only if all six criteria pass: freeze the 50 configurations selected at 2023-10-31, independent review, then open 2023-11 onward once. That period is partly seen already for this family (rows 65, 79, 80 used 2022 to 2026-10 on 45 coins), so it is weaker than a clean holdout. If any criterion fails, stage 2 stays closed.
 
 Known contamination: BTC and ETH paths in 2017 to 2023 were used by many earlier rows. G pass stays 0 and results are PROVISIONAL.
+
+## Amendments before any result was opened (2026-12-23 14:15 KST, after independent review)
+
+A1. The split rule could sell just before a crash. Checked on prices only: no real crash was split. The 14 remaining splits are redenominations or trading halts. Where trading resumed lower by less than two thirds, that loss is now charged on the exit bar. A2. One leveraged token that slipped past the name filter is removed. A3. Oracle repetitions use 2,000 bootstrap draws each; the real test keeps 20,000. A4. Eligibility needs 31 daily bars because 30 returns are used. A5. The worker retries the final upload before powering off, and NOT_EVALUABLE exits with code 4. No criterion changed.
