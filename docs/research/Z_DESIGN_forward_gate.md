@@ -55,3 +55,7 @@ Rules to define and self-test before any real read:
 
 ## 6. Not checked
 - Contents of any archive file (no data read); presence of crypto_perp/crypto_spot hour files for the same dates (only crypto_funding listing was checked); whether data.binance.vision currently serves the 2026-07..10 fundingRate files; endpoint behaviour of fapi; whether the vision rates equal the tick-derived rates; ETH availability; the usage in app/funding_arb_*.py; the A3 kline-vs-tick open convention.
+
+## Corrections 2026-12-23 (from Z_DESIGN_FACTCHECK_B.md, main thread)
+
+1. crypto_funding.jsonl hour files are not continuous from 2026/10/28: 17 hours are missing (11-04 18:00-22:59, 12-04 11:00-21:59, 12-14 11:00). The 12-04 gap crosses the 16:00 UTC settlement and may trigger the E7 missing-data rule. 2. Verify tool: verify_usdm_archives.py compares the manifest sha256 with the local file; it does not independently verify a checksum. 3. Gap arithmetic confirmed: 115 days missing (2026-07-05 to 2026-10-27), 65 days covered, 180 days reached 2027-04-25, first quarterly decision after that 2027-07-01.

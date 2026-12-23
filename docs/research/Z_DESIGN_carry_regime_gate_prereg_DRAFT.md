@@ -43,3 +43,7 @@ Derived power arithmetic (hand, approximate): SE of a mean over 4 periods = 9/sq
 2. BTC-regime and funding-regime episode counts; funding autocorrelation (from series, not from docs).
 3. Whether a new trial needs user approval under the registry (`docs/research/INDEX.md`, `scripts/research/registry.py`) and the AWS-only-on-explicit-order rule.
 4. L3 review. Until then this file is not a preregistration.
+
+## Corrections 2026-12-23 (from Z_DESIGN_FACTCHECK_B.md, main thread)
+
+1. The rough minimum detectable effect stated as about 18 pt/yr recomputes to 18.7 pt/yr (multiples 6.7x to 31x); the conclusion (far below 80% power) is unchanged. 2. Funding autocorrelation is unmeasured; E7 assumes a 30-day block and E8 reports negative-funding run lengths, neither is a measured autocorrelation. 3. E8 reports the all-period excess as +5.4 in its table and +5.2 in its bootstrap row; this draft used +5.4.
