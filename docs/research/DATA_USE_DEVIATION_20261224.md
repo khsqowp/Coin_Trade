@@ -10,3 +10,8 @@ Consequences
 - Forward records from 2026-12-24 are unaffected.
 
 Status: no new use of the window until the user says which reading applies. V21 (carry) is held before its run. December 2026 performance is not computed.
+
+## Two further reads past the limits (early 2026-12-24)
+
+- The V30 agent printed the first 300 bytes of one 2026-03 funding file while checking its header. Coin TEST range; the values were not used in any computation. It also ran three one-liners without `safe_run`.
+- The V31 agent read one line past 2018-10-26 to confirm its loader stopped; it was not parsed or kept (US holdout).
