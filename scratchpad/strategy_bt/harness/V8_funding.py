@@ -28,7 +28,7 @@ def load(D, symbols, start, end, hourly=False):
         mc = dc = pd.Series(0.0, index=days)
         if hourly:   # funding charged on the price at the settlement hour
             hs = [read(z, [0, 1]) for z in sorted(glob.glob(f"{D}/external/crypto/binance_um_v8/1h/{s}-1h-*.zip"))]
-            h = pd.concat(hs); h.columns = ["t", "open"]; h = pd.Series(h.open.values.astype(float), index=h.t.astype("int64").values // 3_600_000)
+            h = pd.concat([x.set_axis(["t", "open"], axis=1) for x in hs]); h = pd.Series(h.open.values.astype(float), index=h.t.astype("int64").values // 3_600_000)
             h = h[~h.index.duplicated()].sort_index()
             px = h.reindex(t.values // 3_600_000, method="ffill", limit=24).values
             cash = pd.Series(f.r.values.astype(float) * px, index=t.index)
