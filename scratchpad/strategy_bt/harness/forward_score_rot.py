@@ -279,16 +279,23 @@ def f14_stats(panel, end):
     out = {'window': [str(a.date()), str(end.date())], 'btc_hold': B.stats(btc_w),
            'funding_gap': funding_gap(C, FO, a, end)}
     for bp in (10, 20):
-        cagr, avg, rows = B.phase_avg(runs, f'net{bp}', (a, end))
-        avg = avg.reindex(btc_w.index)
+        rs = [x[f'net{bp}'].loc[a:end] for x in runs]
+        rows = [B.stats(r) for r in rs]
+        avg = pd.concat(rs, axis=1).mean(axis=1).reindex(btc_w.index)
         if avg.isna().any():
             raise SystemExit('REFUSED: F14 sleeve has missing days in the window')
+        daily = {'daily_net_avg': {str(d.date()): float(x) for d, x in avg.items()}}
+        if len(btc_w) < 30:  # V14_B.stats gives no CAGR or MDD under 30 days; the one review is at window end
+            out[f'{bp}bp'] = {'sleeve_phase_avg_cagr': None, 'sleeve_mdd_mean_offsets': None,
+                              'btc_plus_half_sleeve_cagr': None, 'pass': None, 'per_phase': rows, **daily}
+            continue
+        cagr = float(np.mean([r['CAGR'] for r in rows]))
         mix = B.stats(0.5 * btc_w + 0.5 * avg)
         out[f'{bp}bp'] = {'sleeve_phase_avg_cagr': cagr,
                           'sleeve_mdd_mean_offsets': float(np.mean([r['MDD'] for r in rows])),
                           'btc_plus_half_sleeve_cagr': mix['CAGR'],
                           'pass': bool(cagr > 0 and mix['CAGR'] >= out['btc_hold']['CAGR']),
-                          'per_phase': rows, 'daily_net_avg': {str(d.date()): float(x) for d, x in avg.items()}}
+                          'per_phase': rows, **daily}
     return out
 
 

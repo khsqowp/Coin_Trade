@@ -408,7 +408,7 @@ def f11_sim(bars, fund_of, start, end, pre, extra_excl=frozenset(), mode="study"
             for k in held:
                 if not HAS.at[d, k]:
                     tgt[k] = held[k]  # gap day: no price to trade at, keep the quantity
-            for k in set(held) | set(tgt):
+            for k in sorted(set(held) | set(tgt)):  # fixed order: float sums must not depend on hash seed
                 dq = tgt.get(k, 0.0) - held.get(k, 0.0)
                 if dq:
                     p = OP.at[d, k]

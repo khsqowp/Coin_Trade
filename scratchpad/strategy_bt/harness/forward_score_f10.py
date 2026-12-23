@@ -493,6 +493,13 @@ def install_patches():
                 out += _glob.glob(pat.replace(pre, str(FWD_CR), 1))
             return out
     V8.glob = _Glob
+    # V8 files() sorts full paths, and the forward folder (cache/...) sorts before external/...: funding
+    # settlements came out of time order and the hourly reindex failed. Sort by file name (month) instead.
+    orig_files = V8.files
+
+    def _files(D, sub, extra, s, tag):
+        return sorted(orig_files(D, sub, extra, s, tag), key=lambda p: (os.path.basename(p), p))
+    V8.files = _files
 
 
 def nav_rows(dates, mapping):
@@ -541,7 +548,7 @@ def forward(as_of, sc):
     um = [x for x in um if x not in absent_um]
     spot = [x for x in spot if x not in absent_spot]
     fwd_keys = build_forward(um, spot, pd.Timestamp(f"{FWD_MONTH}-01"), last)
-    doc["forward_data"] = {"um_symbols": len(um), "untradable_excluded": excluded, "absent_spot": absent_spot, "excluded_per_rule": excluded_per_rule, "spot_symbols": len(spot), "files": len(fwd_keys),
+    doc["forward_data"] = {"um_symbols": len(um), "untradable_excluded": excluded, "absent_spot": sorted(absent_spot), "excluded_per_rule": excluded_per_rule, "spot_symbols": len(spot), "files": len(fwd_keys),
                            "through": str(last.date()), "source": "Binance REST (fapi/api v3, no key), completeness checked"}
     install_patches()
     outs = {r: ADAPTERS[r](str(last.date()), str(FIRST_EVIDENCE.date())) for r in RULES}
