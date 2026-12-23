@@ -11,3 +11,9 @@
 | ws0.5 core (F4-gated BTC half + rotation half) | +128.5% | +0.9% | -33.1% |
 | ws0.5 sleeve long gate (BTC half + rotation with gated longs) | +115.8% | +8.3% | -31.0% |
 | BTC hold | +150.8% | -13.9% | -66.9% |
+
+## Independent audit of F15 and F16 (TRAIN data only)
+- Reproduces exactly; truncation test passes. The core gate is lagged one day more than necessary (conservative).
+- The BTC core and the BTC benchmark carry no funding: they mean a spot holding. Holding perpetuals instead would lower the core mixes from 51.7/52.7% to 43.1/42.5% full-span CAGR and BTC hold from 46.7% to 27.8% (funding assumed daily).
+- One-day delay: 51.7 to 39.7% and 52.7 to 44.2%; the rotation sleeve alone 28.0 to 11.1%.
+- Against the same gate with no sleeve (32.2%), the rotation adds about 19 points; gated BTC at full weight (67.0%, MDD -49.7%) beats the mix on return with a deeper drawdown.
