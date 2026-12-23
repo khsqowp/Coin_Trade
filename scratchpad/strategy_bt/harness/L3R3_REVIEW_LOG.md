@@ -55,3 +55,22 @@ FIX items:
 1. Residual CONFIRM decode. The lane rule is that CONFIRM-class data (12-01 onward) is not touched. Decoding the 12-01..16 bytes and dropping them is touching them, even though no analysis uses them. Metadata-only does not meet this rule. Require a DEV-only source file built upstream before the full job runs, or a recorded main/user approval that accepts the decode in A3. I cannot call it acceptable on my own authority. v1 already decoded the full file in the smoke and power runs, so the upstream build is the clean fix.
 2. run.sh calls bare python3. The system /usr/bin/python3 has no numpy and no pyarrow (ModuleNotFoundError, verified). The project venv /home/noroot/CODE/Coin_Trade/.venv/bin/python has pyarrow 26.0.1 and numpy 2.5.5. Replace python3 in run.sh with the explicit venv interpreter (or an env var defaulting to it), and fail with rc 1 if the import check fails.
 Note (not a FIX): input_check.json holds raw_bars_max_ms, a CONFIRM-period timestamp. It is metadata, disclosed in A3. Keep it that way and do not use it for any decision.
+
+## Review 4: L1 A4 + job w0 l1r3_fw3 (prereg commit f9173e0, dev_source.tar sha 9688b0fe, job.tar sha 8dcaa0b1)
+Verdict: FIX (items 1-2 are evidence fixes before main cites parity; item 3 is a precondition before launch)
+
+Checked OK:
+- (b) No 12-xx path or CONFIRM row is opened. build_dev_source.py generates paths only for 10-28..11-30 and asserts no /2026/12/ path. The job reads only dev_source.tar (two parquet members). The job's file list has no 12-xx path, and the only 2026-12-01 mention is the assertion constant.
+- (c) The 11-04 18:00..22:59 gap is not interpolated. No interp, ffill or bfill in the build script or in the job (grep). Missing minutes stay NaN, so they fail the good mask and are counted in miss. No settlement falls in that gap. A C1 event (t0 at 00/08/16, entry t0+1, exit t0+16) touches 18:00..22:59 only if t0 is in 17:45..22:59, and no t0 is there. So zero events are excluded, and the 2% miss abort is not triggered. The job's miss count will show 0.
+- (d) Oracle-first ordering is unchanged: unit_tests -> oracle (return 2 on fail) -> load_real -> alignment (return 3) -> cells (return 3). run.sh propagates the python rc and checks NaN, empty cells and DEV cut. The cell-stats block (holm through evaluate) is byte-identical to the fw2 job, so criteria 1-5 and the A2 cell are unchanged.
+- Hash: dev_source.tar matches 9688b0fe. Prereg file matches cfd4d23e.
+- Parity, reproduced by me on the server (read-only, DEV-only extraction in trading_data/cache/goal_20261223/test_L3R3_parity, panel trading_data/cache/t2_20261216/job_t2/inputs/t2_panel_dev_1m.npz, overlap 11-01..11-11):
+  - perp open: 92,668 both, 0 mismatch, max abs diff 0.0. perp close: same. Matches A4 item 4.
+  - funding at settlement minutes only: offset -1 gives 198 both, 0 mismatch. Offset 0 gives 84 mismatches, offset +1 gives 114. Matches A4 item 4.
+
+FIX items:
+1. The committed parity script misreports funding. L1R3_parity_check.py funding_offset_check compares every minute, not settlement minutes. It writes offset -1 mismatch 90,745 of 95,040, offset 0 mismatch 90,830, offset +1 mismatch 90,861. Those numbers look like a failed parity to any reader of the output file. Change the funding check to settlement minutes t0 = A + 480k only, rerun it, and commit the output JSON next to the prereg. A4 item 4 should cite that JSON.
+2. The spot parity claim is not reproducible from the delivered artifacts. A4 item 4 says spot close matches on 17,280 of 17,280 minutes for 11-01..11-02. dev_source.tar has no spot_parity.parquet, and the parity script prints "no spot parity file". Either commit the spot parity output and the spot_parity.parquet build step, or remove the spot claim from A4 item 4. The job does not use spot, so this is evidence only.
+3. Precondition before launch. run.sh defaults to PY=/work/venv/bin/python. I did not verify that path on the runner. The server has the working venv at /home/noroot/CODE/Coin_Trade/.venv (pyarrow 26.0.1, numpy 2.5.5). Confirm /work/venv/bin/python exists with numpy, pandas and pyarrow on the launch host, or set L1R3_PY explicitly. A missing interpreter exits with code 1 on import, which is a non-zero exit, but the run would not start.
+
+Note (not a FIX): the miss count for C1 should print 0. If it prints more than 0, the event-exclusion claim in A4 item 2 is wrong and the 2% rule must be re-checked.
