@@ -110,3 +110,8 @@ Reason: L3R3 final FIX (16e916d) item (c). The v1/v2 input read the tick_bars_20
 2. All-minute mismatch explained: the T2 panel's funding array is zero except at settlement minutes (about 0.2% nonzero), while the grid carries the rate as a step value on every minute. The roughly 90k all-minute mismatches are non-settlement minutes where the step is nonzero and the panel is zero. They are not a convention error; the settlement-only check is the relevant one.
 3. Spot: the spot close match (17,280 of 17,280 minutes, 2026-11-01..11-02) comes from spot_parity.parquet, which is not inside dev_source.tar. It is committed as L1R3_parity_fw3_spot_perp.json (output of L1R3_parity_check.py). The job signal does not use spot.
 4. Environment (fix 3): userdata.tpl builds /work/venv with numpy, pandas, scipy and pyarrow (goal_requirements.txt) and runs an import check at boot; run.sh calls /work/venv/bin/python.
+
+## 15. A5 note (2026-12-23; wording and PY default only; no logic or criteria change)
+1. Job tar changed from fw3 to fw4 (sha256 e22665090f263baf1099c8cb73409228aa7c3f7925034f55ca3ff29a2fafbb7d). Changes: the docstring at the loader now reads "no post-DEV data" instead of the CONFIRM wording; run.sh sets PY=${L1R3_PY:-python} (the runner puts /work/venv/bin first on PATH) instead of the absolute /work/venv path.
+2. dev_source.tar sha256 is unchanged: 9688b0fe323e9477657a3a475b987787d06012d22d7344fb08ef67208c74e9bb.
+3. fw3 was voided before any run (QUEUE_DONE.txt). preflight.sh w0 l1r3_fw4 first line: PASS.
