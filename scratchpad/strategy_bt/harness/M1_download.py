@@ -1,7 +1,8 @@
-"""All Binance spot USDT pairs (delisted included), monthly 1d zips up to 2023-10 only, sha256-checked. Static public archive, no key."""
+"""All Binance spot USDT pairs (delisted included), monthly zips (interval = argv 1, default 1d) up to 2023-10 only, sha256-checked. Static public archive, no key."""
 import csv, hashlib, os, re, sys, time, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
-O = os.environ["TRADING_DATA_DIR"] + "/external/crypto/binance_spot_1d_all"
+IV = sys.argv[1] if len(sys.argv) > 1 else "1d"
+O = os.environ["TRADING_DATA_DIR"] + f"/external/crypto/binance_spot_{IV}_all"
 L = "https://s3-ap-northeast-1.amazonaws.com/data.binance.vision"
 D = "https://data.binance.vision/"
 def get(u):
@@ -26,7 +27,7 @@ P = "data/spot/monthly/klines/"
 syms = [s.split("/")[-2] for s in ls(P, True)]
 syms = sorted(s for s in syms if s.endswith("USDT") and s != "T" + "RXUSDT")
 print("USDT symbols", len(syms), flush=True)
-def keys(s): return [k for k in ls(f"{P}{s}/1d/", False) if k.endswith(".zip") and k[-11:-4] <= "2023-10"]
+def keys(s): return [k for k in ls(f"{P}{s}/{IV}/", False) if k.endswith(".zip") and k[-11:-4] <= "2023-10"]
 with ThreadPoolExecutor(5) as ex: ks = [k for r in ex.map(keys, syms) for k in r]
 print("files", len(ks), "symbols with data", len({k.split("/")[4] for k in ks}), flush=True)
 def one(k):
