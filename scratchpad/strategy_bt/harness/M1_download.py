@@ -3,8 +3,8 @@ import csv, hashlib, os, re, sys, time, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 IV = sys.argv[1] if len(sys.argv) > 1 else "1d"
 QT, END = (sys.argv[2:4] + ["USDT", "2023-10"][len(sys.argv[2:4]):])
-assert END <= "2023-10"
-O = os.environ["TRADING_DATA_DIR"] + f"/external/crypto/binance_spot_{IV}_all" + ("" if QT == "USDT" else "_" + QT)
+assert END <= "2026-11"
+O = os.environ["TRADING_DATA_DIR"] + f"/external/crypto/binance_spot_{IV}_all" + ("" if QT == "USDT" else "_" + QT) + os.environ.get("SUF", "")
 L = "https://s3-ap-northeast-1.amazonaws.com/data.binance.vision"
 D = "https://data.binance.vision/"
 def get(u):
@@ -30,20 +30,20 @@ syms = [s.split("/")[-2] for s in ls(P, True)]
 syms = sorted(s for s in syms if s.endswith(QT) and s != "T" + "RX" + QT)
 print(QT, "symbols", len(syms), flush=True)
 def keys(s): return [k for k in ls(f"{P}{s}/{IV}/", False) if k.endswith(".zip") and k[-11:-4] <= END]
-with ThreadPoolExecutor(5) as ex: ks = [k for r in ex.map(keys, syms) for k in r]
+with ThreadPoolExecutor(8) as ex: ks = [k for r in ex.map(keys, syms) for k in r]
 print("files", len(ks), "symbols with data", len({k.split("/")[4] for k in ks}), flush=True)
 def one(k):
     p = f"{O}/zip/{k.split(chr(47))[-1]}"
-    want = get(D + k + ".CHECKSUM").decode().split()[0]
+    want = get(D + urllib.parse.quote(k) + ".CHECKSUM").decode().split()[0]
     if not (os.path.exists(p) and hashlib.sha256(open(p, "rb").read()).hexdigest() == want):
-        b = get(D + k)
+        b = get(D + urllib.parse.quote(k))
         if hashlib.sha256(b).hexdigest() != want: return (k, "SHA_MISMATCH", want)
         open(p + ".tmp", "wb").write(b); os.replace(p + ".tmp", p)
     return (k, "OK", want)
 t = time.time(); res = []
-with ThreadPoolExecutor(5) as ex:
+with ThreadPoolExecutor(8) as ex:
     for i, r in enumerate(ex.map(one, ks)):
         res.append(r)
         if i % 2000 == 0: print(i, round(time.time() - t), flush=True)
-csv.writer(open(f"{O}/MANIFEST.csv", "w")).writerows([("key", "status", "sha256")] + res)
+csv.writer(open(f"{O}/MANIFEST.csv", "w", encoding="utf-8")).writerows([("key", "status", "sha256")] + res)
 print("DONE", len(res), "bad", sum(r[1] != "OK" for r in res), round(time.time() - t), flush=True)
