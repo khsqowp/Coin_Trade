@@ -66,3 +66,90 @@ Break-even (cost only, cash 0): daily funding per unit notional ~0.000040 (A4 co
 - XS realistic exit (spot path after perp death) and gap-only event count: needs a new prereg.
 
 Files: scratchpad/strategy_bt/harness/D2_xs_forensics.py, D2_xs_events.py, D2_xs_events.json, D2_breakeven.py.
+
+---
+
+## Closure pass (DESCRIPTIVE; instrumented copies; no pass claims; TRAIN only)
+
+Verification first: `D2_A3_engine_instr.py` and `D2_A4_job_instr.py` are text-patched copies of the job engines (originals untouched; each patch asserted to match exactly once). Equity paths equal the originals (A3 max diff 0.0; A4 C1 ann/HG identical). Identity checks: A3 (E-1) minus (spot+perp+funding-cost) = 1e-15; A3 fee split vs stored cost = 0.0; A4 cost split vs stored cost = 3e-18. Headline reproduction: A3 C1 9.0590489% / C3 10.974152%; A4 C1 7.419768% / C3 8.085195% (all to 0 difference). Raw: `D2_waterfall.json`, `D2_final.json`.
+
+### (1) CLOSED: A3 waterfall (cumulative over sample, fraction of equity; per-year = additive sum / 3.34 yr)
+
+| item | A3 C1 (BTC) | A3 C3 (BTC+ETH) |
+|---|---|---|
+| funding income | +34.07% (+10.22%/yr) | +42.11% (+12.63%/yr) |
+| basis PnL (spot leg + perp leg) | -0.16% (-0.05%/yr) | -0.20% (-0.06%/yr) |
+| spot fee | -0.186% | -0.195% |
+| perp fee | -0.186% | -0.195% |
+| roll cost (= spot+perp fees above) | -0.372% (-0.11%/yr) | -0.390% (-0.12%/yr) |
+| margin top-up drag | 0 (no top-up in A3) | 0 |
+| idle collateral (mean share of equity, 0% cash) | 50.2% | 54.1% |
+| delisting write-off | 0 | 0 |
+
+Note: the additive per-year sum (10.06%) is above the compounded ann (9.06%); the ~1pt difference is compounding and timing of an equity-scaled sum, not a cost item. Idle-collateral drag at cash yield y is about 0.50 x y per year of equity (descriptive; y not chosen).
+
+### (2) CLOSED: A4 waterfall (cumulative, fraction of equity)
+
+| item | A4 C1 | A4 C3 |
+|---|---|---|
+| funding | +29.35% | +32.02% |
+| spot fee on rolls | -0.947% | -0.869% |
+| perp fee on rolls | -0.947% | -0.869% |
+| spot fee on top-ups / releases | -0.166% | -0.209% |
+| perp fee on top-ups / releases | -0.166% | -0.209% |
+| **total cost** | **-2.227%** (roll -1.895%, top-up drag -0.333%) | **-2.155%** (roll -1.738%, top-up -0.418%) |
+| basis (derived residual) | -0.17% | -0.27% |
+| top-ups / releases / rebalanced notional | 13 / 5 / 5.54 | 28 / 15 / 6.96 |
+| mean spot notional share of equity | 49.7% | 43.9% |
+
+Top-up drag in HG terms: with the top-up band switched off (no top-ups), A4 C1 HG = 2.17% (vs 2.00% base) but with 4 liquidation breaches. So the top-up costs about 0.17 pt of HG net, and its main effect is the safety it buys (0 breaches).
+
+### (3) CLOSED: single-lever sensitivity (DESCRIPTIVE; not results; no cell claimed)
+
+| gap | lever | value tried | result | closes it? |
+|---|---|---|---|---|
+| A3 C1 G1: 9.06% vs T 9.54% (0.48 pt) | fee bps | 0 bp (base 6) | 9.16% | No (0.10 pt only; no fee bracket reaches T) |
+| | funding threshold theta | 0 to 1e-4 | 9.06% (no change) | No (2e-4 gives 7.92%) |
+| | collateral ratio | 1.20 -> 1.091 | 9.54% at 1.091 | Yes on G1 only; G4 breaches rise 16 -> 26, so G4 still fails |
+| | roll frequency | semiannual (180 d) | 10.16%, breaches 77 | Yes on G1 only (new cell; G4 still fails); monthly 7.78% |
+| A4 C1 HG: 2.00% vs 3.0% (1.00 pt) | fee bps | 0 bp | HG 2.59% | No (closes 0.59 pt; no fee bracket reaches 3.0%) |
+| | funding threshold theta | 0 to 1e-4 | 2.00% (no change); 2e-4 gives 0.40% | No |
+| | top-up band (M_MIN, M_MAX) | M_MIN 0.30 to 0.60; M_MAX 1.6 to 2.5 | best 2.19% (0.30, 1.6) | No |
+| | top-up off | no top-ups | HG 2.17%, 4 breaches | No |
+| | roll frequency | monthly / semiannual | 1.06% / 1.45% | No |
+
+Read: for A4 no single lever in the tested ranges reaches 3.0%; the residual gap is the 2022-23 funding level (BTC mean 0.000114 per day). For A3 C1, G1 can be closed by collateral or roll frequency, but G4 (liquidation) still fails, so the cell does not pass.
+
+### (4) CLOSED: XS write-off bound table (fraction of spot-leg notional lost on forced exit; 0% = no write-off, 100% = job result)
+
+| cell | 0% | 25% | 50% | 75% | 100% |
+|---|---|---|---|---|---|
+| L30_K3_m0.5_always | +12.2% | +2.1% | -8.1% | -18.2% | -28.5% |
+| L30_K3_m0.5_notbear | +12.2% | +5.1% | -2.3% | -10.2% | -18.7% |
+| L30_K3_m1.0_always | +9.1% | +1.7% | -5.7% | -13.1% | -20.5% |
+| L30_K3_m1.0_notbear | +9.1% | +3.9% | -1.4% | -6.9% | -12.8% |
+| L30_K10_m0.5_always | +10.5% | +6.4% | +2.4% | -1.6% | -5.5% |
+| L30_K10_m0.5_notbear | +9.8% | +6.7% | +3.6% | +0.4% | -2.7% |
+| L30_K10_m1.0_always | +7.9% | +4.9% | +1.9% | -1.1% | -4.0% |
+| L30_K10_m1.0_notbear | +7.4% | +5.0% | +2.7% | +0.4% | -1.8% |
+| L90_K3_m0.5_always | +13.0% | +9.6% | +6.1% | +2.3% | -1.6% |
+| L90_K3_m0.5_notbear | +12.5% | +9.2% | +5.8% | +2.2% | -1.6% |
+| L90_K3_m1.0_always | +9.7% | +7.2% | +4.7% | +2.1% | -0.7% |
+| L90_K3_m1.0_notbear | +9.3% | +7.0% | +4.5% | +2.0% | -0.7% |
+| L90_K10_m0.5_always | +9.9% | +6.3% | +2.7% | -1.0% | -4.8% |
+| L90_K10_m0.5_notbear | +9.1% | +5.6% | +2.0% | -1.7% | -5.4% |
+| L90_K10_m1.0_always | +7.4% | +4.8% | +2.1% | -0.6% | -3.3% |
+| L90_K10_m1.0_notbear | +6.8% | +4.2% | +1.6% | -1.0% | -3.7% |
+
+Bound reading: the +7-13% figure is the 0% row. It holds only if a delisted spot leg can be exited at its last close. At 25% loss most cells stay positive; at 50% or more, the K3 cells turn negative. Bound table, not a result.
+
+### (5) CLOSED: XS NaN forced-exit defect, event count (16 cells, 72 events total)
+
+- Trigger: `bad = held & ~(finite S,P,F,H on day d)` forces exit on any non-finite value, including single-day data gaps.
+- Events: 72 forced-exit events across the 16 cells (K3 cells 2-8 each, K10 cells 5-8 each). Trigger in all 72 is a perp NaN; 0 are spot NaN.
+- Gap-type (perp value resumes after the event, i.e. a data gap, not a delisting): **20 of 72**. Each one writes off a spot leg that a data gap, not a delisting, made untradeable.
+- Permanent perp endings: 52 of 72.
+- Unique (name, day) events: 10, shared across cells.
+- Effect of the gap-type events on the headline is not separated here (OPEN, needs a no-gap-trigger variant, which is a new trial).
+
+Files: `scratchpad/strategy_bt/harness/D2_A3_engine_instr.py`, `D2_A4_job_instr.py`, `D2_waterfall.py`, `D2_waterfall.json`, `D2_final.py`, `D2_final.json`.
