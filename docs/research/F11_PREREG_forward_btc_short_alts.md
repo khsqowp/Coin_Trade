@@ -6,3 +6,7 @@ Idea comes from results already seen (alts lagged BTC in V11, V13, U1), so nothi
 - A delisted coin is closed at its last price. No stop rule, no filter, no parameter search.
 - Forward window: 2026-12-24..2027-12-31, one review. Keep only if CAGR is above BTC hold and MDD is not worse than BTC hold.
 - Descriptive history 2020-04..2026-11 is computed once, labelled SEEN, to show the squeeze risk; it cannot promote or change the rule.
+
+## A1 (2026-12-23, before any forward day)
+- The position is first entered at the 2026-12-24 open, then rebalanced on the first day of each month.
+- Non-crypto includes every Binance TRADIFI_PERPETUAL contract, identified by contract type.
