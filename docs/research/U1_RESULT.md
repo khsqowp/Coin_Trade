@@ -16,3 +16,7 @@ Reading. New perps lagged BTC in both windows and the portfolio ended above BTC 
 Separate per-event check on DEV (U1_check_dev.py): BTC minus coin plus funding minus 0.3 percent, 30 days from day 7: mean +11.6 percent, median +15.8, positive in 70 to 78 percent of events each year, +8.4 without the best ten. Events overlap, so no t-statistic is quoted as evidence.
 
 Limits. CONFIRM prices had been loaded for M5 and the 2024-2025 listing slump is public knowledge. Renamed contracts may remain. Funding is approximated from daily closes. A plain daily-bar stop cannot show intraday squeezes and margin calls. No rule was tuned after DEV.
+
+## Independent audit (2026-12-23)
+
+Reproduced from the raw zips with a separate implementation: DEV 11.30x, CONFIRM 2.59x, daily overlay difference 7e-18; the audit placebo share on CONFIRM was 90.8 percent (different random draws). Data and universe defects found: PREMARKET non-crypto names included, the rename list incomplete, three old coins excluded because their tickers were reused, archive day gaps treated as delisting, three events without funding records. Fixing the first four together gives DEV 10.90x (p 0.037, drawdown margin 0.5 points) and CONFIRM 2.54x (placebo 89.4 percent, drawdown -74 vs -53). The verdict REJECT stands. XS6 reproduces; adding the drift trading cost gives 13.42x instead of 13.51x. Audit code: trading_data/cache/u1_20261223/audit/.
