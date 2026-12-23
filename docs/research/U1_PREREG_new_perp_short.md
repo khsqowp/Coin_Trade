@@ -25,3 +25,12 @@ Any failure: REJECT and CONFIRM is not computed.
 CONFIRM criteria: C1 mean above zero, C2 above zero at 30 bp, C3 placebo above 95 percent, C4 drawdown no worse than BTC.
 
 Forbidden: changing the primary cell, stop, sizing, costs or universe after seeing a result.
+
+## Amendments 2026-12-23, after code review, before any result
+A1 Entry uses only the entry-day close. A missing later bar settles the position at the last close. D2 and C2 add a 10 percent loss on every such early end.
+A2 Events without a non-empty pool of perps older than 180 days are dropped from both the real and the placebo side.
+A3 Funding is charged on the average of opening and closing position value. On a stop day only the unfavourable funding and BTC hedge move are counted.
+A4 Turnover is measured against current equity, with one netted BTC position.
+A5 Renamed contracts are excluded: POL S A SKY RENDER KAIA G BEAMX LUNA2 DODOX ELIZAOS. Other renames may remain and count as new listings; non-crypto underlyings are taken from the current exchange metadata plus a fixed list.
+A6 CONFIRM code refuses to run unless DEV passed.
+A7 After listing the event names (no returns): DOTECO (index contract), BTTC and LUNC (redenomination or old coin) are excluded.
