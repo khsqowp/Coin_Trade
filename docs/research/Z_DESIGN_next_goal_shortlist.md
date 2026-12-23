@@ -56,3 +56,7 @@ Short-volume ratio, BVOL variance premium, SEC accruals, House PTR drift, trade-
 - sigma and effect values quoted from D5 are assumed magnitudes, not DEV measurements.
 - No cost, N_eff, or MDE was computed for this note; unknowns are marked unknown.
 - Any real test needs a window not already consumed and a pre-registered criterion, per the shared denominator (7,263,586 as of 2026-12-16 plus later L1 cells).
+
+## Update 2026-12-23 13:55 KST (main thread)
+
+Hypothesis 2 (spot-perp basis dislocation) is no longer blocked: the DEV spot rebuild and the cluster N_eff were computed after this note was written, see L1R3B_NEFF.md (commit 0d5744c). Result NOT_POWERED: 563 events in K = 16 burst clusters (BNB 518, concentrated on 11-02 and 11-03), clustered MDE 73 bp against a 12 bp cost hurdle, 595 clusters would be needed. Rank 2 should be read as closed on the current DEV window, reopened only by a longer spot history or forward collection.
