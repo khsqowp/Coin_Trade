@@ -45,3 +45,7 @@
 - V36 공적분 필터 탓만이 아니라 "항상 K 쌍" 설정에서도 자본 활용이 10% 미만이라 현 구조로는 페어 매매의 수익성을 검증할 수 없다. 이 가설은 현재 규칙 하에서 폐기 후보다.
 - 추가 파라미터 탐색(12개 초과)은 프리레그 위반이므로 하지 않는다. 재검토하려면 새 사전등록(예: 진입 기준을 formation 분위수로 바꾸는 안)으로만 한다.
 - 레지스트리 기록, 커밋, AWS 실행 없음.
+
+## Correction from `V43_AUDIT.md`
+
+The explanation that a 2-sigma divergence rarely triggers is wrong: 27% of active pair-days have |z| >= 2. Gross exposure is low because a position is closed at the first zero crossing, so the average holding time is about one day. It is the rule, not a bug; the verdict is unchanged.
