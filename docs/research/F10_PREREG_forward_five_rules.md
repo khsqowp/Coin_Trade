@@ -11,3 +11,6 @@ A frozen-universe symbol delisted before the forward window (absent from exchang
 
 ## A3 (2026-12-23 UTC, before any forward day)
 "Cannot be traded in the window" means: the contract is not in TRADING status on Binance when the window starts (absent, SETTLING, closed). All such frozen-universe symbols (for example FTTUSDT) are absent. The list is taken once at the first write and kept. A delisting that happens inside the window is not handled by the frozen runners; the scorer then refuses and the closure rule must be added before that record continues.
+
+## A4 (2026-12-23 UTC, before any forward day)
+Some contracts now settle funding every 4 hours or less. All actual settlements are paid: they are summed into the 8-hour slot (00, 08, 16 UTC) that closes them, so the frozen runners receive the 8-hour series they expect. No settlement is dropped or invented. Slot timing can differ by a few hours.
