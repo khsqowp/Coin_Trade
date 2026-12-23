@@ -14,3 +14,7 @@ What is already known, so a pass is read with it:
 - A backward test on Binance spot 2019 lost money (-5% to -14%), on a short and thin sample.
 - About a year of weekly blocks has low power; a fail does not prove there is no edge.
 - Data from 2023-11-06 to 2026-12-24 has not been looked at for this signal and is not part of this rule. Using it needs the user's approval.
+
+## A1 (2026-12-24, before any window data): secondary figure to report
+
+Next to the sleeve, report spot BTC hold plus 1.0 gross of this sleeve on margin (V49 mix M1) against spot BTC hold: total return and max drawdown. It is reported only; it changes no keep rule. On TRAIN, M1 had CAGR +108% against +46% with about equal drawdown, chosen after seeing the sleeve, so that figure is not evidence.
