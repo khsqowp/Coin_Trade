@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
-"""Forward scorer for F12 (14/3/8 rotation), F13 (F12 + short-leg guard) and the F10 status.
+"""Forward scorer for F12 (14/3/8 rotation), F13 (F12 + short-leg guard) and F14 (design C).
 
 Preregs: docs/research/F12_PREREG_forward_rotation.md, F13_PREREG_forward_rotation_short_guard.md,
-F10_PREREG_forward_five_rules.md. Forward evidence starts 2026-12-24; nothing earlier counts.
+F14_PREREG_forward_design_c.md. F10 has its own scorer and is not written here.
+Forward evidence starts 2026-12-24; nothing earlier counts.
 Run by hand only (no schedule):
-  --fetch      public Binance futures REST, no key -> trading_data/external/crypto/binance_forward_rot/
-  --score      writes trading_data/cache/forward/{F10,F12,F13}.json (empty record until 2026-12-24 closes)
-  --selfcheck  F12 engine vs V14_A figures; F10 stored V9 artefacts
-  --seen       F13 one SEEN run 2023-11..2026-11, F12 beside it -> trading_data/cache/forward/F13_seen.json
+  --fetch          public Binance futures REST, no key -> trading_data/external/crypto/binance_forward_rot/
+  --score          writes trading_data/cache/forward/{F12,F13,F14}.json. Refuses unless the last fetch is clean
+                   and runs through the last complete day. If overlapping past days differ from the stored record,
+                   the old file is kept and the new one goes to {rule}.rerun_mismatch_<stamp>.json (exit 2).
+  --selfcheck      F12 engine vs V14_A figures; stored V9 artefacts (F10 status, read only)
+  --selfcheck-f14  F14 engine vs V14-B fix2 figures
+  --guard-test     assert-based check of the F13 short guard on a synthetic short rising 3 percent a day
+  --seen           F13 one SEEN run 2023-11..2026-11, F12 beside it -> trading_data/cache/forward/F13_seen.json
 """
 import argparse
 import ast
@@ -44,8 +49,7 @@ GUARD = 2.0
 FIRST_EVIDENCE = pd.Timestamp('2026-12-24')
 ARCH_END = pd.Timestamp('2026-11-30')
 SEEN_WIN = (pd.Timestamp('2023-11-01'), pd.Timestamp('2026-11-30'))
-PREREG = {'F10': 'docs/research/F10_PREREG_forward_five_rules.md',
-          'F12': 'docs/research/F12_PREREG_forward_rotation.md',
+PREREG = {'F12': 'docs/research/F12_PREREG_forward_rotation.md',
           'F13': 'docs/research/F13_PREREG_forward_rotation_short_guard.md',
           'F14': 'docs/research/F14_PREREG_forward_design_c.md'}
 
@@ -125,10 +129,12 @@ def pit_mask(C, Q, level):
     return ((rk <= N_TOP) & med.notna()).reindex(columns=C.columns, fill_value=False)
 
 
-def run(O, C, F, S, M, anchor, off, fee, exec_, guard):
+def run(O, C, F, S, M, anchor, off, fee, exec_, guard, trace=None):
     """One start offset, shares so weights drift between rebalances.
     exec_='close': fill at the decision close (V14_A convention). exec_='open': decision at close t, fill at open t+1 (F12 prereg).
-    guard: a short whose close reaches guard * entry is closed at the next open; the slot stays flat until the next rebalance."""
+    guard: a short whose close reaches guard * entry is closed at the next open and stays flat until the next rebalance decision.
+    entry: the price at which a short was opened; kept across rebalances while the short stays open, reset on close or flip.
+    trace: optional list that receives the end-of-day share vector (tests)."""
     dates = C.index
     cv, ov = C.to_numpy(float), O.to_numpy(float)
     fv, sv, mv = np.nan_to_num(F.to_numpy(float)), S.to_numpy(float), M.to_numpy(bool)
@@ -139,35 +145,45 @@ def run(O, C, F, S, M, anchor, off, fee, exec_, guard):
     q, entry, cash = np.zeros(n), np.zeros(n), 1.0
     nav = np.ones(T)
     pend_w, pend_g = None, np.zeros(n, bool)
+    blocked = np.zeros(n, bool)  # guard-closed shorts: flat until the next rebalance decision
     trades = guards = 0
 
     def settle(old, new, px):  # cash change when moving old -> new shares at px, fee on traded notional
         val = np.nan_to_num((new - old) * px)
         return -val.sum() - fee * np.abs(val).sum()
 
+    def entry_after(old, new, px, prev):  # a short that stays short keeps its opening price; a newly opened short takes px
+        kept = (old < 0) & (new < 0)
+        return np.where(kept, prev, np.where(new < 0, px, 0.0))
+
     for t in range(T):
         px = ov[t]
-        if exec_ == 'open' and pend_w is not None:
-            E = cash + np.nansum(q * px)
-            new = np.where(pend_w != 0, pend_w * E / px, 0.0)
-            cash += settle(q, new, px)
-            entry = np.where(pend_w != 0, px, entry)
-            q, pend_w = new, None
-            trades += 1
-        elif pend_g.any():
-            g = pend_g & (q != 0)
+        if pend_g.any():  # guard closes triggered at the previous close, at this open (also on pending-fill days)
+            g = pend_g & (q < 0)
             new = np.where(g, 0.0, q)
             cash += settle(q, new, px)
+            entry = entry_after(q, new, px, entry)
             q = new
             guards += int(g.sum())
+        if exec_ == 'open' and pend_w is not None:
+            w = np.where(blocked, 0.0, pend_w)
+            E = cash + np.nansum(q * px)
+            new = np.where(w != 0, w * E / px, 0.0)
+            cash += settle(q, new, px)
+            entry = entry_after(q, new, px, entry)
+            q, pend_w = new, None
+            trades += 1
         pend_g = np.zeros(n, bool)
         dead = (q != 0) & ~np.isfinite(cv[t])  # no bar today: closed at its last price
         if dead.any():
             new = np.where(dead, 0.0, q)
             cash += settle(q, new, last[t])
+            entry = entry_after(q, new, last[t], entry)
             q = new
         if t > 0:
             cash -= np.nansum(q * last[t - 1] * fv[t])
+        if dec[t]:
+            blocked[:] = False  # a rebalance decision ends the guard flat-hold
         if exec_ == 'close' and dec[t]:
             ok = mv[t] & np.isfinite(cv[t]) & np.isfinite(sv[t])
             w = V.target(sv[t], ok)
@@ -175,7 +191,7 @@ def run(O, C, F, S, M, anchor, off, fee, exec_, guard):
             pc = np.where(np.isfinite(cv[t]), cv[t], last[t])
             new = np.where(w != 0, w * E / pc, 0.0)
             cash += settle(q, new, pc)
-            entry = np.where(w != 0, pc, entry)
+            entry = entry_after(q, new, pc, entry)
             q = new
             trades += 1
         elif exec_ == 'open' and dec[t]:
@@ -183,7 +199,10 @@ def run(O, C, F, S, M, anchor, off, fee, exec_, guard):
             pend_w = V.target(sv[t], ok)
         if guard is not None:
             pend_g = (q < 0) & np.isfinite(cv[t]) & (cv[t] >= guard * entry)
+            blocked |= pend_g
         nav[t] = cash + np.nansum(q * last[t])
+        if trace is not None:
+            trace.append(q.copy())
     prev = np.r_[1.0, nav[:-1]]
     return nav / prev - 1, {'trades': trades, 'guard_closes': guards}
 
@@ -199,19 +218,31 @@ def run_all(O, C, F, S, M, anchor, exec_, guard, fee):
 
 def prep(panel, level):
     O, C, Q, F, FO = panel
-    return {'O': O, 'C': C, 'F': F, 'ret': C / C.shift(1) - 1, 'sig': C / C.shift(LB) - 1, 'M': pit_mask(C, Q, level)}
+    return {'O': O, 'C': C, 'F': F, 'FO': FO, 'sig': C / C.shift(LB) - 1, 'M': pit_mask(C, Q, level)}
+
+
+def funding_gap(C, FO, a, b):
+    """Priced symbol-days in the window with no funding record. Those days book funding as 0, so they are counted here."""
+    have = C.loc[a:b].notna()
+    miss = have & (FO.loc[a:b] == 0)
+    n_have, n_miss = int(have.to_numpy().sum()), int(miss.to_numpy().sum())
+    return {'symbol_days_priced': n_have, 'symbol_days_without_funding': n_miss,
+            'share': round(n_miss / n_have, 6) if n_have else None}
 
 
 def stats(P, a, b, exec_, guard, keep_daily=False):
     sl = {k: P[k].loc[a:b] for k in ('O', 'C', 'F', 'sig', 'M')}
     dates = sl['C'].index
-    btc = P['ret']['BTCUSDT'].loc[a:b].fillna(0.0).to_numpy(float)
+    # BTC hold starts on the strategy's first day with a flat first day, as the strategy NAV does
+    btc = sl['C']['BTCUSDT'].pct_change(fill_method=None).fillna(0.0).to_numpy(float)
     out = {'window': [str(a.date()), str(b.date())], 'exec': exec_, 'guard_close_multiple': guard,
            'btc_hold': V.metrics(btc, dates)}
     for name, fee in FEE.items():
         rows, avg = run_all(sl['O'], sl['C'], sl['F'], sl['sig'], sl['M'], a, exec_, guard, fee)
-        block = {'cagr_mean_offsets': float(np.mean([r['cagr'] for r in rows])), 'avg_net': V.metrics(avg, dates),
-                 'per_offset': rows, 'btc_plus_half_sleeve': V.metrics(0.5 * btc + 0.5 * avg, dates)}
+        block = {'cagr_mean_offsets': float(np.mean([r['cagr'] for r in rows])),
+                 'mdd_mean_offsets': float(np.mean([r['mdd'] for r in rows])),
+                 'avg_net': V.metrics(avg, dates), 'per_offset': rows,
+                 'btc_plus_half_sleeve': V.metrics(0.5 * btc + 0.5 * avg, dates)}
         if keep_daily:
             block['daily_net_avg'] = {str(d.date()): float(x) for d, x in zip(dates, avg)}
         out[name] = block
@@ -233,17 +264,25 @@ def f14_run(C, Q, F, drop):
 
 
 def f14_stats(panel, end):
-    _O, C, Q, F, _FO = panel
+    _O, C, Q, F, FO = panel
+    # first-seen contract class per symbol, accumulated by fetch: a delisted name keeps its class
     contracts = json.loads((FWD / 'contract_types.json').read_text(encoding='utf-8'))
-    runs, btc_r = f14_run(C, Q, F, lambda c: contracts.get(c) != 'PERPETUAL')
+    runs, _btc_r = f14_run(C, Q, F, lambda c: contracts.get(c) != 'PERPETUAL')
     a = FIRST_EVIDENCE
-    btc_w = btc_r.loc[a:end]
-    out = {'window': [str(a.date()), str(end.date())], 'btc_hold': B.stats(btc_w)}
+    btc_w = C['BTCUSDT'].loc[a:end].pct_change(fill_method=None).fillna(0.0)
+    out = {'window': [str(a.date()), str(end.date())], 'btc_hold': B.stats(btc_w),
+           'funding_gap': funding_gap(C, FO, a, end)}
     for bp in (10, 20):
         cagr, avg, rows = B.phase_avg(runs, f'net{bp}', (a, end))
-        mix_cagr = B.stats(0.5 * btc_w + 0.5 * avg.reindex(btc_w.index))['CAGR']
-        out[f'{bp}bp'] = {'sleeve_phase_avg_cagr': cagr, 'btc_plus_half_sleeve_cagr': mix_cagr,
-                          'pass': bool(cagr > 0 and mix_cagr >= out['btc_hold']['CAGR']), 'per_phase': rows}
+        avg = avg.reindex(btc_w.index)
+        if avg.isna().any():
+            raise SystemExit('REFUSED: F14 sleeve has missing days in the window')
+        mix = B.stats(0.5 * btc_w + 0.5 * avg)
+        out[f'{bp}bp'] = {'sleeve_phase_avg_cagr': cagr,
+                          'sleeve_mdd_mean_offsets': float(np.mean([r['MDD'] for r in rows])),
+                          'btc_plus_half_sleeve_cagr': mix['CAGR'],
+                          'pass': bool(cagr > 0 and mix['CAGR'] >= out['btc_hold']['CAGR']),
+                          'per_phase': rows, 'daily_net_avg': {str(d.date()): float(x) for d, x in avg.items()}}
     return out
 
 
@@ -281,14 +320,13 @@ def _get(path, params):
     raise err
 
 
-def fetch(end):
-    (FWD / 'klines_1d').mkdir(parents=True, exist_ok=True)
-    (FWD / 'funding').mkdir(parents=True, exist_ok=True)
-    if end < ARCH_END + pd.Timedelta(days=1):
-        print('no day after the archive end is complete yet; nothing to fetch', flush=True)
-        return
+def _fetch_all(end):
     ex = _get('/fapi/v1/exchangeInfo', {})
-    write(FWD / 'contract_types.json', {x['symbol']: x.get('contractType') for x in ex['symbols']})
+    cmap_p = FWD / 'contract_types.json'
+    cmap = json.loads(cmap_p.read_text(encoding='utf-8')) if cmap_p.exists() else {}
+    for x in ex['symbols']:
+        cmap.setdefault(x['symbol'], x.get('contractType'))  # first seen wins; delisted names keep their class
+    write(cmap_p, cmap)
     syms = sorted(s['symbol'] for s in ex['symbols'] if s.get('contractType') == 'PERPETUAL'
                   and s.get('quoteAsset') == 'USDT' and s.get('status') == 'TRADING')
     start_ms = int(pd.Timestamp('2026-12-01').value // 10 ** 6)
@@ -311,53 +349,158 @@ def fetch(end):
     print(f'fetched {len(syms) - len(errors)} of {len(syms)} symbols through {end.date()}, errors {len(errors)}', flush=True)
 
 
+def fetch(end):
+    (FWD / 'klines_1d').mkdir(parents=True, exist_ok=True)
+    (FWD / 'funding').mkdir(parents=True, exist_ok=True)
+    if end < ARCH_END + pd.Timedelta(days=1):
+        print('no day after the archive end is complete yet; nothing to fetch', flush=True)
+        return
+    try:
+        _fetch_all(end)
+    except Exception as e:  # a failed fetch must leave a manifest that score refuses
+        write(FWD / 'MANIFEST.json', {'fetched_utc': dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds'),
+                                      'through_day': str(end.date()), 'symbols_requested': None,
+                                      'errors': [{'symbol': '*', 'error': str(e)[:200]}]})
+        raise
+
+
+def _daily_points(obj, path=()):
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k == 'daily_net_avg':
+                for d, x in v.items():
+                    yield (path + (k, d)), x
+            else:
+                yield from _daily_points(v, path + (k,))
+
+
+def overlap_diffs(old, new):
+    o, n = dict(_daily_points(old)), dict(_daily_points(new))
+    return sorted(k for k in o.keys() & n.keys() if not np.isclose(o[k], n[k], rtol=0, atol=1e-12))
+
+
+def emit(name, rec, stamp):
+    """Write the record unless an overlapping past day changed; then keep the old file and set the new one aside."""
+    path = OUT / f'{name}.json'
+    if path.exists():
+        diffs = overlap_diffs(json.loads(path.read_text(encoding='utf-8')), rec)
+        if diffs:
+            aside = OUT / f'{name}.rerun_mismatch_{stamp}.json'
+            write(aside, rec)
+            print(f'MISMATCH {name}: {len(diffs)} past values differ, first {diffs[0]}; kept {path}; new record at {aside}', flush=True)
+            return False
+    write(path, rec)
+    print(name, rec['status'], 'days', rec['days_recorded'], flush=True)
+    return True
+
+
+def refusal(end):
+    """Why this run must not write records, or None."""
+    man_p = FWD / 'MANIFEST.json'
+    if not man_p.exists():
+        return 'no fetch manifest'
+    man = json.loads(man_p.read_text(encoding='utf-8'))
+    if man.get('errors'):
+        return f"last fetch had {len(man['errors'])} error entries"
+    if man.get('through_day') != str(end.date()):
+        return f"last fetch runs through {man.get('through_day')}, not {end.date()}"
+    return None
+
+
 def score(end):
     OUT.mkdir(parents=True, exist_ok=True)
+    why = refusal(end)
+    if why:
+        print('REFUSED, no record written:', why, flush=True)
+        sys.exit(1)
     panel = load(end)
     P = prep(panel, 'f12')
-    print('panel through', P['C'].index[-1].date(), 'columns', P['C'].shape[1], flush=True)
+    C = P['C']
+    through = C['BTCUSDT'].last_valid_index()
+    if through != end:
+        print(f'REFUSED, no record written: BTCUSDT bar missing at {end.date()} (last real bar {through.date()})', flush=True)
+        sys.exit(1)
+    stamp = dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')
     base = {'label': 'FORWARD', 'as_of_utc': dt.datetime.now(dt.timezone.utc).isoformat(timespec='seconds'),
-            'last_complete_day': str(end.date()), 'data_through': str(P['C'].index[-1].date()),
+            'last_complete_day': str(end.date()), 'data_through': str(through.date()),
             'first_evidence_day': str(FIRST_EVIDENCE.date()), 'no_orders': True}
+    live = end >= FIRST_EVIDENCE
+    empty = dict(status='EMPTY_RECORD', days_recorded=0,
+                 note='no complete forward day yet; evidence starts 2026-12-24, nothing before it counts')
+    recs = {}
     for rule, guard in (('F12', None), ('F13', GUARD)):
         rec = dict(base, rule=rule, prereg=PREREG[rule], fill='next daily open', exclusions='f12')
-        if end < FIRST_EVIDENCE:
-            rec.update(status='EMPTY_RECORD', days_recorded=0,
-                       note='no complete forward day yet; evidence starts 2026-12-24, nothing before it counts')
-        else:
-            rec.update(status='OK', days_recorded=len(P['C'].loc[FIRST_EVIDENCE:end]),
+        if live:
+            rec.update(status='OK', days_recorded=len(C.loc[FIRST_EVIDENCE:end]),
+                       funding_gap=funding_gap(C, P['FO'], FIRST_EVIDENCE, end),
                        **stats(P, FIRST_EVIDENCE, end, 'open', guard, keep_daily=True))
-        write(OUT / f'{rule}.json', rec)
-        print(rule, rec['status'], 'days', rec['days_recorded'], flush=True)
+        else:
+            rec.update(empty)
+        recs[rule] = rec
     rec = dict(base, rule='F14', prereg=PREREG['F14'], exclusions='contract_type != PERPETUAL',
                convention='V14-B design C: close-to-close, offsets 0 and 1 averaged, K=12, R=2')
-    if end < FIRST_EVIDENCE:
-        rec.update(status='EMPTY_RECORD', days_recorded=0,
-                   note='no complete forward day yet; evidence starts 2026-12-24, nothing before it counts')
-    else:
-        rec.update(status='OK', days_recorded=len(P['C'].loc[FIRST_EVIDENCE:end]), **f14_stats(panel, end))
-    write(OUT / 'F14.json', rec)
-    print('F14', rec['status'], 'days', rec['days_recorded'], flush=True)
-    write(OUT / 'F10.json', dict(base, rule='F10', prereg=PREREG['F10'], status='NOT_IMPLEMENTED', days_recorded=0,
-                                 note='five V9 rules not wired: each frozen runner has its own engine, end hardcoded to 2026-11-30, no saved daily NAV. No forward record is produced; see --selfcheck for stored artefacts.'))
-    print('F10 NOT_IMPLEMENTED', flush=True)
+    rec.update(dict(status='OK', days_recorded=len(C.loc[FIRST_EVIDENCE:end]), **f14_stats(panel, end)) if live else empty)
+    recs['F14'] = rec
+    ok = [emit(k, v, stamp) for k, v in recs.items()]
+    if not all(ok):
+        sys.exit(2)
 
 
 def seen():
     a, b = SEEN_WIN
     P = prep(load(b), 'f12')
     res = {'F12': stats(P, a, b, 'open', None), 'F13': stats(P, a, b, 'open', GUARD)}
+    path = OUT / 'F13_seen.json'
+    if path.exists():
+        path.rename(OUT / 'F13_seen.INVALID_pre_guard_fix.json')
+        print('old F13_seen.json moved to F13_seen.INVALID_pre_guard_fix.json (invalid: guard entry reset at every rebalance, '
+              'guard dropped on pending-fill days, BTC benchmark not aligned to first day)', flush=True)
     out = {'label': 'SEEN', 'rule': 'F13', 'prereg': PREREG['F13'], 'window': [str(a.date()), str(b.date())],
            'guard_close_multiple': GUARD, 'threshold_note': 'as written in the prereg, not searched',
            'fill': 'next daily open', 'exclusions': 'f12', 'decides_nothing': True,
+           'data_through': str(P['C']['BTCUSDT'].last_valid_index().date()),
            'note': 'descriptive only; cannot change the threshold or promote F13', 'results': res}
-    write(OUT / 'F13_seen.json', out)
+    write(path, out)
     for name in ('F12', 'F13'):
         for fee in FEE:
             s = res[name][fee]
-            print(name, fee, 'cagr_mean_offsets %.4f' % s['cagr_mean_offsets'], 'mdd_avg %.4f' % s['avg_net']['mdd'],
+            print(name, fee, 'cagr_mean_offsets %.4f' % s['cagr_mean_offsets'], 'mdd_mean_offsets %.4f' % s['mdd_mean_offsets'],
                   'btc_cagr %.4f' % res[name]['btc_hold']['cagr'], flush=True)
-    print('written', OUT / 'F13_seen.json', flush=True)
+    print('written', path, flush=True)
+
+
+def guard_test():
+    """Assert-based check of the F13 guard on a short rising 3 percent a day, over warm-ups and start offsets."""
+    days = pd.date_range('2027-01-01', periods=60)
+    S = pd.DataFrame({'A': -1.0, 'B': 1.0}, index=days)  # A is always the short leg, B the long
+    M = pd.DataFrame(True, index=days, columns=['A', 'B'])
+    F = pd.DataFrame(0.0, index=days, columns=['A', 'B'])
+    t_idx = np.arange(60)
+    cases = hits = 0
+    for warm in range(4):
+        for off in range(R):
+            px = 100.0 * 1.03 ** np.maximum(t_idx - warm, 0)
+            C = pd.DataFrame({'A': px, 'B': 100.0}, index=days)
+            plain = []
+            run(C, C, F, S, M, days[0], off, 0.0, 'open', None, trace=plain)
+            base_q = np.array(plain)[:, 0]
+            f = int(np.argmax(base_q < 0))
+            assert (base_q[f:] < 0).all(), ('no guard: short should stay open', warm, off)
+            trace = []
+            _, aux = run(C, C, F, S, M, days[0], off, 0.0, 'open', GUARD, trace=trace)
+            Q = np.array(trace)[:, 0]
+            entry = px[f]  # opening price, kept across rebalances
+            trig = next(i for i in range(f, 60) if px[i] >= GUARD * entry)
+            nd = next(i for i in range(trig + 1, 60) if (days[i] - days[0]).days % R == off)
+            assert Q[trig] < 0, ('short still open at the trigger close', warm, off, trig)
+            assert (Q[trig + 1:nd + 1] == 0).all(), ('closed at next open, flat until next rebalance', warm, off, trig, nd)
+            if nd + 1 < 60:
+                assert Q[nd + 1] < 0, ('reopened at the next rebalance fill', warm, off, nd)
+            assert aux['guard_closes'] >= 1, ('guard never fired', warm, off)
+            cases += 1
+            hits += int(trig % R == off)  # trigger on a rebalance day: the pending fill must not undo the close
+    assert hits >= 1, 'no case exercised a trigger on a pending-fill day'
+    print(f'guard_test OK: {cases} cases, {hits} with the trigger on a rebalance day (pending fill)', flush=True)
 
 
 def selfcheck_f10():
@@ -413,8 +556,8 @@ def selfcheck():
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    for flag in ('fetch', 'score', 'selfcheck', 'seen'):
-        ap.add_argument('--' + flag, action='store_true')
+    for flag in ('fetch', 'score', 'selfcheck', 'seen', 'guard_test'):
+        ap.add_argument('--' + flag.replace('_', '-'), dest=flag, action='store_true')
     ap.add_argument('--selfcheck-f14', dest='selfcheck_f14', action='store_true')
     a = ap.parse_args()
     if not any(vars(a).values()):
@@ -422,6 +565,8 @@ def main():
         return
     end = last_complete_day()
     print('last complete UTC day', end.date(), flush=True)
+    if a.guard_test:
+        guard_test()
     if a.fetch:
         fetch(end)
     if a.selfcheck:
