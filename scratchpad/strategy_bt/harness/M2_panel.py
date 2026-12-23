@@ -1,7 +1,7 @@
 """1h zips -> 4h bars on the M1 assets and dates. px0/px1/px2 = open of hour 4k+0/1/2 (next real open if missing). No return is computed."""
 import csv, os, sys, zipfile
 import numpy as np
-R = os.environ["TRADING_DATA_DIR"] + "/external/crypto/binance_spot_1h_all"; W = sys.argv[1]
+R = os.environ["TRADING_DATA_DIR"] + "/external/crypto/binance_spot_1h_all" + os.environ.get("SUF", ""); W = sys.argv[1]
 z = np.load(f"{W}/m1_panel.npz"); c1, q1 = z["c"], z["q"]; A = [str(a) for a in z["assets"]]; d0 = int(z["day0"]); T, N = c1.shape
 man = list(csv.reader(open(f"{R}/MANIFEST.csv")))[1:]; assert all(m[1] == "OK" for m in man)
 files = {}

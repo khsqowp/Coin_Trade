@@ -1,14 +1,16 @@
 """Daily zips -> T x N panel (assets split at gaps and redenominations). Ends 2023-10-31. No strategy return is computed."""
 import csv, glob, io, os, re, sys, zipfile
 import numpy as np, pandas as pd
-R = os.environ["TRADING_DATA_DIR"] + "/external/crypto/binance_spot_1d_all"; OUT = sys.argv[1]
-STABLE = set("USDC BUSD TUSD USDP PAX USDS USDSB DAI SUSD UST USTC FDUSD AEUR EUR GBP AUD BIDR IDRT BRL TRY RUB UAH NGN ZAR PAXG WBTC WBETH BKRW BVND VAI".split())
+END = os.environ.get("END", "2023-10-31")
+R = os.environ["TRADING_DATA_DIR"] + "/external/crypto/binance_spot_1d_all" + os.environ.get("SUF", ""); OUT = sys.argv[1]
+STABLE = set("USDC BUSD TUSD USDP PAX USDS USDSB DAI SUSD UST USTC FDUSD AEUR EUR GBP AUD BIDR IDRT BRL TRY RUB UAH NGN ZAR PAXG WBTC WBETH BKRW BVND VAI".split()) | set(os.environ.get("NEWSTABLE", "").split())
 man = list(csv.reader(open(f"{R}/MANIFEST.csv")))[1:]
 assert man and all(m[1] == "OK" for m in man)
 names = {m[0].split("/")[4][:-4] for m in man} | {"T" + "RX"}
+old = {m[0].split("/")[4][:-4] for m in man if m[0][-11:-4] <= "2023-10"} | {"T" + "RX"}      # leveraged tokens all predate 2023-11
 def bad(b):
     m = re.fullmatch(r"(.*)(UP|DOWN|BULL|BEAR)", b)
-    return b in STABLE or b == "T" + "RX" or bool(m and (m.group(1) == "" or m.group(1) in names))
+    return b in STABLE or b == "T" + "RX" or bool(m and b in old and (m.group(1) == "" or m.group(1) in old))
 fr = []
 for m in man:
     f = m[0].split("/")[-1]; b = f.split("USDT-1d-")[0]
@@ -18,7 +20,7 @@ for m in man:
         p = ln.split(",")
         if p[0].isdigit(): fr.append((b, int(p[0]) // 86400000, float(p[1]), float(p[4]), float(p[7])))
 d = pd.DataFrame(fr, columns=["s", "day", "o", "c", "qv"]).sort_values(["s", "day"])
-assert not d.duplicated(["s", "day"]).any() and d.day.max() == (pd.Timestamp("2023-10-31") - pd.Timestamp(0)).days
+assert not d.duplicated(["s", "day"]).any() and d.day.max() == (pd.Timestamp(END) - pd.Timestamp(0)).days
 d = d[(d.o > 0) & (d.c > 0)]
 g = d.groupby("s"); gap = g.day.diff(); jump = d.o / g.c.shift()
 d["seg"] = ((gap > 3) | (jump > 3) | (jump < 1 / 3)).groupby(d.s).cumsum()
@@ -39,7 +41,7 @@ for k, a in enumerate(A):                     # resumed lower after a halt: char
         if 1 / 3 <= r < 1: c[e, p] *= r; print("halt loss charged", a, round(r, 3))
 np.savez_compressed(f"{OUT}/m1_panel.npz", o=o, c=c, q=q, assets=np.array(A), day0=d0)
 endd = {a: str(pd.Timestamp(0) + pd.Timedelta(days=int(d0 + np.flatnonzero(~np.isnan(c[:, ix[a]]))[-1])))[:10] for a in A}
-dead = [a for a in A if endd[a] < "2023-10-31"]
+dead = [a for a in A if endd[a] < END]
 print("T", T, "assets", len(A), "excluded", len(names) - d.s.nunique(), "ended before cut", len(dead))
 print("splits", {a: str(pd.Timestamp(0) + pd.Timedelta(days=int(x)))[:10] for a, x in splits.items()})
 print("ended examples", {a: endd[a] for a in dead[:40]})
