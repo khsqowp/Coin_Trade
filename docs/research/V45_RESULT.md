@@ -34,3 +34,32 @@ Bonferroni threshold (12 configs, one-sided): t >= 2.638. No config is positive 
 
 ## Not done
 - No registry write, no commit. Result stays in TRAIN; no further tests on this data.
+
+## Addendum: netted turnover rerun (2026-12-24)
+
+Trigger: the coordinator noted that the oi7 and oivol configs lost a full 2 x c per day, which means turnover 2.0 per day. That charge assumed every position is closed and reopened each day, with no netting. Other studies in this repo charge |w_new - w_prev| on netted books. The prereg text (section 4) specified the unnetted 2 x c, so this is a convention question, not a signal change.
+
+- Corrected runner: `scratchpad/strategy_bt/harness/V45_oi_netted.py`. Output: `trading_data/cache/v45_train_netted/results.json`. The original `trading_data/cache/v45_train/` is kept unchanged.
+- Changed only the cost: cost = c x sum|w_new - w_prev| per day, with weights on the fixed symbol grid. Signals, universe, K, fills, funding and halves are unchanged. No configs were added.
+- Mean daily turnover (L1): OI 7d and OI/volume configs 0.63 to 0.79; top-trader ratio configs 0.19 to 0.22. The unnetted run charged 2.0 per active day.
+
+Corrected L1 cells, mean net daily return in bp (H1 / H2):
+
+| config | turnover | gross price H1 / H2 | c10 H1 / H2 | c20 H1 / H2 |
+|---|---|---|---|---|
+| oi7_pos_K5 | 0.79 | -3.6 / 2.2 | -11.0 / -0.9 | -19.4 / -8.4 |
+| oi7_pos_K9 | 0.69 | -10.4 / 3.5 | -17.2 / -0.1 | -24.6 / -6.7 |
+| oi7_neg_K5 | 0.79 | 3.6 / -2.2 | -5.6 / -14.2 | -13.9 / -21.7 |
+| oi7_neg_K9 | 0.69 | 10.4 / -3.5 | 2.4 / -12.9 | -5.0 / -19.4 |
+| oivol_pos_K5 | 0.75 | 15.7 / 5.5 | 8.2 / -8.4 | 0.9 / -16.0 |
+| oivol_pos_K9 | 0.63 | 13.3 / 3.6 | 7.0 / -6.9 | 1.0 / -13.4 |
+| oivol_neg_K5 | 0.75 | -15.7 / -5.5 | -22.8 / -6.8 | -30.1 / -14.4 |
+| oivol_neg_K9 | 0.63 | -13.3 / -3.6 | -19.1 / -6.0 | -25.1 / -12.5 |
+| tls_pos_K5 | 0.22 | -1.6 / -6.3 | -3.2 / -12.0 | -4.7 / -14.7 |
+| tls_pos_K9 | 0.19 | -2.9 / -1.1 | -4.2 / -6.7 | -5.5 / -9.0 |
+| tls_neg_K5 | 0.22 | 1.6 / 6.3 | 0.1 / 6.6 | -1.4 / 3.9 |
+| tls_neg_K9 | 0.19 | 2.9 / 1.1 | 1.6 / 2.1 | 0.3 / -0.2 |
+
+Gross price return is before funding and cost. Full fill-lag L2 cells are in the results.json file.
+
+Verdict: REJECT. 0 of 12 configs pass under netted turnover. Sign flips do not rescue any config. The best cell is tls_neg_K9 (gross +2.9 and +1.1 bp, about 0.3 bp net at 20bp in H1), which is too small to clear the rule. Under the pre-registered unnetted convention the verdict was also REJECT (0 of 12), so the verdict does not depend on the convention.
