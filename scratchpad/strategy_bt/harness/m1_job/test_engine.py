@@ -25,6 +25,7 @@ pick = rng.choice(len(E.CFG), 250, replace=False); mx = 0
 for cost, delay, hair in ((.002, 0, 0.), (.004, 1, .1)):
     D = E.sim(F, E.CFG[pick], cost, delay, hair, True)[1]
     for k, p in enumerate(pick): mx = max(mx, np.abs(D[k] - ref(F, E.CFG[p], cost, delay, hair)).max())
+FF = {**F, **{k: np.asfortranarray(F[k]) for k in ("ret", "alive", "last")}}; assert np.array_equal(E.sim(F, E.CFG[pick], .002, daily=True)[1], E.sim(FF, E.CFG[pick], .002, daily=True)[1]), "memory layout changes results"
 print("configs", len(E.CFG), "kernel vs reference max diff", mx); assert len(E.CFG) == 87552 and mx < 1e-6
 s, b = E.walk(F); cut = 900; o3, c3, q3 = o.copy(), c2.copy(), q.copy()   # future change must not move the past
 o3[cut:], c3[cut:], q3[cut:] = o3[cut:] * rng.uniform(.5, 2, (T - cut, N)), c3[cut:] * rng.uniform(.5, 2, (T - cut, N)), q3[cut:] * 3

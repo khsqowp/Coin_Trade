@@ -50,7 +50,7 @@ def features(o, c, q, btc, days, perm_rng=None, shift=0):
     return dict(T=T, N=N, ret=np.nan_to_num(ret).astype(np.float32), alive=alive.astype(np.uint8), last=last.astype(np.uint8), ord=ords, cnt=cnt,
                 npos=npos, gate=gate, sc=sc, d0=d0, q=qidx, btc=btc, days=days, q0=int(qidx[np.searchsorted(days, np.datetime64("2019-01-01"))]))
 
-def P(a): return None if a is None else a.ctypes.data_as(ctypes.c_void_p)
+def P(a): return None if a is None else np.ascontiguousarray(a).ctypes.data_as(ctypes.c_void_p)   # the kernel reads C order; column-indexed panels are not
 def sim(F, cfg, cost, delay=0, hair=0., daily=False):
     cfg = np.ascontiguousarray(cfg, np.int32); C = len(cfg); Q = int(F["q"].max()) + 1; T = F["T"]
     qs = np.zeros((C, Q)); tn = np.zeros(C); D = np.zeros((C, T), np.float32) if daily else None; E = np.zeros((C, T), np.float32) if daily else None
