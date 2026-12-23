@@ -19,3 +19,4 @@ Data after 2023-10-31 opens only if all six pass. Trials added: 50,688. G pass s
 ## Implementation notes fixed before any result (2026-12-23 14:48 KST)
 
 Planted drift levels are 0, 0.5, 1 and 2 percent a day with a mean life of 10 days, 100 draws each, 5,000 bootstrap draws per rep. The bootstrap works on daily sums. The volume filter uses data through the previous UTC day. Also reported, not gating: total excess at lags of 0, 2, 12 and 24 hours and at 0 and 10 bp cost, which measures how fast the signal decays. Two assets that lived for less than one 4-hour bar are dropped.
+After the independent review, before any result: the last day of every quarter is excluded from configuration selection, because its exit price is the first fill of the new quarter. A self-check now changes all data from a quarter boundary onward and requires the picks for that quarter to stay identical.

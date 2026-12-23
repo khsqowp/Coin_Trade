@@ -59,7 +59,7 @@ def sim(F, cfg, cost, delay=0, hair=0., daily=False):
     return qs, D, E, tn
 
 def walk(F, cost=.002, delay=0, hair=0., detail=False):
-    qs, _, _, tn = sim(F, CFG, cost, delay, hair); cum = np.cumsum(qs, 1); Q = qs.shape[1]
+    qs, _, _, tn = sim({**F, "q": F.get("qsel", F["q"])}, CFG, cost, delay, hair); cum = np.cumsum(qs, 1); Q = qs.shape[1]
     picks = [np.argsort(-cum[:, k - 1], kind="stable")[:TOP] for k in range(F["q0"], Q)]
     uq, inv = np.unique(np.concatenate(picks), return_inverse=True); inv = inv.reshape(-1, TOP)
     _, D, E, _ = sim(F, CFG[uq], cost, delay, hair, True)

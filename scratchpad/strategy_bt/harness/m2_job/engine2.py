@@ -41,7 +41,8 @@ def features(p, c, q, btc, days, rng=None):
     sc = np.ones((3, T), np.float32); bv = vol[:, btc] * np.sqrt(365 * D)
     for k in (1, 2): sc[k] = np.nan_to_num(np.minimum(1, E.VT[k] / bv), nan=0)
     bd = np.repeat(days, D); qi = bd.astype("datetime64[M]").astype(int) // 3; d0 = int(np.searchsorted(bd, np.datetime64("2017-10-01"))); qidx = np.where(np.arange(T) >= d0, qi - qi[d0], -1).astype(np.int32)
-    return dict(T=T, N=N, ret=np.nan_to_num(ret).astype(np.float32), alive=alive.astype(np.uint8), last=last.astype(np.uint8), ord=ords, cnt=cnt, npos=npos,
+    qsel = qidx.copy(); qsel[:-D][qidx[D:] != qidx[:-D]] = -1      # last day of each quarter is not used for selection: its exit price is the new quarter's fill
+    return dict(qsel=qsel, T=T, N=N, ret=np.nan_to_num(ret).astype(np.float32), alive=alive.astype(np.uint8), last=last.astype(np.uint8), ord=ords, cnt=cnt, npos=npos,
                 gate=gate, sc=sc, d0=d0, q=qidx, btc=btc, days=bd, q0=int(qidx[np.searchsorted(bd, np.datetime64("2019-01-01"))]))
 def daily(x): return x.reshape(-1, D).sum(1)
 def synth(c, btc, delta, rng):

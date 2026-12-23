@@ -19,6 +19,9 @@ def selfcheck():
     rng = np.random.default_rng(5); p, k = X.synth(c, B, .01, rng); s = E.walk(X.features(p, k, q, B, days))[0]; cut = 1200 * 6; f = rng.uniform(.5, 2, (len(c) - cut, c.shape[1]))
     p2, k2, q2 = p.copy(), k.copy(), q.copy(); p2[cut:] *= f; k2[cut:] *= f; q2[1200:] *= 3; s2 = E.walk(X.features(p2, k2, q2, B, days))[0]
     n = cut - 1 - 6 * int((np.datetime64("2019-01-01") - days[0]).astype(int)); assert n > 1000 and np.array_equal(s[:n], s2[:n]) and not np.array_equal(s, s2); print("no-lookahead OK over", n, "bars", flush=True)
+    F = X.features(p, k, q, B, days); cut = int(np.flatnonzero(F["q"] == F["q0"] + 6)[0]); a = E.walk(F, detail=True)[3]; rng = np.random.default_rng(6); f = rng.uniform(.5, 2, (len(c) - cut, c.shape[1]))
+    p2, k2 = p.copy(), k.copy(); p2[cut:] *= f; k2[cut:] *= f; b = E.walk(X.features(p2, k2, q, B, days), detail=True)[3]
+    assert all(np.array_equal(a[i], b[i]) for i in range(7)) and not np.array_equal(a[7], b[7]); print("quarter-boundary picks OK", flush=True)
 if __name__ == "__main__":
     t0 = time.time(); W = os.cpu_count(); selfcheck()
     with Pool(W) as p: R = list(p.imap_unordered(oracle, [(j, r) for r in range(NO) for j in range(4)]))
@@ -31,7 +34,7 @@ if __name__ == "__main__":
     with Pool(9) as p: st = dict(zip(jobs, p.map(lagrun, jobs.values())))
     dx, ds, db = X.daily(x), X.daily(s), X.daily(b); beta = float(np.cov(ds, db)[0, 1] / db.var(ddof=1)); pg = E.boot_p(dx, np.random.default_rng(23))
     cr = {"1_growth": pg <= .01, "2_bear2022": yl(s)[2022] - yl(b)[2022] >= .15, "3_mdd": mdd(s) > mdd(b), "4_stress": all(st[k] > 0 for k in ("cost40", "lag4h", "end_loss10")), "5_drop_best_year": x.sum() - ey[best] > 0}
-    full = qs[:, F["q0"]:].sum(1) - b.sum(); g = lambda col, vals: {str(v): float(np.median(full[X.CFG[:, col] == v])) for v in vals}; P = np.concatenate(picks)
+    full = qs[:, F["q0"]:].sum(1) - np.log1p(F["ret"][F["qsel"] >= F["q0"], B].astype(float)).sum(); g = lambda col, vals: {str(v): float(np.median(full[X.CFG[:, col] == v])) for v in vals}; P = np.concatenate(picks)
     res = dict(strategy=stats(s), btc=stats(b), p_growth=pg, excess_log_yr=float(dx.mean() * 365), te=float(dx.std() * 365 ** .5), beta=beta, alpha_log_yr=float((ds.mean() - beta * db.mean()) * 365), p_alpha=E.boot_p(ds - beta * db, np.random.default_rng(24)),
                year_strategy=yl(s), year_btc=yl(b), excess_by_year=ey, total_log_excess_base=float(x.sum()), total_log_excess=st, mean_exposure=float(ex.mean()), turnover_per_year_of_picks=float(np.median(tn[P]) / (F["T"] - F["d0"]) * 6 * 365),
                grid=dict(share_above_btc=float((full > 0).mean()), by_L_bars={str(L): float(np.median(full[X.CFG[:, 0] // 6 == i])) for i, L in enumerate(X.LB)}, by_K=g(1, X.KS), by_R_bars=g(2, X.RS), by_gate=g(3, range(6)), q=np.quantile(full, [0, .05, .25, .5, .75, .95, 1]).tolist()),
