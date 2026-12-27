@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """V58: one-shot confirmation test of F17 (= V42 config C_W28_K10_s+) on coin data 2023-11-06..2026-05-31.
 
-Prereg: docs/research/V58_PREREG_taker_test.md. Engine: forward_score_taker.py (F17, prereg exit rule).
+Prereg: docs/research/V58_PREREG_taker_test.md. Engine: forward_score_taker.py (F17, prereg exit rule, A2 fixes).
 Modes:
   --train-dryrun  TRAIN only (archive months <= 2023-10, V25 panel universe and funding). Reproduces V42
                   (H1 +165.8%, H2 +47.1% at 10bp next open) and prints the power estimate. Writes nothing.
-  --pseudo-test   Runs the exact test path on TRAIN windows ending 2023-10-30. Writes nothing. No approval needed.
+  --pseudo-test   The exact test path on TRAIN windows ending 2023-10-30. Writes nothing. No approval needed.
   (no flag)       TEST. Refuses unless docs/research/V58_TEST_APPROVAL.txt exists (this script never creates it).
-                  Refuses if results.json exists (one shot). Reproduction gate first, then the test path.
-Data-quality failures refuse with counts only, before any window return statistic is computed or printed.
+                  Refuses if results.json exists (one shot). Reproduction gate first (silent), then the test path.
+Inputs: archive (name-filtered), then the free-API backfill (external/crypto/binance_backfill, name-filtered by END).
+Data-quality gate runs on counts only, before any window return statistic is computed, printed or written.
 """
 import argparse
 import json
@@ -28,7 +29,7 @@ HARNESS = Path(__file__).resolve().parent
 sys.path.insert(0, str(HARNESS))
 import V12_mom as V  # noqa: E402  read_zip, perp
 import ROT_orderlevel as RO  # noqa: E402  why_excluded (V25 exclusions; unknown-type base list)
-import forward_score_taker as F  # noqa: E402  F17 engine, kline loader (archive only when forward=False)
+import forward_score_taker as F  # noqa: E402  F17 engine, loaders
 
 REPO = Path('/home/noroot/CODE/Coin_Trade')
 TD = Path(os.environ['TRADING_DATA_DIR'])
@@ -36,7 +37,9 @@ assert TD == REPO / 'trading_data', 'TRADING_DATA_DIR must be /home/noroot/CODE/
 PANEL = TD / 'cache/v25_train/panel.pkl'
 REF = TD / 'cache/v42_train/results.json'
 OUT = TD / 'cache/v58_test'
+BF = TD / 'external/crypto/binance_backfill'
 APPROVAL = REPO / 'docs/research/V58_TEST_APPROVAL.txt'
+COLS = F.COLS
 
 TEST_START = pd.Timestamp('2023-11-06')
 TEST_END = pd.Timestamp('2026-05-31')
@@ -44,6 +47,8 @@ SPLIT_TEST = pd.Timestamp('2025-01-01')
 PSEUDO = [('2020-03-09', '2023-10-30'), ('2021-01-04', '2023-10-30'),
           ('2022-01-03', '2023-10-30'), ('2022-11-07', '2023-10-30')]
 V42_H1, V42_H2, TOL = 1.658, 0.471, 0.0005  # V42_RESULT.md, 10bp next open, compounded
+GAP_TOL = 0.005    # pre-registered: held missing-open days / held name-days, per fill lag
+FUND_TOL = 0.02    # pre-registered: held name-days still without a funding print after backfill, per lag
 
 
 def ym_of(ts):
@@ -83,6 +88,37 @@ def power(d, n, alpha=0.05):
     return float(stats.nct.sf(stats.t.isf(alpha, df), df, d * math.sqrt(n)))
 
 
+def bf_files(kind, end):
+    """Backfill files whose END is on or before the window end. Name-based filter, before any read."""
+    d = BF / kind
+    out = []
+    if d.is_dir():
+        for p in sorted(d.glob('*.csv')):
+            m = re.match(r'^(.+?)__(\d{4}-\d{2}-\d{2})__(\d{4}-\d{2}-\d{2})\.csv$', p.name)
+            if m and pd.Timestamp(m.group(3)) <= end:
+                out.append((m.group(1), p))
+    return out
+
+
+def merge_klines(per, end):
+    """Fill missing daily bars and opens from the backfill. Archive values are never overwritten."""
+    filled = 0
+    for sym, p in bf_files('klines', end):
+        if sym not in per:
+            continue
+        bf = pd.read_csv(p)
+        if bf.empty:
+            continue
+        bf.index = pd.DatetimeIndex(pd.to_datetime(bf['ts'], unit='ms')).normalize()
+        bf = bf[~bf.index.duplicated(keep='last')][COLS]
+        bf = bf[bf.index <= end]
+        d = per[sym]
+        merged = d.combine_first(bf)
+        filled += int((merged['open'].notna() & ~d['open'].reindex(merged.index).notna()).sum())
+        per[sym] = merged
+    return filled
+
+
 def trim_dead(per):
     """Cut each symbol at its last bar with quote volume > 0 (drops flat zero-volume bars after delisting)."""
     out = {}
@@ -100,7 +136,8 @@ def load_universe(st):
     def keep(s):
         return V.perp(s) and RO.why_excluded(s) is None and classes.get(s, 'PERPETUAL') == 'PERPETUAL'
     per = F.kline_parts(keep, lambda ym: st['load_from'] <= ym <= st['load_to'], False, st['end'])
-    return trim_dead(per)
+    kfill = merge_klines(per, st['end'])
+    return trim_dead(per), kfill
 
 
 def funding_archive(keep, ym_ok, idx, cols, end):
@@ -124,7 +161,80 @@ def funding_archive(keep, ym_ok, idx, cols, end):
     return fsum.to_numpy(float), fcnt.to_numpy(int)
 
 
-def evaluate(res, dates, st, counts):
+def fill_funding(fsum, fcnt, cols, idx, end):
+    """Use backfilled funding only on days with no archive print."""
+    pos = {c: i for i, c in enumerate(cols)}
+    filled = 0
+    for sym, p in bf_files('funding', end):
+        if sym not in pos:
+            continue
+        bf = pd.read_csv(p)
+        if bf.empty:
+            continue
+        day = pd.DatetimeIndex(pd.to_datetime(bf['ts'], unit='ms')).normalize()
+        g = pd.Series(bf['rate'].to_numpy(float), index=day).groupby(level=0)
+        s = g.sum().reindex(idx).fillna(0.0).to_numpy(float)
+        c = g.count().reindex(idx).fillna(0).astype(int).to_numpy()
+        j = pos[sym]
+        m = (fcnt[:, j] == 0) & (c > 0) & np.asarray(idx <= end)
+        filled += int(m.sum())
+        fsum[:, j] = np.where(m, s, fsum[:, j])
+        fcnt[:, j] = np.where(m, c, fcnt[:, j])
+    return fsum, fcnt, filled
+
+
+def proxy_fill(Fv, Fcnt, frames):
+    """Pre-registered treatment for held funding holes that remain after backfill: the day's market median
+    daily funding over symbols with a print. Applied to traded symbols with no print. Counted by the gate."""
+    traded = frames['qv'].to_numpy(float) > 0
+    has = Fcnt > 0
+    med = np.array([np.median(Fv[k][has[k]]) if has[k].any() else 0.0 for k in range(Fv.shape[0])])
+    fill = (~has) & traded
+    return np.where(fill, med[:, None], Fv), int(fill.sum())
+
+
+def held_walk(idx, frames, Fcnt, win, cols, top=12):
+    """Counts only, per fill lag: held return-days, and held days with a missing open or no funding print,
+    attributed to symbols and dates. Walks the target weights the same way the engine does (exits not modelled)."""
+    dec = [t for t in idx if t >= F.ANCHOR and (t - F.ANCHOR).days % F.REB == 0 and t + pd.Timedelta(days=2) <= idx[-1]]
+    S = (frames['tbqv'] / frames['qv']).where(frames['qv'] > 0)
+    M = F.FSR.pit_mask(frames['close'], frames['qv'], 'f12')
+    tg = F.targets(S.rolling(F.W, min_periods=F.W).mean(), M, dec, cols)
+    Ov = frames['open'].to_numpy(float)
+    T = Ov.shape[0]
+    fin = np.isfinite(Ov)
+    last = np.where(fin.any(axis=0), T - 1 - fin[::-1].argmax(axis=0), -1)
+    out = {}
+    for lag, L in F.LAGS.items():
+        eff = {t + pd.Timedelta(days=L): tg[t] for t in dec}
+        w = np.zeros(len(cols))
+        held_total, cnt, gap, gap_dates = 0, np.zeros(len(cols), int), np.zeros(len(cols), int), []
+        for k in range(T - 1):
+            e = eff.get(idx[k])
+            if e is not None:
+                w = np.where(np.isfinite(Ov[k]) & (Ov[k] > 0), e, 0.0)
+            if not win[k]:
+                continue
+            h = w != 0
+            held_total += int(h.sum())
+            cnt += h & (Fcnt[k] == 0)
+            g = h & ~(np.isfinite(Ov[k]) & np.isfinite(Ov[k + 1]) & (Ov[k] > 0)) & (last > k)
+            gap += g
+            for j in np.flatnonzero(g):
+                day = idx[k + 1] if not np.isfinite(Ov[k + 1][j]) else idx[k]
+                gap_dates.append([str(day.date()), cols[j]])
+        out[lag] = {'held_name_days': held_total, 'missing_open_by_symbol': _top(gap, cols, top),
+                    'no_funding_by_symbol': _top(cnt, cols, top), 'missing_open_dates': gap_dates[:60]}
+    return out
+
+
+def _top(arr, cols, top):
+    ser = pd.Series(arr, index=cols)
+    ser = ser[ser > 0].sort_values(ascending=False)
+    return {'top': {k: int(v) for k, v in ser.head(top).items()}, 'symbols_total': int(len(ser))}
+
+
+def evaluate(res, dates, st, info):
     a, b = st['start'], st['ret_end']
     n10o = F.net_of(res['next_open'], F.FEES['10bp'])
     n20o = F.net_of(res['next_open'], F.FEES['20bp'])
@@ -140,13 +250,13 @@ def evaluate(res, dates, st, counts):
             'P4': sub['A'] > 0 and sub['B'] > 0}
     return {'verdict': 'PASS' if all(crit.values()) else 'FAIL', 'criteria': crit, 'cells': cells,
             'sub_halves_10bp_next_open': sub, 'block_t': t, 'block_p': p, 'n_blocks': nb,
-            'data_quality_counts': counts, 'window': [str(a.date()), str(b.date())],
+            'data_quality': info, 'window': [str(a.date()), str(b.date())],
             'last_data_day': str(dates.max().date())}
 
 
 def run_path(st):
     """The test path. Returns {'refused': ...} with counts only, or the evaluation."""
-    per = load_universe(st)
+    per, kfill = load_universe(st)
     if not per:
         return {'refused': True, 'why': 'empty universe'}
     idx = pd.date_range(min(d.index.min() for d in per.values()), st['end'], freq='D')
@@ -154,56 +264,30 @@ def run_path(st):
     cols, frames = F.frames_of(per, idx)
     Fv, Fcnt = funding_archive(lambda s: s in set(cols), lambda ym: st['load_from'] <= ym <= st['load_to'],
                                idx, cols, st['end'])
-    res = F.run_engine(idx, cols, frames, Fv, Fcnt > 0, 'prereg')
+    Fv, Fcnt, ffill = fill_funding(Fv, Fcnt, cols, idx, st['end'])
+    Fv_used, proxied = proxy_fill(Fv, Fcnt, frames)
+    res = F.run_engine(idx, cols, frames, Fv_used, Fcnt > 0, 'prereg')
     dates = pd.DatetimeIndex(idx)
     win = F.window(dates, st['start'], st['ret_end'])
-    counts = {}
+    walk = held_walk(idx, frames, Fcnt, win, cols)
+    info = {'backfill_klines_open_days_filled': kfill, 'backfill_funding_days_filled': ffill,
+            'funding_proxy_cells_all_symbols': proxied, 'tolerance': {'missing_open': GAP_TOL, 'no_funding': FUND_TOL},
+            'by_lag': {}}
+    ok = True
     for lag in F.LAGS:
-        counts[f'{lag}_held_missing_open_days'] = int(res[lag]['gaps'][win].sum())
-        counts[f'{lag}_held_missing_funding_days'] = int(res[lag]['nofund'][win].sum())
-    if any(counts.values()):
-        return {'refused': True, 'counts': counts, 'symbols': len(cols),
-                'holes_by_symbol': holes_by_symbol(idx, frames, Fcnt, win, cols)}
-    out = evaluate(res, dates, st, counts)
+        held = walk[lag]['held_name_days']
+        gaps = int(res[lag]['gaps'][win].sum())
+        nof = int(res[lag]['nofund'][win].sum())
+        gr = gaps / held if held else 1.0
+        fr = nof / held if held else 1.0
+        ok = ok and gr <= GAP_TOL and fr <= FUND_TOL
+        info['by_lag'][lag] = {'held_name_days': held, 'missing_open_days': gaps, 'missing_open_rate': gr,
+                               'no_funding_days': nof, 'no_funding_rate': fr, 'attribution': walk[lag]}
+    if not ok:
+        return {'refused': True, 'symbols': len(cols), 'data_quality': info}
+    out = evaluate(res, dates, st, info)
     out['symbols'] = len(cols)
     return out
-
-
-def holes_by_symbol(idx, frames, Fcnt, win, cols, top=12):
-    """Per symbol, counts only. (a) held return-days with no funding print, per fill lag (the engine's
-    nofund count, attributed); (b) internal open gaps inside a symbol's own bar range, on the fill day k+1."""
-    dec = [t for t in idx if t >= F.ANCHOR and (t - F.ANCHOR).days % F.REB == 0 and t + pd.Timedelta(days=2) <= idx[-1]]
-    S = (frames['tbqv'] / frames['qv']).where(frames['qv'] > 0)
-    M = F.FSR.pit_mask(frames['close'], frames['qv'], 'f12')
-    tg = F.targets(S.rolling(F.W, min_periods=F.W).mean(), M, dec, cols)
-    Ov = frames['open'].to_numpy(float)
-    T = Ov.shape[0]
-    fin = np.isfinite(Ov)
-    first = np.where(fin.any(axis=0), fin.argmax(axis=0), T)
-    last = np.where(fin.any(axis=0), T - 1 - fin[::-1].argmax(axis=0), -1)
-    internal = (~fin) & (np.arange(T)[:, None] > first) & (np.arange(T)[:, None] < last)
-    fill_day_in_win = np.roll(np.asarray(win), 1)[:, None]
-    out = {'internal_open_gap_days_by_symbol': _top(pd.Series((internal & fill_day_in_win).sum(axis=0), index=cols), top)}
-    for lag, L in F.LAGS.items():
-        eff = {t + pd.Timedelta(days=L): tg[t] for t in dec}
-        w = np.zeros(len(cols))
-        cnt = np.zeros(len(cols), int)
-        gap = np.zeros(len(cols), int)
-        for k in range(T - 1):
-            e = eff.get(idx[k])
-            if e is not None:
-                w = np.where(np.isfinite(Ov[k]) & (Ov[k] > 0), e, 0.0)
-            if win[k]:
-                cnt += ((w != 0) & (Fcnt[k] == 0))
-                gap += ((w != 0) & ~(np.isfinite(Ov[k]) & np.isfinite(Ov[k + 1]) & (Ov[k] > 0)) & (last > k))
-        out[f'{lag}_held_no_funding_by_symbol'] = _top(pd.Series(cnt, index=cols), top)
-        out[f'{lag}_held_missing_open_by_symbol'] = _top(pd.Series(gap, index=cols), top)
-    return out
-
-
-def _top(ser, top):
-    ser = ser[ser > 0].sort_values(ascending=False)
-    return {'top': {k: int(v) for k, v in ser.head(top).items()}, 'symbols_total': int(len(ser))}
 
 
 def train_check():
@@ -265,7 +349,7 @@ def test_mode():
         sys.exit(2)
     out = run_path(st)
     if out.get('refused'):
-        print('REFUSED, nothing written, counts only:', json.dumps(out, default=float), flush=True)
+        print('REFUSED, nothing written, data-quality counts only:', json.dumps(out, default=float), flush=True)
         sys.exit(2)
     out['prereg'] = 'docs/research/V58_PREREG_taker_test.md'
     OUT.mkdir(parents=True, exist_ok=True)
