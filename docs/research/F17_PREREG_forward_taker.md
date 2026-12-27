@@ -18,3 +18,11 @@ What is already known, so a pass is read with it:
 ## A1 (2026-12-24, before any window data): secondary figure to report
 
 Next to the sleeve, report spot BTC hold plus 1.0 gross of this sleeve on margin (V49 mix M1) against spot BTC hold: total return and max drawdown. It is reported only; it changes no keep rule. On TRAIN, M1 had CAGR +108% against +46% with about equal drawdown, chosen after seeing the sleeve, so that figure is not evidence.
+
+## A2 (2026-12-27): bug fixes to the scorer, no rule change, made before any F17 performance was computed
+
+Scope: scratchpad/strategy_bt/harness/forward_score_taker.py only. The rule, grid, costs, fills, keep rule and window are unchanged.
+- Fix 1 (backtest, prereg exit rule only): a target whose fill day has no open (or open <= 0) cannot fill. Its weight is set to 0 on that day, so no position is taken on a bar that does not exist. The v42 rule is unchanged.
+- Fix 2 (fetch): fundingRate is requested by page (limit 1000, paged by fundingTime) instead of one call. A single call could silently truncate a long span. For the forward window (about 26 days, about 3 prints per day) one call was never near 1000 rows, so the existing fetch was not truncated.
+Evidence: `forward_score_taker.py --selfcheck` after the fixes gives v42_rule_max_abs_diff 0.0 and v42_rule_reproduces true (TRAIN, results.json).
+Status of F17 at this amendment: trading_data/cache/forward/F17.json is dated 2026-12-24 04:57, before the window opens on 2026-12-25, so it holds only the empty record written before the window. No F17 performance has been computed. The forward fetch ran on 2026-12-27 21:38 with the old single-call funding request; it is to be re-run with the paged version before any score.

@@ -165,6 +165,8 @@ def backtest(eff, Ov, Cv, Fv, Hv, idx, exit_rule):
     gaps, exits, nofund = np.zeros(T, int), np.zeros(T, int), np.zeros(T, int)
     for k in range(T - 1):
         e = eff.get(idx[k])
+        if e is not None and exit_rule == 'prereg':  # A2 bug fix: a target with no open on its fill day cannot fill
+            e = np.where(np.isfinite(Ov[k]) & (Ov[k] > 0), e, 0.0)
         if e is not None:
             turn[k] = np.abs(e - w).sum()
             w = e.copy()
@@ -315,6 +317,20 @@ def get(path, params):
     raise err
 
 
+def fetch_funding(sym, start_ms, end_ms):
+    """A2 bug fix: page fundingRate by fundingTime (limit 1000 per call) instead of one call."""
+    rows, cur = [], start_ms
+    while True:
+        fr = get('/fapi/v1/fundingRate', {'symbol': sym, 'startTime': cur, 'endTime': end_ms, 'limit': 1000})
+        rows += fr
+        if len(fr) < 1000:
+            return rows
+        nxt = int(fr[-1]['fundingTime']) + 1
+        if nxt <= cur:
+            return rows
+        cur = nxt
+
+
 def fetch(end):
     if end < WINDOW_START:
         print('no complete window day yet; nothing fetched', flush=True)
@@ -334,7 +350,7 @@ def fetch(end):
         for s in syms:
             try:
                 kl = get('/fapi/v1/klines', {'symbol': s, 'interval': '1d', 'startTime': start_ms, 'endTime': end_ms, 'limit': 1000})
-                fr = get('/fapi/v1/fundingRate', {'symbol': s, 'startTime': start_ms, 'endTime': end_ms, 'limit': 1000})
+                fr = fetch_funding(s, start_ms, end_ms)
             except StopFetch:
                 raise
             except Exception as e:
