@@ -9,7 +9,7 @@ mkdir -p /work/out; cd /work; exec >out/boot.log 2>&1
   aws s3 sync $B/input/ input/ --only-show-errors; (cd input && sha256sum -c SHA256SUMS)
   python3.12 -m venv venv; venv/bin/pip -q install --only-binary=:all: numpy==2.5.5 scipy==1.18.1 lightgbm==4.7.0
   cd input; ../venv/bin/python -B test_m6.py
-  ../venv/bin/python -B -u run.py panel.npz /work/out --null-reps 200 --workers $(nproc) --prefix-result prefix_result.json
+  ../venv/bin/python -B -u run.py panel.npz /work/out --null-reps 200 --workers $(nproc --all) --prefix-result prefix_result.json
 ) > out/run.log 2>&1
 echo "{\"exit_code\":$?,\"end\":$(date +%s)}" > out/STATUS
 (cd out && sha256sum $(ls | grep -v SHA) > SHA256SUMS); for i in $(seq 30); do aws s3 sync /work/out $B/results/ && break; sleep 20; done; shutdown -h now
