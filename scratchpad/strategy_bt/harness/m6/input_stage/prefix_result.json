@@ -1,0 +1,1 @@
+{"pass": true, "panel_sha256": "713daeb632b393f8fdb7e5da61b543c383f56a6d373c7f5b6045ba66b43e2c8a", "source": "trading_data/cache/m6/logs/prefix_test.log", "verdict_line": "PREFIX_TEST PASS", "cut": "rows before 2022-06-01 compared: 5291", "mismatches": 0}
