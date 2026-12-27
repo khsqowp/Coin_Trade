@@ -28,7 +28,8 @@ import forward_score_rot as FSR  # noqa: E402
 import ROT_orderlevel as RO  # noqa: E402
 import V12_mom as V  # noqa: E402
 
-REPO = HARNESS.parents[3]
+REPO = HARNESS.parents[2]  # harness -> strategy_bt -> scratchpad -> repo root
+assert (REPO / 'docs/research').is_dir(), f'bad repo root {REPO}'
 LEDGER = REPO / 'docs/research/paper/F17_ledger.jsonl'
 DAY = pd.Timedelta(days=1)
 LAG = pd.Timedelta(hours=12)  # entry allowed until 12h after the fill open
@@ -61,7 +62,7 @@ def grid_on_or_after(s):
 
 
 def git(*args):
-    return subprocess.run(['git', *args], cwd=REPO, capture_output=True, text=True, check=False).stdout.strip()
+    return subprocess.run(['git', *args], cwd=REPO, capture_output=True, text=True, check=True).stdout.strip()
 
 
 def code_info():
