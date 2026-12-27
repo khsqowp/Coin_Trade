@@ -1,3 +1,49 @@
-# V53: attack on the V46 basis cell. NOT FINISHED
+# V53: 기존 V46 basis|2d|neutral 셀 적대적 검증 (TRAIN 전용, 결과 완료)
 
-Stopped on the user's order to wrap up. The runner reported survival of all tests, but its mismatched-symbol test (T2) excluded zero symbol-days although V46 found 10 names with implausible basis, and that was being checked when it was stopped. The verdict is not to be used. `V46_RESULT.md` stands: one marginal cell, which fails its threshold when those names are dropped.
+- 사전등록: `docs/research/V53_PREREG_basis_attack.md` (규칙 변경 없음). 러너: `scratchpad/strategy_bt/harness/V53_basis_attack.py`.
+- 결과 JSON: `trading_data/cache/v53_train/results.json` (재실행 2026-12-27, 서버). 상태: `TRAIN_ONLY_NOT_G` 유지.
+- 데이터 컷: 2023-11-05 까지 (로더 `dropped_after_cut` 5,272 행 제외, 패널 최대일 2023-11-05 assert 통과).
+
+## 결론
+1. 재현 통과: 기준 셀 순수익 +181.9% (1.8186570), 스트레스 12bp, 지연, 스트레스 조합이 V46 과 1e-9 안에서 일치한다.
+2. **T2 가 0 symbol-day 를 제외한 것은 러너 버그가 아니다.** 아래 "T2 설명" 참조. 러너는 수정하지 않았다.
+3. 7개 중 6개 검증은 사전 규칙상 깨지지 않았다. **T5 는 사전등록 문장이 비용 수준을 명시하지 않아 해석이 갈린다.** 6bp 로 읽으면 통과, 12bp 로 읽으면 "상위 30" 의 H2 가 -4.2% 로 깨진다. 러너는 6bp 로 읽었다 (`runner verdict: SURVIVED_ALL_TESTS_NOT_G`). 어느 쪽이 맞는지 결정하기 전에는 최종 판정을 내리지 않는다.
+4. T4 에서 숏 다리 기여가 -13.3% (합) 이므로 "롱 베타 의심" 으로 표기한다 (사전등록 규정).
+5. 어떤 해석이든 승격 근거가 아니다. 검증 통과는 TRAIN 내 생존일 뿐이며 `TRAIN_ONLY_NOT_G` 를 유지한다.
+
+## 검증별 결과 (TRAIN, 순수익 / H2 순수익)
+| 검증 | 결과 | 사전 "깨짐" 기준 | 판정 |
+|---|---|---|---|
+| T1 정렬 | 비-00:00 행 0 (397,059행), 절단 검사 TR=2022-06-30 통과 (912행). 대조군 spot 1일 지연: 순수익 -66.3%, H2 -4.0% (참고용) | 비-00:00 행 또는 절단 실패 | 통과. 대조군은 정렬에 매우 민감함을 보여 줌 |
+| T2 심볼 규칙 | 제외 0 symbol-day, 기준 셀과 동일 (+181.9% / H2 +24.9%, p=0.000727) | H2 ≤ 0 또는 p > 0.000833 | 통과 (의미 약함, 아래) |
+| T3 오프셋·지연 | off0/lag1 +181.9% (H2 24.9%), off0/lag2 +154.9% (23.2%), off1/lag1 +179.3% (39.6%), off1/lag2 +131.4% (20.5%) | 4개 중 하나라도 순수익 ≤ 0 또는 H2 ≤ 0 | 통과 |
+| T4 집중도 | 상위 3 이름 제외 +87.6%, 상위 10일 제외 +91.6%, 가격만 (펀딩 제외) +93.5%, 펀딩만 +45.7%. 롱 다리 합 +152.5, 숏 다리 합 -13.3 | 상위3·상위10일·가격기여 ≤ 0 | 통과, **롱 베타 의심 표기** |
+| T5 비용·유동성 | 12bp +110.1% (H2 7.6%), 20bp +42.0% (H2 -11.9%); 유동성 하한 6bp +207.1% (H2 24.9%), 12bp +128.2% (H2 7.6%); 상위30 6bp +312.4% (H2 11.9%), 12bp +204.1% (H2 **-4.2%**) | 20bp 순수익 ≤ 0, 또는 상위30/유동성 하한의 H2 ≤ 0 (비용 수준 미지정) | 6bp 로 읽으면 통과, 12bp 로 읽으면 **깨짐**. 미결 |
+| T6 캐리 vs taker | 신호와 taker7 의 일별 Spearman 중앙값 0.113, 펀딩7 0.436 (둘 다 |ρ| ≤ 0.5). 잔차 포트 +66.3% (H2 -3.9%) | \|ρ\| > 0.5 이고 잔차 순수익 ≤ 0 | 통과 (잔차 H2 음수는 기준 외 참고) |
+| T7 상폐 손실 | 강제 청산 9건, 청산 시 -50% 부과 후 +137.8% (H2 5.4%) | 순수익 ≤ 0 또는 H2 ≤ 0 | 통과 |
+
+## T2 설명 (왜 0 인가)
+- 러너 코드는 사전등록 규칙 (과거 30일 basis 중앙값 |.|>10%, 또는 과거 30일 UM/현물 비율 중앙값이 1000 또는 0.001 의 ±3% 이내) 을 그대로 구현한다. 제외는 신호일 이전 데이터만 사용한다.
+- 규칙이 전체 패널에서 플래그하는 symbol-day 는 2,017 개다. 그런데 **PIT 가용 집합 (avail) 과 겹치는 날은 0 이다.** 이유는 세 가지다.
+  1. BTCSTUSDT, BTSUSDT, SCUSDT, FTTUSDT, ANCUSDT 는 PIT 상위 45 에 한 번도 들지 않았다 (member 0일).
+  2. TLMUSDT, ICPUSDT, RAYUSDT, CVCUSDT, HIFIUSDT 는 가용일이 있지만 (210, 335, 10, 1, 5일) 그 날들의 과거 30일 중앙값 basis 는 10% 이내다.
+  3. 가용 집합에 든 하루짜리 basis 이상치 6개 (LUNAUSDT 2022-05-12 +2400%, OMGUSDT 3일, REEFUSDT 2022-11-07, SOLUSDT 2022-11-09) 는 30일 중앙값 규칙으로는 잡히지 않는다.
+- 1000배 척도 규칙도 가용일에 0 건이다.
+- 따라서 T2 는 "규칙이 제외할 것이 없었다" 는 결과이고, 기준 셀과 같은 결과가 나오는 것이 정상이다.
+- **V46 사후 점검과의 차이**: V46 의 10개 이름 제외 (p=0.000858, 기준 초과) 는 해당 이름의 **현물 시계열을 전 기간 제거**하는 방식이었다. 가용일 (TLM 210일, ICP 335일 등) 의 정상 basis 관측까지 지우므로 이상치 제거 검정이 아니라 유니버스 축소에 가깝다. 사전등록 T2 는 이 민감도를 재현하지 않는다. 이 차이를 여기에 기록한다.
+
+## 실행 오류와 경고
+- 러너는 정상 종료했다 (`WROTE ... verdict SURVIVED_ALL_TESTS_NOT_G`). 실행 중 `RuntimeWarning: invalid value encountered in divide` 가 나오지만 `np.where` 로 가려진 값이라 결과에 영향이 없다.
+
+## 아직 검증하지 않은 것
+- T5 의 비용 수준 해석은 사용자 판단 대기 (6bp 또는 12bp). 20bp 상위30 / 유동성 하한 H2 는 계산하지 않았다 (사전등록 범위 밖).
+- 2023-11 이후 데이터는 열지 않았으므로 정방향 성과는 없다.
+- 진입 시 실거래 체결, 펀딩 누락 등은 TRAIN 가정 내에서만 검증했다.
+
+## 재현 명령 (서버)
+```
+cd /home/noroot/CODE/Coin_Trade
+env TRADING_DATA_DIR=/home/noroot/CODE/Coin_Trade/trading_data PYTHONIOENCODING=utf-8 \
+  /home/noroot/bin/safe_run --mem 3G .venv/bin/python -X utf8 scratchpad/strategy_bt/harness/V53_basis_attack.py
+```
+T2 진단: `scratchpad/strategy_bt/harness/V53_diag_t2.py`, `V53_diag_t2b.py`, `V53_diag_t2c.py` (같은 safe_run 방식).
