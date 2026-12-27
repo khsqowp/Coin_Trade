@@ -47,3 +47,8 @@ Each model x horizon alone; elig100 with K=20; drop-one-group (5) and single-gro
 
 ## AWS
 ap-northeast-2, c7i.16xlarge (about 3.23 USD/h), one instance, shutdown = terminate, hard stop at 8h (cap about 26 USD), results synced to s3://coin-sprint-302263081555-apne2/z12/m6_20261227/. All instances verified gone afterwards.
+
+## Amendments (all written before any M6 performance was computed)
+- A1 (2026-12-27): metrics rows are used only if create_time <= t-1h (was t-5min); the publication lag of the archive is unknown.
+- A2 (2026-12-27): reported, no pass role: missing-price held names charged -50% once, missing funding count, mean BTC weight inside the sleeve.
+- Known limit: the permutation null is conditional on the frozen design (6 models x 3 horizons, features chosen on a reused TRAIN span including V42's); it is not a correction for the whole research search.
