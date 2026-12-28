@@ -28,12 +28,18 @@ full = np.arange(ki[0], ki[-1] + 1); pos = np.searchsorted(ki, full, side="right
 kc = kc[pos]; kd = full.astype("datetime64[D]"); kfilled = int(len(full) - len(ki))
 
 res["kraken_filled_days"] = kfilled
-# 1. parity on overlap 2017-08-17..2018-12-31
+# 1. parity (V67b): gate-position agreement on the whole overlap 2017-08-17..2018-12-31, common history from 2017-08-17, no day dropped
 ov = np.intersect1d(kd[kd >= np.datetime64("2017-08-17")], bd[bd >= np.datetime64("2017-08-17")])
-kcv = kc[np.isin(kd, ov)]; bcv = bp[np.isin(bd, ov)]; assert len(kcv) == len(bcv)
-corr = float(np.corrcoef(np.diff(np.log(kcv)), np.diff(np.log(bcv)))[0, 1]); med = float(np.median(np.abs(kcv / bcv - 1)))
-res["parity"] = {"n": int(len(ov)), "logret_corr": round(corr, 4), "median_abs_rel_close_diff": round(med, 4), "pass": bool(corr >= 0.98 and med <= 0.01)}
-print("parity", res["parity"])
+kk = kd >= np.datetime64("2017-08-17"); bb = bd >= np.datetime64("2017-08-17")
+wK = signals(kc[kk]); wK[:W] = 0.0; wB = signals(bp[bb]); wB[:W] = 0.0
+wK = wK[np.isin(kd[kk], ov)]; wB = wB[np.isin(bd[bb], ov)]; assert len(wK) == len(wB) == len(ov)
+agree = np.isclose(wK, wB, atol=1e-12); post = ov >= np.datetime64("2018-03-05")
+kcv = kc[np.isin(kd, ov)]; bcv = bp[np.isin(bd, ov)]; med = float(np.median(np.abs(kcv / bcv - 1)))
+res["parity"] = {"n_days": int(len(ov)), "gate_agree_all": round(float(agree.mean()), 4), "n_disagree": int((~agree).sum()),
+                 "n_warmup_days_before_2018-03-05": int((~post).sum()), "gate_agree_post_warmup_reported_not_gated": round(float(agree[post].mean()), 4),
+                 "median_abs_rel_close_diff": round(med, 4),
+                 "pass": bool(agree.mean() >= 0.95 and med <= 0.01)}
+print("parity (V67b)", res["parity"])
 
 # 2. reproduction of XS6 on Binance column, 20 bp, 2018-03-05..2018-12-31
 wb = signals(bp); hb = np.r_[0, 0, wb[:-2]]; rb = np.r_[0, bp[1:] / bp[:-1] - 1]
@@ -43,7 +49,7 @@ rep = {"rule": round(float(np.exp(xb[m].sum())), 2), "btc": round(float(np.exp(n
 res["reproduction_xs6_2018"] = {**rep, "expected": {"rule": 0.58, "btc": 0.32}, "pass": rep == {"rule": 0.58, "btc": 0.32}}
 print("reproduction", res["reproduction_xs6_2018"])
 if not res["parity"]["pass"] or not res["reproduction_xs6_2018"]["pass"]:
-    json.dump(res, open(OUT + "/checks.json", "w"), indent=1); print("STOP: parity or reproduction failed"); sys.exit(1)
+    json.dump(res, open(OUT + "/checks_v67b.json", "w"), indent=1); print("STOP: parity or reproduction failed"); sys.exit(1)
 
 # 3. old-BTC evaluation (window: signal day W = first all-valid day, cash before)
 p = kc; T = len(p); days = kd; r = np.r_[0, p[1:] / p[:-1] - 1]; lb = np.log1p(r)
