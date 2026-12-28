@@ -5,7 +5,7 @@ Status: STOP per the prereg (parity check failed). No rule result, no drawdown o
 ## What was run
 
 - Kraken XBTUSD daily (`XBTUSD_1440.csv`, 2013-10-06 to 2018-12-31) substituted for Binance BTCUSDT (F4's input; Binance has no data before 2017-08).
-- Amendment A applied: 11 missing days (1 or 2 each) filled flat with the previous close (`kraken_filled_days` in `checks.json`). Done before any outcome.
+- Amendment A applied: 12 missing days (11 gaps, 1 or 2 days each) filled flat with the previous close (`kraken_filled_days` in `checks.json`). Done before any outcome.
 - Reproduction gate: PASS. The XS6 formulas on the Binance column reproduce 2018-03-05..2018-12-31 at 20 bp: rule 0.58x, BTC 0.32x.
 - Parity gate: FAIL. Overlap 2017-08-17..2018-12-31 (502 days):
   - daily log-return correlation 0.9745 (rule needs at least 0.98);
