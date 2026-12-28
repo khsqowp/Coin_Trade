@@ -74,3 +74,9 @@ For each label, report: the number of years, rule return and BTC return compound
 - Numbers JSON: `trading_data/cache/v67_gate_oldbtc_20261228/`.
 - Result: `docs/research/V67_RESULT.md`.
 - Registry: not edited here (the registry row is added separately by the owner).
+
+## Amendment A (data QC, written before any outcome is computed)
+
+- The Kraken daily file has 11 missing-day gaps in 2013-10 to 2014-12 (each 1 or 2 missing days; no zero or negative closes, no duplicate days, sorted). None is in the parity overlap (2017-08 onward).
+- Rule for these gaps, the same as the repo's M1 panel convention: each missing day takes the previous close (flat price, zero return). The rule then trades on the full daily calendar, so the 2-day timing above holds in calendar days.
+- This is the only change. Stop rules, costs, pass rule, regime labels and window are unchanged. The number of filled days is reported.
