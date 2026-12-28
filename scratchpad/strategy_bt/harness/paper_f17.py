@@ -12,6 +12,7 @@ so universe, signal, long/short targets and the rebalance calendar are the score
 import argparse
 import datetime as dt
 import hashlib
+from contextlib import contextmanager
 import json
 import math
 import subprocess
@@ -30,11 +31,31 @@ import V12_mom as V  # noqa: E402
 
 REPO = HARNESS.parents[2]  # harness -> strategy_bt -> scratchpad -> repo root
 assert (REPO / 'docs/research').is_dir(), f'bad repo root {REPO}'
-LEDGER = REPO / 'docs/research/paper/F17_ledger.jsonl'
+LEDGER_DIR = REPO / 'docs/research/paper'
+LEDGER = LEDGER_DIR / 'F17_ledger.jsonl'
 DAY = pd.Timedelta(days=1)
 LAG = pd.Timedelta(hours=12)  # entry allowed until 12h after the fill open
 CAPS = (10_000, 100_000)  # account sizes for the liquidity table; 0.5 gross per leg, K names per leg
 HARNESS_FILES = ['forward_score_taker.py', 'forward_score_rot.py', 'V12_mom.py', 'ROT_orderlevel.py', 'paper_f17.py']
+# F17 is the frozen forward rule; F18 is the capacity variant (top 20, K = 5), frozen in its own prereg.
+RULES = {
+    'F17': {'name': 'F17', 'k': 10, 'n_top': 45, 'start': pd.Timestamp('2026-12-25'),
+            'ledger': 'F17_ledger.jsonl', 'prereg': F.PREREG},
+    'F18': {'name': 'F18', 'k': 5, 'n_top': 20, 'start': pd.Timestamp('2027-01-03'),
+            'ledger': 'F18_ledger.jsonl', 'prereg': 'docs/research/F18_PREREG_forward_taker_top20.md'},
+}
+RULE = RULES['F17']
+
+
+@contextmanager
+def rule_ctx(r):
+    """Scorer globals K and N_TOP set for one rule, restored after. Engine code is the scorer's, unchanged."""
+    old = (F.K, FSR.N_TOP)
+    F.K, FSR.N_TOP = r['k'], r['n_top']
+    try:
+        yield
+    finally:
+        F.K, FSR.N_TOP = old
 
 
 def refuse(msg):
@@ -67,7 +88,7 @@ def git(*args):
 
 def code_info():
     sha = {f: hashlib.sha256((HARNESS / f).read_bytes()).hexdigest()[:16] for f in HARNESS_FILES}
-    paths = [f'scratchpad/strategy_bt/harness/{f}' for f in HARNESS_FILES] + [F.PREREG]
+    paths = [f'scratchpad/strategy_bt/harness/{f}' for f in HARNESS_FILES] + [RULE['prereg']]
     return {'git_head': git('rev-parse', '--short=12', 'HEAD'), 'harness_dirty_paths': git('status', '--porcelain', '--', *paths).splitlines(),
             'file_sha256_16': sha}
 
@@ -112,6 +133,11 @@ def live_universe(end):
 
 
 def picks(per, R, start):
+    with rule_ctx(RULE):
+        return _picks(per, R, start)
+
+
+def _picks(per, R, start):
     """V42 targets at decision date R from bars up to R only (the scorer's targets(), its share and PIT mask)."""
     idx = pd.date_range(start, R, freq='D')
     cols, frames = F.frames_of(per, idx)
@@ -132,6 +158,11 @@ def picks(per, R, start):
 
 
 def cmd_selftest():
+    with rule_ctx(RULE):
+        return _selftest()
+
+
+def _selftest():
     per = F.kline_parts(univ_keep, lambda ym: ym <= (2023, 10), False, F.TRAIN_END)
     start = min(d.index.min() for d in per.values())
     idx = pd.date_range(start, F.TRAIN_END, freq='D')
@@ -185,8 +216,8 @@ def cmd_write():
     now = now_utc()
     R = signal_day(now)
     deadline = R + DAY + LAG
-    if R < F.WINDOW_START:
-        refuse(f'rebalance {R.date()} is before the window ({F.WINDOW_START.date()})')
+    if R < RULE['start']:
+        refuse(f"rebalance {R.date()} is before the {RULE['name']} window ({RULE['start'].date()})")
     if now < R + DAY:
         refuse(f'day {R.date()} is not complete; run after {(R + DAY).isoformat()} UTC (signal uses the completed day R)')
     if now >= deadline:
@@ -204,12 +235,12 @@ def cmd_write():
     if fetched < R + DAY:
         refuse(f'manifest fetched {fetched} before day {R.date()} closed')
     pk = picks(live_universe(R), R, F.WARM)
-    if len(pk['long']) != F.K or len(pk['short']) != F.K:
+    if len(pk['long']) != RULE['k'] or len(pk['short']) != RULE['k']:
         refuse(f"universe too small: {len(pk['long'])} long, {len(pk['short'])} short")
     written = now_utc()
     if written >= deadline:
         refuse('late after fetch; entry not written')
-    entry = {'rule': 'F17', 'cfg': F.CFG, 'prereg': F.PREREG, 'label': 'PAPER_MANUAL',
+    entry = {'rule': RULE['name'], 'cfg': F.CFG, 'prereg': RULE['prereg'], 'label': 'PAPER_MANUAL',
              'rebalance_date': R.date().isoformat(), 'decision_data_through': R.date().isoformat(),
              'fill': f'next daily open, {(R + DAY).isoformat()} UTC', 'fill_date': (R + DAY).date().isoformat(),
              'written_utc': written.isoformat(timespec='seconds'),
@@ -224,6 +255,26 @@ def cmd_write():
     print(json.dumps({'appended': str(LEDGER), 'rebalance_date': entry['rebalance_date'], 'written_utc': entry['written_utc'],
                       'long': [(r['symbol'], r['weight']) for r in pk['long']],
                       'short': [(r['symbol'], r['weight']) for r in pk['short']]}, indent=1), flush=True)
+
+
+def cmd_train_desc():
+    """Descriptive only: F18 and F17 on TRAIN (archive <= 2023-10), same halves and costs, and their daily-net correlation."""
+    per = F.kline_parts(univ_keep, lambda ym: ym <= (2023, 10), False, F.TRAIN_END)
+    start = min(d.index.min() for d in per.values())
+    idx = pd.date_range(start, F.TRAIN_END, freq='D')
+    cols, frames = F.frames_of(per, idx)
+    Fv, Hv = np.zeros((len(idx), len(cols))), np.ones((len(idx), len(cols)), bool)
+    items, nets = {}, {}
+    for name in ('F18', 'F17'):
+        with rule_ctx(RULES[name]):
+            res = F.run_engine(idx, cols, frames, Fv, Hv, 'prereg')
+            items[name] = F.check_items(res, idx)
+            nets[name] = F.net_of(res['next_open'], F.FEES['10bp'])
+    m = F.window(idx, *F.FULL)
+    corr = float(np.corrcoef(nets['F17'][m], nets['F18'][m])[0, 1])
+    print(json.dumps({'descriptive_only': True, 'span': [str(start.date()), str(F.TRAIN_END.date())],
+                      'corr_daily_net_10bp_next_open_FULL': corr, 'F18': items['F18'], 'F17_same_run': items['F17']},
+                     indent=1, default=float), flush=True)
 
 
 def cmd_show():
@@ -253,7 +304,7 @@ def constraints(names):
                'funding_interval_h': fi.get(s, {}).get('fundingIntervalHours'), 'funding_last': float(pi['lastFundingRate']),
                'funding_21_prints_sum': sum(float(r['fundingRate']) for r in fr), 'book_usd_20bp_min_side': round(book)}
         for cap in CAPS:
-            leg = cap * 0.5 / F.K
+            leg = cap * 0.5 / RULE['k']
             row[f'leg_usd_{cap}'] = leg
             row[f'leg_pct_book_{cap}'] = round(100 * leg / book, 2) if book else None
         rows.append(row)
@@ -278,11 +329,15 @@ def cmd_constraints(names_src):
 
 
 def main():
+    global RULE, LEDGER
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    for flag in ('selftest', 'write', 'show', 'constraints', 'pit_snapshot'):
+    for flag in ('selftest', 'write', 'show', 'constraints', 'pit_snapshot', 'train_desc'):
         ap.add_argument('--' + flag.replace('_', '-'), dest=flag, action='store_true')
+    ap.add_argument('--rule', choices=list(RULES), default='F17')
     a = ap.parse_args()
-    if not any(vars(a).values()):
+    RULE = RULES[a.rule]
+    LEDGER = LEDGER_DIR / RULE['ledger']
+    if not any(v for k, v in vars(a).items() if k != 'rule'):
         ap.print_help()
         return
     try:
@@ -290,6 +345,8 @@ def main():
             cmd_selftest()
         if a.write:
             cmd_write()
+        if a.train_desc:
+            cmd_train_desc()
         if a.show:
             cmd_show()
         if a.constraints:
