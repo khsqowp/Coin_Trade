@@ -41,3 +41,18 @@ Both variants pass the return clause (CAGR not below BTC hold). The weekly varia
 - Pre-registered labels give only one sideways year in the window, so the "trade little when sideways" claim rests on one year.
 
 Files: runner `scratchpad/strategy_bt/harness/V67_gate_oldbtc.py`, check JSON `trading_data/cache/v67_gate_oldbtc_20261228/checks_v67b.json`, results JSON `trading_data/cache/v67_gate_oldbtc_20261228/v67_results.json`. Registry not edited.
+
+## Descriptive split (added after the main result; no rule change, not a gate)
+
+Split at 2018-03-05, the first day F4's 200-day signals are valid on the Binance data that F4 was designed on (XS6 start). Same formulas as the main run; each period starts at equity 1. Script: `scratchpad/strategy_bt/v67_probe/split.py` (probe, not committed as a harness file).
+
+| Period | Cost | BTC hold CAGR / MDD | V67-C CAGR / MDD | V67-W CAGR / MDD |
+|---|---|---|---|---|
+| A: 2014-04-23 to 2018-03-04 | 10 bp | 125.7% / -73.9% | 134.2% / -44.4% | 118.0% / -49.3% |
+| A: 2014-04-23 to 2018-03-04 | 40 bp | 125.7% / -73.9% | 124.0% / -44.8% | 114.3% / -49.4% |
+| B: 2018-03-05 to 2018-12-31 | 10 bp | -74.6% / -72.2% | -44.6% / -39.8% | -49.0% / -42.6% |
+| B: 2018-03-05 to 2018-12-31 | 40 bp | -74.6% / -72.2% | -47.7% / -42.5% | -50.2% / -43.7% |
+
+BTC hold has no cost, so its row is the same at 10 and 40 bp. Period B BTC final 0.32x matches XS6's 2018 BTC 0.32x. Period B CAGRs are annualised from 9.9 months, so they are not directly comparable to the full-window numbers.
+
+Parity caveat, stated for the record: the gate-position parity pass (96.22 percent) counts the 200 warm-up days (2017-08-17 to 2018-03-04) as agreeing, because both gates are cash there. Post-warm-up agreement from 2018-03-05 was 93.71 percent, which is below the 95 percent intended. The pass is therefore weaker than the 95 percent figure suggests.
