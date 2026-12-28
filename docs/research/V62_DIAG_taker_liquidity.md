@@ -75,3 +75,9 @@ Top 10 held name-weeks (additive net, 10 bp, funding included):
 4. Under the stated impact model, a 1m account keeps about 84% (H1) and 82% (H2) of the frictionless return. 10k and 100k lose under 2% of the H1 return. The model is weak in the tails (see the list above), so treat 1m as an upper bound on what the impact model allows, not a capacity estimate.
 
 Not done: no rule change, no new variant, no holdout, no offset or universe re-run, no V50 fill-timing overlay (V50 Q1 costs not added). Next step, if any, needs a new prereg.
+
+## Corrections after audit V65 (2026-12-28)
+- Removing the top 10 name-weeks leaves 45.3 / 42.1 pp (H1 / H2); "42 / 17" was 10 removed from each half separately.
+- "10k and 100k lose under 2% of H1 return" holds for 10k only; 100k loses about 5% (165.8% to 157.4%).
+- Tercile cuts used the whole period. Cut at each decision date, the low tercile is -27.7 pp in H1 and H2 is not concentrated in high liquidity.
+- Scaling order size with account growth at 1m gives 214% (p 0.0084), not 232%.
