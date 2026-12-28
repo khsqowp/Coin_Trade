@@ -3,15 +3,19 @@
 
 Prereg: docs/research/V58_PREREG_taker_test.md. Engine: forward_score_taker.py (F17, prereg exit rule, A2 fixes).
 Modes:
-  --train-dryrun  TRAIN only (archive months <= 2023-10, V25 panel universe and funding). Reproduces V42
-                  (H1 +165.8%, H2 +47.1% at 10bp next open) and prints the power estimate. Writes nothing.
-  --pseudo-test   The exact test path on TRAIN windows ending 2023-10-30. Writes nothing. No approval needed.
-  (no flag)       TEST. Refuses unless docs/research/V58_TEST_APPROVAL.txt exists (this script never creates it).
-                  Refuses if results.json exists (one shot). Reproduction gate first (silent), then the test path.
-Inputs: archive (name-filtered), then the free-API backfill (external/crypto/binance_backfill, name-filtered by END).
-Data-quality gate runs on counts only, before any window return statistic is computed, printed or written.
+  --train-dryrun            TRAIN only (archive months <= 2023-10, V25 panel). Reproduces V42 and prints the power
+                            estimate. Writes nothing.
+  --pseudo-test             The exact test path on four TRAIN windows ending 2023-10-30. Writes nothing.
+  --dq-only [--window S:E]  Data-quality counts with full symbol and date lists. No return numbers, no results.json.
+                            Writes a receipt under cache/v58_dq/. Default window is the test window (needs approval).
+  (no flag)                 TEST. Refuses unless: the approval file exists; results.json does not exist; the latest
+                            dq-only receipt for the test window passed AND was made on the current backfill manifest;
+                            and the manifest records a successful backfill job ending 2026-05-31.
+Order: dq-only, backfill, dq-only, run. The approval file is never created here.
+Inputs: archive (name-filtered), then the free-API backfill (name-filtered by END, archive never overwritten).
 """
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -37,18 +41,20 @@ assert TD == REPO / 'trading_data', 'TRADING_DATA_DIR must be /home/noroot/CODE/
 PANEL = TD / 'cache/v25_train/panel.pkl'
 REF = TD / 'cache/v42_train/results.json'
 OUT = TD / 'cache/v58_test'
+DQ = TD / 'cache/v58_dq'
 BF = TD / 'external/crypto/binance_backfill'
 APPROVAL = REPO / 'docs/research/V58_TEST_APPROVAL.txt'
 COLS = F.COLS
 
+GUARD = pd.Timestamp('2023-11-06')
 TEST_START = pd.Timestamp('2023-11-06')
 TEST_END = pd.Timestamp('2026-05-31')
 SPLIT_TEST = pd.Timestamp('2025-01-01')
 PSEUDO = [('2020-03-09', '2023-10-30'), ('2021-01-04', '2023-10-30'),
           ('2022-01-03', '2023-10-30'), ('2022-11-07', '2023-10-30')]
 V42_H1, V42_H2, TOL = 1.658, 0.471, 0.0005  # V42_RESULT.md, 10bp next open, compounded
-GAP_TOL = 0.005    # pre-registered: held missing-open days / held name-days, per fill lag
-FUND_TOL = 0.02    # pre-registered: held name-days still without a funding print after backfill, per lag
+GAP_TOL = 0.005    # pre-registered: (held missing-open days + dropped A2 targets) / held name-days, per lag
+FUND_TOL = 0.02    # pre-registered: held name-days with no funding print after backfill / held name-days, per lag
 
 
 def ym_of(ts):
@@ -185,7 +191,7 @@ def fill_funding(fsum, fcnt, cols, idx, end):
 
 def proxy_fill(Fv, Fcnt, frames):
     """Pre-registered treatment for held funding holes that remain after backfill: the day's market median
-    daily funding over symbols with a print. Applied to traded symbols with no print. Counted by the gate."""
+    daily funding over symbols with a print, applied to traded symbols with no print. Counted by the gate."""
     traded = frames['qv'].to_numpy(float) > 0
     has = Fcnt > 0
     med = np.array([np.median(Fv[k][has[k]]) if has[k].any() else 0.0 for k in range(Fv.shape[0])])
@@ -193,9 +199,19 @@ def proxy_fill(Fv, Fcnt, frames):
     return np.where(fill, med[:, None], Fv), int(fill.sum())
 
 
-def held_walk(idx, frames, Fcnt, win, cols, top=12):
-    """Counts only, per fill lag: held return-days, and held days with a missing open or no funding print,
-    attributed to symbols and dates. Walks the target weights the same way the engine does (exits not modelled)."""
+def _top(arr, cols, top):
+    ser = pd.Series(arr, index=cols)
+    ser = ser[ser > 0].sort_values(ascending=False)
+    if top is not None:
+        ser = ser.head(top)
+    return {k: int(v) for k, v in ser.items()}
+
+
+def held_walk(idx, frames, Fcnt, win, cols, top=None):
+    """Counts and attribution, per fill lag, inside the window. Walks the target weights as the engine does
+    (held-position exits are not modelled here; the engine's own counts are used for the gate).
+    dropped_targets_no_fill: a target chosen for a fill day with no open on that day, while the name still has
+    later bars (F17 A2 zeroing). Targets of names already gone are not gaps (exit rule)."""
     dec = [t for t in idx if t >= F.ANCHOR and (t - F.ANCHOR).days % F.REB == 0 and t + pd.Timedelta(days=2) <= idx[-1]]
     S = (frames['tbqv'] / frames['qv']).where(frames['qv'] > 0)
     M = F.FSR.pit_mask(frames['close'], frames['qv'], 'f12')
@@ -208,11 +224,20 @@ def held_walk(idx, frames, Fcnt, win, cols, top=12):
     for lag, L in F.LAGS.items():
         eff = {t + pd.Timedelta(days=L): tg[t] for t in dec}
         w = np.zeros(len(cols))
-        held_total, cnt, gap, gap_dates = 0, np.zeros(len(cols), int), np.zeros(len(cols), int), []
+        held_total, dropped_total = 0, 0
+        cnt, gap = np.zeros(len(cols), int), np.zeros(len(cols), int)
+        gap_dates = []
         for k in range(T - 1):
             e = eff.get(idx[k])
             if e is not None:
-                w = np.where(np.isfinite(Ov[k]) & (Ov[k] > 0), e, 0.0)
+                fillable = np.isfinite(Ov[k]) & (Ov[k] > 0)
+                dropped = (e != 0) & ~fillable & (last > k)
+                if win[k]:
+                    dropped_total += int(dropped.sum())
+                    gap += dropped
+                    for j in np.flatnonzero(dropped):
+                        gap_dates.append([str(idx[k].date()), cols[j], 'target_no_open_on_fill_day'])
+                w = np.where(fillable, e, 0.0)
             if not win[k]:
                 continue
             h = w != 0
@@ -222,16 +247,12 @@ def held_walk(idx, frames, Fcnt, win, cols, top=12):
             gap += g
             for j in np.flatnonzero(g):
                 day = idx[k + 1] if not np.isfinite(Ov[k + 1][j]) else idx[k]
-                gap_dates.append([str(day.date()), cols[j]])
-        out[lag] = {'held_name_days': held_total, 'missing_open_by_symbol': _top(gap, cols, top),
-                    'no_funding_by_symbol': _top(cnt, cols, top), 'missing_open_dates': gap_dates[:60]}
+                gap_dates.append([str(day.date()), cols[j], 'held_no_open'])
+        out[lag] = {'held_name_days': held_total, 'dropped_targets_no_fill': dropped_total,
+                    'missing_open_by_symbol': _top(gap, cols, top),
+                    'no_funding_by_symbol': _top(cnt, cols, top),
+                    'missing_open_dates': sorted(gap_dates)}
     return out
-
-
-def _top(arr, cols, top):
-    ser = pd.Series(arr, index=cols)
-    ser = ser[ser > 0].sort_values(ascending=False)
-    return {'top': {k: int(v) for k, v in ser.head(top).items()}, 'symbols_total': int(len(ser))}
 
 
 def evaluate(res, dates, st, info):
@@ -254,11 +275,12 @@ def evaluate(res, dates, st, info):
             'last_data_day': str(dates.max().date())}
 
 
-def run_path(st):
-    """The test path. Returns {'refused': ...} with counts only, or the evaluation."""
+def run_path(st, dq_only=False):
+    """The test path. dq_only returns data-quality counts and lists only. Otherwise it returns a refusal
+    (counts only) or the evaluation. Return statistics are computed in memory only and printed only after the gate."""
     per, kfill = load_universe(st)
     if not per:
-        return {'refused': True, 'why': 'empty universe'}
+        return {'passed': False, 'refused': True, 'data_quality': {'why': 'empty universe'}}
     idx = pd.date_range(min(d.index.min() for d in per.values()), st['end'], freq='D')
     assert idx.max() <= st['end']
     cols, frames = F.frames_of(per, idx)
@@ -269,24 +291,30 @@ def run_path(st):
     res = F.run_engine(idx, cols, frames, Fv_used, Fcnt > 0, 'prereg')
     dates = pd.DatetimeIndex(idx)
     win = F.window(dates, st['start'], st['ret_end'])
-    walk = held_walk(idx, frames, Fcnt, win, cols)
+    walk = held_walk(idx, frames, Fcnt, win, cols, top=None if dq_only else 12)
     info = {'backfill_klines_open_days_filled': kfill, 'backfill_funding_days_filled': ffill,
             'funding_proxy_cells_all_symbols': proxied, 'tolerance': {'missing_open': GAP_TOL, 'no_funding': FUND_TOL},
             'by_lag': {}}
     ok = True
     for lag in F.LAGS:
         held = walk[lag]['held_name_days']
-        gaps = int(res[lag]['gaps'][win].sum())
+        engine_gaps = int(res[lag]['gaps'][win].sum())
+        dropped = walk[lag]['dropped_targets_no_fill']
+        gaps = engine_gaps + dropped
         nof = int(res[lag]['nofund'][win].sum())
         gr = gaps / held if held else 1.0
         fr = nof / held if held else 1.0
         ok = ok and gr <= GAP_TOL and fr <= FUND_TOL
-        info['by_lag'][lag] = {'held_name_days': held, 'missing_open_days': gaps, 'missing_open_rate': gr,
-                               'no_funding_days': nof, 'no_funding_rate': fr, 'attribution': walk[lag]}
+        info['by_lag'][lag] = {'held_name_days': held, 'missing_open_days': gaps,
+                               'engine_missing_open_days': engine_gaps, 'dropped_targets_no_fill': dropped,
+                               'missing_open_rate': gr, 'no_funding_days': nof, 'no_funding_rate': fr,
+                               'attribution': walk[lag]}
+    if dq_only:
+        return {'passed': bool(ok), 'symbols': len(cols), 'data_quality': info}
     if not ok:
-        return {'refused': True, 'symbols': len(cols), 'data_quality': info}
+        return {'passed': False, 'refused': True, 'symbols': len(cols), 'data_quality': info}
     out = evaluate(res, dates, st, info)
-    out['symbols'] = len(cols)
+    out.update({'passed': True, 'symbols': len(cols)})
     return out
 
 
@@ -328,12 +356,64 @@ def train_dryrun():
     print(json.dumps(train_check(), indent=1, default=float), flush=True)
 
 
+def dq_summary(info):
+    return {'backfill': {k: info.get(k) for k in ('backfill_klines_open_days_filled',
+                                                  'backfill_funding_days_filled',
+                                                  'funding_proxy_cells_all_symbols')},
+            'by_lag': {lag: {k: v[k] for k in ('held_name_days', 'missing_open_days', 'engine_missing_open_days',
+                                               'dropped_targets_no_fill', 'missing_open_rate', 'no_funding_days',
+                                               'no_funding_rate')}
+                       for lag, v in info.get('by_lag', {}).items()}}
+
+
 def pseudo_mode():
     for s, e in PSEUDO:
         st = setup(pd.Timestamp(s), pd.Timestamp(e))
         assert st['end'] <= pd.Timestamp('2023-10-31') and st['load_to'] <= (2023, 10)
         out = run_path(st)
-        print(f"PSEUDO {s}..{e}:", json.dumps(out, default=float), flush=True)
+        if 'verdict' in out:
+            rep = {'verdict': out['verdict'], 'criteria': out['criteria'], 'block_p': round(out['block_p'], 5)}
+        else:
+            rep = {'refused': True}
+        rep['data_quality'] = dq_summary(out.get('data_quality', {}))
+        print(f'PSEUDO {s}..{e}:', json.dumps(rep, default=float), flush=True)
+
+
+def manifest_sha():
+    man = BF / 'MANIFEST.json'
+    return hashlib.sha256(man.read_bytes()).hexdigest() if man.exists() else None
+
+
+def backfill_recorded(end):
+    man = BF / 'MANIFEST.json'
+    if not man.exists():
+        return False
+    jobs = json.loads(man.read_text(encoding='utf-8')).get('jobs', [])
+    return any(j.get('end') == str(end.date()) and j.get('status', 'ok') == 'ok' for j in jobs)
+
+
+def receipts(start, end):
+    return sorted(DQ.glob(f'{start:%Y-%m-%d}_{end:%Y-%m-%d}__*.json'))
+
+
+def dq_mode(start, end):
+    if end > TEST_END:
+        print('REFUSED, nothing written: window reaches past 2026-05-31 (sealed).', flush=True)
+        sys.exit(2)
+    if end >= GUARD and not APPROVAL.exists():
+        print('REFUSED, nothing written: window reaches 2023-11-06 or later and the approval file is missing.', flush=True)
+        sys.exit(2)
+    st = setup(start, end, SPLIT_TEST if end == TEST_END else None)
+    out = run_path(st, dq_only=True)
+    utc = pd.Timestamp.now('UTC').strftime('%Y%m%dT%H%M%SZ')
+    rec = {'window': [str(start.date()), str(end.date())], 'utc': utc, 'manifest_sha256': manifest_sha(),
+           'passed': bool(out.get('passed')), 'symbols': out.get('symbols'),
+           'data_quality': out.get('data_quality')}
+    DQ.mkdir(parents=True, exist_ok=True)
+    path = DQ / f'{start:%Y-%m-%d}_{end:%Y-%m-%d}__{utc}.json'
+    path.write_text(json.dumps(rec, indent=1, ensure_ascii=False, default=float), encoding='utf-8')
+    print(json.dumps(rec, indent=1, default=float), flush=True)
+    print(f'receipt: {path}', flush=True)
 
 
 def test_mode():
@@ -344,28 +424,53 @@ def test_mode():
     if (OUT / 'results.json').exists():
         print('REFUSED, nothing written: results.json exists. The V58 test is one-shot.', flush=True)
         sys.exit(2)
+    rec_paths = receipts(TEST_START, TEST_END)
+    if not rec_paths:
+        print('REFUSED, nothing written: no dq-only receipt for the test window. Run --dq-only first.', flush=True)
+        sys.exit(2)
+    rec = json.loads(rec_paths[-1].read_text(encoding='utf-8'))
+    if not rec.get('passed'):
+        print('REFUSED, nothing written: the latest dq-only receipt did not pass (counts only, see the receipt).', flush=True)
+        sys.exit(2)
+    if rec.get('manifest_sha256') != manifest_sha():
+        print('REFUSED, nothing written: backfill changed after the latest dq-only receipt. Run --dq-only again.', flush=True)
+        sys.exit(2)
+    if not backfill_recorded(TEST_END):
+        print('REFUSED, nothing written: no successful backfill job for the test window is recorded.', flush=True)
+        sys.exit(2)
     if not train_check()['reproduces_V42']:
         print('REFUSED, nothing written: TRAIN reproduction of V42 failed.', flush=True)
         sys.exit(2)
     out = run_path(st)
     if out.get('refused'):
-        print('REFUSED, nothing written, data-quality counts only:', json.dumps(out, default=float), flush=True)
+        print('REFUSED, nothing written, data-quality counts only:', json.dumps(dq_summary(out['data_quality']),
+                                                                              default=float), flush=True)
         sys.exit(2)
     out['prereg'] = 'docs/research/V58_PREREG_taker_test.md'
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / 'results.json').write_text(json.dumps(out, indent=1, ensure_ascii=False, default=float), encoding='utf-8')
-    print(json.dumps(out, indent=1, default=float), flush=True)
+    print(json.dumps({k: out[k] for k in ('verdict', 'criteria', 'cells', 'block_p')}, indent=1, default=float), flush=True)
+
+
+def parse_window(text):
+    a, b = text.split(':')
+    return pd.Timestamp(a), pd.Timestamp(b)
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--train-dryrun', action='store_true')
     ap.add_argument('--pseudo-test', action='store_true')
+    ap.add_argument('--dq-only', action='store_true')
+    ap.add_argument('--window', default=None, help='START:END for --dq-only (default: the test window)')
     a = ap.parse_args()
     if a.train_dryrun:
         train_dryrun()
     elif a.pseudo_test:
         pseudo_mode()
+    elif a.dq_only:
+        start, end = parse_window(a.window) if a.window else (TEST_START, TEST_END)
+        dq_mode(start, end)
     else:
         test_mode()
 
