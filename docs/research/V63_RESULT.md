@@ -35,3 +35,8 @@ Quarter labels: bull (quarter return > +20%): 2020Q2, 2020Q4, 2021Q1, 2021Q3, 20
 
 ## What this means
 TRAIN gives no pass. The sleeve adds CAGR and cuts bear losses, but the frozen rule needs a mean edge (P4) and low turnover (P5) that this combination does not show. Only a forward observation of the 1.0x version is allowed (F20, observation only). Any use needs the user's approval and a new prereg.
+
+## Correction after verification V68 (2026-12-28)
+- The runner did not apply the prereg warm-up (weight 0 until 200 closes). By the prereg text, core + 1.0x is CAGR 100.1% (not 106.9%), MDD -46.2%; core only 41.2% (not 46.1%). The verdict NO_PASS stands.
+- The "384 liquidation days" come from not counting cash as collateral; with cash counted there are none (minimum margin ratio 0.32, maintenance 0.05).
+- The bear-quarter improvement over BTC is from the gate, not the sleeve (with the sleeve the bear drawdown is deeper: -41.0% vs -32.8%).
